@@ -576,16 +576,54 @@ fn run_loop(
     let mut terminal = Terminal::new(CrosstermBackend::new(guard.session_mut().writer_mut()))?;
 
     let mut syntax_worker = None;
+    let mut lsp = crate::lsp_ui::LspController::from_env();
+    let mut lsp_completion_open = false;
+
     while !session.viewport.should_quit {
         overlays.poll_background(session);
-        let hint = overlays.shortcuts.status_hint(session.viewport.readonly);
-        let frame_data = session
+        lsp.sync_if_changed(session);
+        if matches!(
+            lsp.poll(session),
+            Some(crate::lsp_ui::LspUiEffect::ShowCompletions)
+        ) {
+            lsp_completion_open = true;
+        }
+        let current_rev = session
+            .editor
+            .document(session.document)
+            .map(|d| d.revision())
+            .unwrap_or_else(|_| axon_core::Revision::new(0));
+        let base_hint = overlays.shortcuts.status_hint(session.viewport.readonly);
+        let hint = match lsp.status_badge(current_rev) {
+            Some(badge) => format!("{base_hint} | {badge}"),
+            None => base_hint,
+        };
+        let mut frame_data = session
             .frame_with_hint(&hint)
             .map_err(|err| io::Error::other(format!("editor snapshot error: {err:?}")))?;
-        let overlay_view = overlays.build_view_for_size(
-            usize::from(frame_data.width),
-            usize::from(frame_data.height.saturating_sub(1)),
-        );
+        if let (Some(badge), Some(status), UiMode::Normal) = (
+            lsp.status_badge(current_rev),
+            frame_data.status.as_mut(),
+            frame_data.ui_mode,
+        ) {
+            if !status.contains("LSP[") {
+                let with_badge = format!("{status} | {badge}");
+                *status = crate::viewport::expand_and_clip_line(
+                    &with_badge,
+                    0,
+                    usize::from(frame_data.width),
+                    session.viewport.tab_width,
+                )
+                .0;
+            }
+        }
+        let max_cols = usize::from(frame_data.width);
+        let max_rows = usize::from(frame_data.height.saturating_sub(1));
+        let overlay_view = if lsp_completion_open {
+            lsp.build_completion_overlay(max_cols, max_rows)
+        } else {
+            overlays.build_view_for_size(max_cols, max_rows)
+        };
         let spans = crate::syntax::update(&mut syntax_worker, session);
         terminal.draw(|f| {
             render_frame(f, &frame_data, theme);
@@ -597,6 +635,70 @@ fn run_loop(
 
         if event::poll(Duration::from_millis(50))? {
             let ev = event::read()?;
+            if lsp_completion_open {
+                match ev {
+                    Event::Resize(w, h) => {
+                        session.apply_action(
+                            EditorAction::Resize {
+                                width: w,
+                                height: h,
+                            },
+                            fs,
+                        );
+                    }
+                    Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                        KeyCode::Esc => {
+                            lsp_completion_open = false;
+                            lsp.completions.clear();
+                            lsp.completions_revision = None;
+                        }
+                        KeyCode::Up => {
+                            lsp.completions_selected = lsp.completions_selected.saturating_sub(1);
+                        }
+                        KeyCode::Down => {
+                            if lsp.completions_selected + 1 < lsp.completions.len() {
+                                lsp.completions_selected += 1;
+                            }
+                        }
+                        KeyCode::Enter => {
+                            let w = usize::from(session.viewport.width);
+                            let h = usize::from(session.viewport.height.saturating_sub(1));
+                            if w >= 6 && h >= 2 {
+                                lsp.apply_selected_completion(session);
+                                lsp_completion_open = false;
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+                continue;
+            }
+            if !overlays.is_active() && session.ui_mode == UiMode::Normal {
+                if let Event::Key(key) = &ev {
+                    if key.kind == KeyEventKind::Press {
+                        match key.code {
+                            KeyCode::F(6) => {
+                                lsp.toggle(session);
+                                continue;
+                            }
+                            KeyCode::F(7) => {
+                                lsp.restart(session);
+                                continue;
+                            }
+                            KeyCode::F(12) => {
+                                lsp.request_definition(session);
+                                continue;
+                            }
+                            KeyCode::F(2) => {
+                                lsp.request_completion(session);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             if !handle_overlay_event(&ev, overlays, session, fs) {
                 let action = map_crossterm_event_with_keymap(
                     ev,
@@ -610,6 +712,7 @@ fn run_loop(
         }
     }
 
+    drop(lsp);
     overlays.close();
     drop(terminal);
     if let Err(errs) = guard.restore() {

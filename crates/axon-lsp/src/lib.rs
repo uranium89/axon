@@ -2,8 +2,10 @@
 //! The caller owns trust policy and starts a trusted server with piped stdin/stdout.
 #![cfg(not(target_arch = "wasm32"))]
 mod position;
+pub mod summary;
 mod transport;
 mod wire;
+pub use lsp_types::Uri as LspUri;
 use lsp_types::{
     CompletionResponse, Diagnostic, GotoDefinitionResponse, PublishDiagnosticsParams, Uri,
 };
@@ -14,6 +16,11 @@ use std::{
     process::Child,
     sync::mpsc::RecvTimeoutError,
     time::{Duration, Instant},
+};
+pub use summary::{
+    parse_completions, parse_definition_for_doc, parse_diagnostics_for_doc, path_to_file_uri,
+    sanitize_lsp_text, LspCompletionItem, LspDefinition, LspDiagnostic, LspSeverity,
+    MAX_COMPLETION_ITEMS, MAX_DIAGNOSTIC_ITEMS, MAX_LSP_TEXT_BYTES,
 };
 use transport::Transport;
 use wire::invalid;
@@ -163,6 +170,11 @@ impl Client {
 
     pub fn encoding(&self) -> Encoding {
         self.encoding
+    }
+
+    /// Return the direct child process ID when attached to a live server process.
+    pub fn child_pid(&self) -> Option<u32> {
+        self.io.child.as_ref().map(Child::id)
     }
 
     fn publish(&mut self, params: Value) -> io::Result<()> {
