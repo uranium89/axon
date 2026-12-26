@@ -313,9 +313,10 @@ fn recovery_preserves_true_base_len_and_stays_dirty_on_change_length_and_conflic
 
     // 3) Clear removes the checkpoint cleanly.
     clear_recovery(&mut journal, "hello-1").unwrap();
-    assert_eq!(
-        restore_recovery(&journal, "hello-1", HistoryLimits::default()).unwrap(),
-        None
+    assert!(
+        restore_recovery(&journal, "hello-1", HistoryLimits::default())
+            .unwrap()
+            .is_none()
     );
 }
 
