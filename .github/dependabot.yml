@@ -1,0 +1,40 @@
+version: 2
+updates:
+  # Cargo workspace root: weekly grouped routine patch/minor updates.
+  # Dependabot security updates bypass the weekly schedule and open
+  # immediate ungrouped PRs as soon as vulnerability alerts arise.
+  # Never auto-merge without reviewing CI, license, MSRV, and Cargo.lock.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "03:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    groups:
+      cargo-patch-minor:
+        update-types:
+          - "minor"
+          - "patch"
+    labels:
+      - "dependencies"
+      - "rust"
+
+  # GitHub Actions workflows: weekly grouped routine patch/minor updates.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "03:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 3
+    groups:
+      github-actions-patch-minor:
+        update-types:
+          - "minor"
+          - "patch"
+    labels:
+      - "dependencies"
+      - "ci"

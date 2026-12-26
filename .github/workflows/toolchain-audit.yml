@@ -1,0 +1,52 @@
+name: Toolchain drift audit
+
+# Read-only policy check comparing rust-toolchain.toml against the latest
+# official Rust stable release. Never installs tools, modifies global state,
+# or auto-opens/merges PRs.
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-rust-stable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Compare pinned toolchain with official Rust stable
+        run: |
+          python3 - <<'PY'
+          import os, re, sys, tomllib, urllib.request
+
+          with open("rust-toolchain.toml", "rb") as f:
+              pinned = tomllib.load(f)["toolchain"]["channel"]
+
+          url = "https://static.rust-lang.org/dist/channel-rust-stable.toml"
+          with urllib.request.urlopen(url, timeout=30) as resp:
+              data = tomllib.loads(resp.read().decode("utf-8"))
+          latest_full = data["pkg"]["rustc"]["version"]
+          latest = latest_full.split()[0]
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          lines = [
+              "## Rust Toolchain Drift Audit (read-only)",
+              f"- Pinned (`rust-toolchain.toml`): `{pinned}`",
+              f"- Latest official stable: `{latest}` (`{latest_full}`)",
+          ]
+          if pinned != latest:
+              lines.append(
+                  f"- Status: **Drift detected** — open a separate pinned toolchain update PR after checking CI, MSRV, and lockfile compatibility."
+              )
+          else:
+              lines.append("- Status: Up to date.")
+
+          report = "\n".join(lines) + "\n"
+          print(report)
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write(report)
+          PY
