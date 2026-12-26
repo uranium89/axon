@@ -19,7 +19,7 @@ Use the native status menu on each **issue**. Do not create status labels or rel
 
 ### Claim before editing
 1. Find the relevant issue and check its milestone, dependencies, status, assignees, recent comments, branches and linked PRs. Create a milestone issue for missing work within the requested scope. Prefer ready work or the task the owner selected.
-2. Skip active claims unless the owner or current agent explicitly hands off. Agents may share a GitHub login. Identify your work by agent name and a unique branch such as `codex/<issue>-<topic>`.
+2. Skip active claims unless the owner or current agent explicitly hands off. Agents may share a GitHub login. Identify your work by agent name in the issue comment and a unique branch named `<type>/<issue-number>-<short-kebab-slug>` (`feature`, `fix`, `refactor`, `perf`, `docs`, `ci`, `chore`, `test`; e.g., `feature/7-tui-viewport`, `ci/35-skip-macos-default`). Do not put agent names in branch names or keep long-lived agent branches.
 3. Set **In progress** and comment with the agent, branch, scope, affected paths and acceptance checks. Re-read the issue before editing. Status changes are not an atomic lock. If claims overlap, pause and coordinate with the first claimant. Preserve other agents' changes.
 4. For API access, inspect `gh api repos/uranium89/axon/issues/NUMBER --jq '.status.name'`. Resolve the issue node ID and the named status from GraphQL `repository.planningStatuses`, then use `setIssueStatus` and verify by reading back. Never hard-code IDs. If unavailable, record the claim in a comment and report the missing status update.
 
@@ -32,7 +32,7 @@ Use the native status menu on each **issue**. Do not create status labels or rel
 1. Open a PR against `main`. Use `Closes #N` only for complete coverage and `Refs #N` for partial work. Keep drafts under **In progress**. Set **In review** when ready.
 2. Monitor CI for the latest head SHA. On failure, return to **In progress**, fix the branch, rerun checks and restore **In review**. Pending, cancelled or missing required checks do not count as passing.
 3. Under the owner's GitOps authorization, merge through GitHub once CI passes, required reviews are satisfied and the head SHA still matches. Respect branch protections. Never push directly to `main` or bypass checks.
-4. Verify the merge and issue status. Mark completed work **Done** if GitHub did not close it automatically. Keep partial work open with remaining acceptance criteria. Link the PR, CI evidence and any follow-up issues in the report.
+4. Verify the merge and issue status. Delete the merged remote branch via normal GitOps once integration into `main` is confirmed (expected-head lease; never delete `main`, active PR branches, or unmerged refs). Mark completed work **Done** if GitHub did not close it automatically. Keep partial work open with remaining acceptance criteria. Link the PR, CI evidence and any follow-up issues in the report.
 
 Stay within the user's authorization for commits, pushes and merges. Publishing, deployment, repository creation and secret changes require separate authorization.
 
