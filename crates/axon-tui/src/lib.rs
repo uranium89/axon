@@ -13,6 +13,7 @@ pub mod palette;
 pub mod picker;
 pub mod ratatui_view;
 pub mod search_ui;
+mod syntax;
 pub mod viewport;
 
 pub use guard::{TerminalGuard, TerminalSession};

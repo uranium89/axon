@@ -575,6 +575,7 @@ fn run_loop(
 ) -> io::Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(guard.session_mut().writer_mut()))?;
 
+    let mut syntax_worker = None;
     while !session.viewport.should_quit {
         overlays.poll_background(session);
         let hint = overlays.shortcuts.status_hint(session.viewport.readonly);
@@ -585,8 +586,10 @@ fn run_loop(
             usize::from(frame_data.width),
             usize::from(frame_data.height.saturating_sub(1)),
         );
+        let spans = crate::syntax::update(&mut syntax_worker, session);
         terminal.draw(|f| {
             render_frame(f, &frame_data, theme);
+            crate::syntax::paint(f, session, &frame_data, spans);
             if let Some(ov) = &overlay_view {
                 render_overlay(f, ov, theme);
             }
