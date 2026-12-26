@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic unit tests for `.github/scripts/select_ci.py` (issue #28)."""
+"""Deterministic unit tests for `.github/scripts/select_ci.py` (#28, #31)."""
 
 from __future__ import annotations
 
@@ -67,64 +67,110 @@ SAMPLE_METADATA = {
     ],
 }
 
+PORTABLE_SOURCES = {"crates/stub/src/lib.rs": "pub fn add(a: u32, b: u32) -> u32 { a + b }\n"}
+
 
 def run_select(name_status: str, **kwargs):
     paths = select_ci.parse_name_status(name_status)
-    return select_ci.select_ci(paths, SAMPLE_METADATA, repo_root="/repo", **kwargs)
+    kwargs.setdefault("repo_root", "/repo")
+    kwargs.setdefault("source_overrides", PORTABLE_SOURCES)
+    return select_ci.select_ci(paths, SAMPLE_METADATA, **kwargs)
 
 
 class SelectCiTests(unittest.TestCase):
-    def test_cli_only_skips_wasm_and_other_crates(self):
-        sel = run_select("M\tcrates/axon-cli/src/lib.rs\n")
+    def test_portable_cli_only_skips_macos_and_wasm(self):
+        sel = run_select("M\tcrates/axon-cli/src/shaping_spike.rs\n")
         self.assertEqual(sel.mode, "scoped")
+        self.assertEqual(sel.tier, "portable")
         self.assertTrue(sel.run_fmt)
         self.assertTrue(sel.run_native)
         self.assertFalse(sel.run_wasm)
         self.assertFalse(sel.check_wasm_core)
         self.assertEqual(sel.affected_crates, ["axon-cli"])
         self.assertEqual(sel.native_packages, ["axon-cli"])
-        self.assertEqual(
-            sel.native_os, ["ubuntu-latest", "macos-latest", "windows-latest"]
-        )
-
-    def test_web_only_runs_wasm_and_ubuntu_native(self):
-        sel = run_select("M\tcrates/axon-web/browser.mjs\n")
-        self.assertEqual(sel.mode, "scoped")
-        self.assertTrue(sel.run_native)
-        self.assertTrue(sel.run_wasm)
-        self.assertFalse(sel.check_wasm_core)
-        self.assertEqual(sel.affected_crates, ["axon-web"])
         self.assertEqual(sel.native_os, ["ubuntu-latest"])
 
-    def test_platform_only_keeps_all_native_oses_and_skips_wasm(self):
-        sel = run_select("M\tcrates/axon-platform/src/native.rs\n")
+    def test_cli_with_std_process_keeps_all_three_oses(self):
+        sel = run_select(
+            "M\tcrates/axon-cli/examples/m0_startup_shaping.rs\n",
+            source_overrides={
+                "crates/axon-cli/examples/m0_startup_shaping.rs": "use std::process::Command;\n"
+            },
+        )
         self.assertEqual(sel.mode, "scoped")
-        self.assertTrue(sel.run_native)
+        self.assertEqual(sel.tier, "os-specific")
         self.assertFalse(sel.run_wasm)
-        self.assertEqual(sel.affected_crates, ["axon-platform"])
         self.assertEqual(
             sel.native_os, ["ubuntu-latest", "macos-latest", "windows-latest"]
         )
 
-    def test_buffer_change_triggers_transitive_core_and_web_and_wasm(self):
+    def test_portable_buffer_and_core_run_linux_and_wasm_without_macos(self):
         sel = run_select("M\tcrates/axon-buffer/src/lib.rs\n")
         self.assertEqual(sel.mode, "scoped")
+        self.assertEqual(sel.tier, "portable")
         self.assertTrue(sel.run_native)
         self.assertTrue(sel.run_wasm)
         self.assertTrue(sel.check_wasm_core)
         self.assertEqual(
             sel.affected_crates, ["axon-buffer", "axon-core", "axon-web"]
         )
-        self.assertEqual(
-            sel.native_os, ["ubuntu-latest", "macos-latest", "windows-latest"]
-        )
+        self.assertEqual(sel.native_os, ["ubuntu-latest"])
 
-    def test_core_change_triggers_transitive_web_and_wasm(self):
-        sel = run_select("M\tcrates/axon-core/src/lib.rs\n")
+        core = run_select("M\tcrates/axon-core/src/lib.rs\n")
+        self.assertEqual(core.tier, "portable")
+        self.assertTrue(core.run_wasm)
+        self.assertTrue(core.check_wasm_core)
+        self.assertEqual(core.affected_crates, ["axon-core", "axon-web"])
+        self.assertEqual(core.native_os, ["ubuntu-latest"])
+
+    def test_web_only_runs_wasm_and_ubuntu_native(self):
+        sel = run_select("M\tcrates/axon-web/browser.mjs\n")
         self.assertEqual(sel.mode, "scoped")
+        self.assertEqual(sel.tier, "portable")
+        self.assertTrue(sel.run_native)
         self.assertTrue(sel.run_wasm)
-        self.assertTrue(sel.check_wasm_core)
-        self.assertEqual(sel.affected_crates, ["axon-core", "axon-web"])
+        self.assertFalse(sel.check_wasm_core)
+        self.assertEqual(sel.affected_crates, ["axon-web"])
+        self.assertEqual(sel.native_os, ["ubuntu-latest"])
+
+    def test_platform_and_tui_keep_all_native_oses(self):
+        for path, crate in [
+            ("crates/axon-platform/src/native.rs", "axon-platform"),
+            ("crates/axon-tui/src/lib.rs", "axon-tui"),
+        ]:
+            with self.subTest(crate=crate):
+                sel = run_select(f"M\t{path}\n")
+                self.assertEqual(sel.mode, "scoped")
+                self.assertEqual(sel.tier, "os-specific")
+                self.assertFalse(sel.run_wasm)
+                self.assertEqual(sel.affected_crates, [crate])
+                self.assertEqual(
+                    sel.native_os,
+                    ["ubuntu-latest", "macos-latest", "windows-latest"],
+                )
+
+    def test_os_specific_source_patterns_force_all_native_oses(self):
+        samples = [
+            '#[cfg(target_os = "macos")] fn f() {}',
+            "#[cfg(unix)] fn f() {}",
+            "#[cfg(windows)] fn f() {}",
+            "use std::os::unix::fs::PermissionsExt;",
+            "use std::fs::File;",
+            'extern "C" { fn foo(); }',
+            '#[link(name = "z")] extern "C" {}',
+            "pub fn bad() { unsafe {} }",
+        ]
+        for snippet in samples:
+            with self.subTest(snippet=snippet):
+                sel = run_select(
+                    "M\tcrates/axon-core/src/lib.rs\n",
+                    source_overrides={"crates/axon-core/src/lib.rs": snippet},
+                )
+                self.assertEqual(sel.tier, "os-specific")
+                self.assertEqual(
+                    sel.native_os,
+                    ["ubuntu-latest", "macos-latest", "windows-latest"],
+                )
 
     def test_shared_config_and_workflow_trigger_full(self):
         for path in [
@@ -138,16 +184,35 @@ class SelectCiTests(unittest.TestCase):
             with self.subTest(path=path):
                 sel = run_select(f"M\t{path}\n")
                 self.assertEqual(sel.mode, "full")
+                self.assertEqual(sel.tier, "full")
                 self.assertTrue(sel.run_native)
                 self.assertTrue(sel.run_wasm)
                 self.assertTrue(sel.check_wasm_core)
                 self.assertEqual(sel.native_packages, [])
+
+    def test_schedule_and_release_tags_force_full(self):
+        sched = select_ci.select_ci(
+            [], SAMPLE_METADATA, event_name="schedule"
+        )
+        self.assertEqual(sched.mode, "full")
+        self.assertEqual(sched.tier, "full")
+        self.assertEqual(
+            sched.native_os, ["ubuntu-latest", "macos-latest", "windows-latest"]
+        )
+
+        tag = select_ci.select_ci(
+            [], SAMPLE_METADATA, event_name="push", git_ref="refs/tags/v0.1.0-rc.1"
+        )
+        self.assertEqual(tag.mode, "full")
+        self.assertEqual(tag.tier, "full")
+        self.assertTrue(tag.run_wasm)
 
     def test_docs_only_skips_heavy_builds(self):
         sel = run_select(
             "M\tREADME.md\nM\tADR-001.md\nA\tdocs/ci-selection.md\n"
         )
         self.assertEqual(sel.mode, "docs-only")
+        self.assertEqual(sel.tier, "docs-only")
         self.assertFalse(sel.run_fmt)
         self.assertFalse(sel.run_native)
         self.assertFalse(sel.run_wasm)
@@ -158,13 +223,38 @@ class SelectCiTests(unittest.TestCase):
             "R090\tcrates/axon-cli/src/helper.rs\tcrates/axon-platform/src/helper.rs\n"
         )
         self.assertEqual(sel.mode, "scoped")
+        self.assertEqual(sel.tier, "os-specific")
         self.assertEqual(sel.affected_crates, ["axon-cli", "axon-platform"])
         self.assertFalse(sel.run_wasm)
 
-    def test_deletion_marks_owning_crate(self):
-        sel = run_select("D\tcrates/axon-cli/src/old.rs\n")
-        self.assertEqual(sel.mode, "scoped")
-        self.assertEqual(sel.affected_crates, ["axon-cli"])
+    def test_deleted_source_conservatively_keeps_all_three_oses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cli_dir = root / "crates" / "axon-cli" / "src"
+            cli_dir.mkdir(parents=True)
+            (cli_dir / "lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+            meta = {
+                "workspace_root": str(root),
+                "workspace_members": ["axon-cli"],
+                "packages": [
+                    {
+                        "id": "axon-cli",
+                        "name": "axon-cli",
+                        "manifest_path": str(root / "crates" / "axon-cli" / "Cargo.toml"),
+                        "dependencies": [],
+                    }
+                ],
+            }
+            sel = select_ci.select_ci(
+                ["crates/axon-cli/src/deleted.rs"],
+                meta,
+                repo_root=str(root),
+            )
+            self.assertEqual(sel.mode, "scoped")
+            self.assertEqual(sel.tier, "os-specific")
+            self.assertEqual(
+                sel.native_os, ["ubuntu-latest", "macos-latest", "windows-latest"]
+            )
 
     def test_new_or_unknown_crate_fails_safe_to_full(self):
         for path in [
@@ -253,13 +343,29 @@ class SelectCiTests(unittest.TestCase):
             )[0]
         )
 
-    def test_cli_writes_github_output(self):
+    def test_cli_writes_github_output_for_portable_crate(self):
         with tempfile.TemporaryDirectory() as tmp:
-            meta = Path(tmp) / "meta.json"
-            diff = Path(tmp) / "diff.txt"
-            out = Path(tmp) / "gh_out.txt"
-            meta.write_text(json.dumps(SAMPLE_METADATA), encoding="utf-8")
-            diff.write_text("M\tcrates/axon-cli/src/lib.rs\n", encoding="utf-8")
+            root = Path(tmp)
+            core_dir = root / "crates" / "axon-core" / "src"
+            core_dir.mkdir(parents=True)
+            (core_dir / "lib.rs").write_text("pub fn pure() {}\n", encoding="utf-8")
+            meta_data = {
+                "workspace_root": str(root),
+                "workspace_members": ["axon-core"],
+                "packages": [
+                    {
+                        "id": "axon-core",
+                        "name": "axon-core",
+                        "manifest_path": str(root / "crates" / "axon-core" / "Cargo.toml"),
+                        "dependencies": [],
+                    }
+                ],
+            }
+            meta = root / "meta.json"
+            diff = root / "diff.txt"
+            out = root / "gh_out.txt"
+            meta.write_text(json.dumps(meta_data), encoding="utf-8")
+            diff.write_text("M\tcrates/axon-core/src/lib.rs\n", encoding="utf-8")
             rc = select_ci.main(
                 [
                     "--metadata",
@@ -267,7 +373,11 @@ class SelectCiTests(unittest.TestCase):
                     "--name-status-file",
                     str(diff),
                     "--repo-root",
-                    "/repo",
+                    str(root),
+                    "--event",
+                    "pull_request",
+                    "--ref",
+                    "refs/pull/1/merge",
                     "--github-output",
                     str(out),
                 ]
@@ -275,8 +385,8 @@ class SelectCiTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             content = out.read_text(encoding="utf-8")
             self.assertIn("mode=scoped\n", content)
-            self.assertIn("native_packages_args=-p axon-cli\n", content)
-            self.assertIn("run_wasm=false\n", content)
+            self.assertIn("tier=portable\n", content)
+            self.assertIn('native_os_json=["ubuntu-latest"]\n', content)
 
 
 if __name__ == "__main__":
