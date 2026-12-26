@@ -259,7 +259,7 @@ pub fn format_status(
     let line_1 = snapshot.line_range.start.saturating_add(1);
     format!(
         "{label}{dirty}{ro} | r{} | L{line_1} | {eol}{bom} | Ctrl+Q quit",
-        snapshot.revision.0
+        snapshot.revision.get()
     )
 }
 
@@ -447,11 +447,7 @@ mod tests {
     #[test]
     fn frame_reads_authoritative_editor_without_duplicate_buffer() {
         let mut fs = InMemoryFs::new();
-        fs.put_file(
-            "demo.txt",
-            b"\xef\xbb\xbfline1\r\nline2\r\n".to_vec(),
-            false,
-        );
+        fs.seed_file("demo.txt", b"\xef\xbb\xbfline1\r\nline2\r\n".to_vec());
 
         let mut session = DocumentSession::open_from_fs(
             &fs,
