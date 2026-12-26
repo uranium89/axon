@@ -147,6 +147,9 @@ pub struct RecoveryEntry {
     pub doc_key: String,
     pub target_path: String,
     pub base_hash: Option<ContentHash>,
+    /// Original on-disk base file length in bytes when known (`None` for new
+    /// files or legacy v1 recovery records).
+    pub base_len: Option<u64>,
     pub bytes: Vec<u8>,
     pub created_at_ms: u64,
 }

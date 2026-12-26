@@ -21,7 +21,7 @@ pub use editor::{
 };
 pub use persistence::{
     checkpoint_recovery, clear_recovery, open_from_fs, reload_from_fs, restore_recovery,
-    save_to_fs, PersistenceError, ReloadOutcome, SavedState,
+    save_to_fs, BaseVersion, PersistenceError, ReloadOutcome, SavedState,
 };
 pub use search::{
     find_matches, plan_replace_all, replace_all_in_document, CancelToken, ReplaceAllError,

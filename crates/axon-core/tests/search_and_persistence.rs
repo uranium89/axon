@@ -1,11 +1,13 @@
 use axon_core::{
     checkpoint_recovery, clear_recovery, find_matches, open_from_fs, plan_replace_all,
-    reload_from_fs, replace_all_in_document, restore_recovery, save_to_fs, CancelToken, Document,
-    EditError, HistoryLimits, PersistenceError, ReloadOutcome, ReplaceAllError, SearchError,
-    SearchOptions,
+    reload_from_fs, replace_all_in_document, restore_recovery, save_to_fs, BaseVersion,
+    CancelToken, Document, EditError, HistoryLimits, PersistenceError, ReloadOutcome,
+    ReplaceAllError, SavedState, SearchError, SearchOptions,
 };
 use axon_platform::memory::{MemoryFileSystem, MemoryRecoveryJournal, SaveFault};
-use axon_platform::{Durability, FakeClock, SaveError, SymlinkPolicy};
+use axon_platform::{
+    ContentHash, Durability, FakeClock, RecoveryEntry, RecoveryJournal, SaveError, SymlinkPolicy,
+};
 
 #[test]
 fn search_handles_unicode_case_insensitive_overlapping_and_bounds() {
@@ -77,6 +79,18 @@ fn cancelled_search_and_replace_leave_document_untouched() {
         Err(SearchError::Cancelled)
     );
     assert_eq!(
+        find_matches(
+            doc.buffer(),
+            "alpha",
+            SearchOptions {
+                case_sensitive: true,
+                max_matches: Some(1),
+            },
+            Some(&cancel),
+        ),
+        Err(SearchError::Cancelled)
+    );
+    assert_eq!(
         replace_all_in_document(
             &mut doc,
             rev,
@@ -144,7 +158,7 @@ fn replace_all_preview_and_single_undo_group() {
 }
 
 #[test]
-fn open_save_conflict_failure_and_reload_round_trip() {
+fn open_save_conflict_failure_dirty_undo_and_reload_round_trip() {
     let mut fs = MemoryFileSystem::new();
     let initial = "\u{feff}line1\r\nline2\r\n";
     fs.seed_file("/ws/note.txt", initial.as_bytes());
@@ -153,6 +167,13 @@ fn open_save_conflict_failure_and_reload_round_trip() {
         open_from_fs(&fs, "/ws/note.txt", None, HistoryLimits::default()).unwrap();
     assert!(!state.is_dirty(&doc));
     assert_eq!(doc.text(), initial);
+
+    // Edit and undo back to saved text: monotonic revision keeps is_dirty == true.
+    doc.replace(doc.revision(), 8..8, "!").unwrap();
+    assert!(state.is_dirty(&doc));
+    doc.undo().unwrap();
+    assert_eq!(doc.text(), initial);
+    assert!(state.is_dirty(&doc));
 
     // Clean edit & save preserves BOM + CRLF and clears dirty state.
     doc.replace(doc.revision(), 8..8, "!").unwrap();
@@ -228,33 +249,174 @@ fn open_save_conflict_failure_and_reload_round_trip() {
 }
 
 #[test]
-fn recovery_journal_checkpoint_restore_and_clear() {
+fn recovery_preserves_true_base_len_and_stays_dirty_on_change_length_and_conflict() {
     let mut fs = MemoryFileSystem::new();
     let mut journal = MemoryRecoveryJournal::new();
     let mut clock = FakeClock::new(1_000);
-    fs.seed_file("/ws/draft.rs", b"fn main() {}\n");
+    fs.seed_file("/ws/hello.txt", b"hello");
 
     let (mut doc, state) =
-        open_from_fs(&fs, "/ws/draft.rs", None, HistoryLimits::default()).unwrap();
-    doc.replace(doc.revision(), 11..11, " /* unsaved */")
-        .unwrap();
+        open_from_fs(&fs, "/ws/hello.txt", None, HistoryLimits::default()).unwrap();
+    // Change file length from 5 bytes ("hello") -> 11 bytes ("hello world").
+    doc.replace(doc.revision(), 5..5, " world").unwrap();
     clock.advance(500);
+    checkpoint_recovery(&mut journal, &clock, "hello-1", &doc, &state).unwrap();
 
-    checkpoint_recovery(&mut journal, &clock, "draft-1", &doc, &state).unwrap();
-    let (restored_doc, restored_state) =
-        restore_recovery(&journal, "draft-1", HistoryLimits::default())
+    // 1) Restored doc carries TRUE base length (5), NOT recovered length (11), and is DIRTY.
+    let (restored_doc, mut restored_state) =
+        restore_recovery(&journal, "hello-1", HistoryLimits::default())
             .unwrap()
             .unwrap();
-    assert_eq!(restored_doc.text(), "fn main() { /* unsaved */}\n");
-    assert_eq!(restored_state.path, "/ws/draft.rs");
+    assert_eq!(restored_doc.text(), "hello world");
+    assert!(restored_state.is_dirty(&restored_doc));
+    assert_eq!(restored_state.version().unwrap().len, 5);
     assert_eq!(
-        restored_state.version.unwrap().hash,
-        state.version.unwrap().hash
+        restored_state.version().unwrap().hash,
+        state.version().unwrap().hash
     );
 
-    clear_recovery(&mut journal, "draft-1").unwrap();
+    // Save to UNCHANGED base succeeds cleanly and clears dirty state.
+    save_to_fs(
+        &mut fs,
+        &restored_doc,
+        &mut restored_state,
+        SymlinkPolicy::Reject,
+        Durability::SyncFile,
+    )
+    .unwrap();
+    assert!(!restored_state.is_dirty(&restored_doc));
+    assert_eq!(fs.raw_bytes("/ws/hello.txt").unwrap(), b"hello world");
+
+    // 2) Changed disk base -> save conflicts AND reload reports Conflict without overwriting recovery.
+    fs.seed_file("/ws/hello.txt", b"EXTERNAL CHANGE");
+    let (conflict_doc, mut conflict_state) =
+        restore_recovery(&journal, "hello-1", HistoryLimits::default())
+            .unwrap()
+            .unwrap();
+    assert!(conflict_state.is_dirty(&conflict_doc));
+    let err = save_to_fs(
+        &mut fs,
+        &conflict_doc,
+        &mut conflict_state,
+        SymlinkPolicy::Reject,
+        Durability::SyncFile,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        PersistenceError::Save(SaveError::Conflict(_))
+    ));
+    let mut conflict_doc = conflict_doc;
+    let reload = reload_from_fs(&fs, &mut conflict_doc, &mut conflict_state, None).unwrap();
+    assert!(matches!(reload, ReloadOutcome::Conflict { .. }));
+    assert_eq!(conflict_doc.text(), "hello world");
+
+    // 3) Clear removes the checkpoint cleanly.
+    clear_recovery(&mut journal, "hello-1").unwrap();
     assert_eq!(
-        restore_recovery(&journal, "draft-1", HistoryLimits::default()).unwrap(),
+        restore_recovery(&journal, "hello-1", HistoryLimits::default()).unwrap(),
         None
     );
+}
+
+#[test]
+fn recovery_handles_new_file_deleted_base_and_legacy_hash_only_records() {
+    let mut fs = MemoryFileSystem::new();
+    let mut journal = MemoryRecoveryJournal::new();
+    let clock = FakeClock::new(2_000);
+
+    // 1) Unsaved new file (no base on disk).
+    let new_doc = Document::new("brand new".into());
+    let new_state = SavedState {
+        path: "/ws/new.txt".into(),
+        base: BaseVersion::NewFile,
+        saved_revision: None,
+    };
+    assert!(new_state.is_dirty(&new_doc));
+    checkpoint_recovery(&mut journal, &clock, "new-1", &new_doc, &new_state).unwrap();
+    let (restored_new, mut restored_new_state) =
+        restore_recovery(&journal, "new-1", HistoryLimits::default())
+            .unwrap()
+            .unwrap();
+    assert_eq!(restored_new_state.base, BaseVersion::NewFile);
+    assert!(restored_new_state.is_dirty(&restored_new));
+    save_to_fs(
+        &mut fs,
+        &restored_new,
+        &mut restored_new_state,
+        SymlinkPolicy::Reject,
+        Durability::SyncFile,
+    )
+    .unwrap();
+    assert_eq!(fs.raw_bytes("/ws/new.txt").unwrap(), b"brand new");
+
+    // If a file now exists at the path, saving another recovered NewFile conflicts.
+    let (restored_again, mut restored_again_state) =
+        restore_recovery(&journal, "new-1", HistoryLimits::default())
+            .unwrap()
+            .unwrap();
+    assert!(matches!(
+        save_to_fs(
+            &mut fs,
+            &restored_again,
+            &mut restored_again_state,
+            SymlinkPolicy::Reject,
+            Durability::SyncFile,
+        )
+        .unwrap_err(),
+        PersistenceError::Save(SaveError::Conflict(_))
+    ));
+
+    // 2) Legacy v1 record (base_hash present, base_len absent -> BaseVersion::HashOnly).
+    fs.seed_file("/ws/legacy.txt", b"orig");
+    let legacy_entry = RecoveryEntry {
+        doc_key: "legacy-1".into(),
+        target_path: "/ws/legacy.txt".into(),
+        base_hash: Some(ContentHash::compute(b"orig")),
+        base_len: None,
+        bytes: b"recovered longer content".to_vec(),
+        created_at_ms: 3_000,
+    };
+    journal.checkpoint(&legacy_entry).unwrap();
+
+    let (legacy_doc, mut legacy_state) =
+        restore_recovery(&journal, "legacy-1", HistoryLimits::default())
+            .unwrap()
+            .unwrap();
+    assert!(legacy_state.is_dirty(&legacy_doc));
+    assert_eq!(legacy_state.version(), None);
+    assert!(matches!(legacy_state.base, BaseVersion::HashOnly(_)));
+
+    // Matches disk hash -> save succeeds without fabricating length.
+    save_to_fs(
+        &mut fs,
+        &legacy_doc,
+        &mut legacy_state,
+        SymlinkPolicy::Reject,
+        Durability::SyncFile,
+    )
+    .unwrap();
+    assert!(!legacy_state.is_dirty(&legacy_doc));
+    assert_eq!(
+        fs.raw_bytes("/ws/legacy.txt").unwrap(),
+        b"recovered longer content"
+    );
+
+    // Disk hash differs -> legacy recovery conflicts cleanly.
+    fs.seed_file("/ws/legacy.txt", b"different");
+    let (legacy_conflict_doc, mut legacy_conflict_state) =
+        restore_recovery(&journal, "legacy-1", HistoryLimits::default())
+            .unwrap()
+            .unwrap();
+    assert!(matches!(
+        save_to_fs(
+            &mut fs,
+            &legacy_conflict_doc,
+            &mut legacy_conflict_state,
+            SymlinkPolicy::Reject,
+            Durability::SyncFile,
+        )
+        .unwrap_err(),
+        PersistenceError::Save(SaveError::Conflict(_))
+    ));
 }

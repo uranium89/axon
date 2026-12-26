@@ -32,7 +32,7 @@ impl CancelToken {
 /// Options controlling literal search behavior and bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchOptions {
-    /// When `false`, ASCII letters are matched case-insensitively.
+    /// When `false`, **ASCII letters only** are matched case-insensitively.
     pub case_sensitive: bool,
     /// Optional cap on the number of matches returned.
     pub max_matches: Option<usize>,
@@ -82,8 +82,15 @@ impl From<EditError> for ReplaceAllError {
 
 /// Find non-overlapping literal occurrences of `query` in `buffer`.
 ///
-/// Honors `options.max_matches` and checks `cancel` cooperatively. Matches
-/// never split UTF-8 scalars; ranges are half-open UTF-8 byte offsets.
+/// Honors `options.max_matches` and checks `cancel` cooperatively at entry,
+/// every 1024 iterations, and before returning (including short scans and
+/// `max_matches` early exits). Matches never split UTF-8 scalars or existing
+/// CRLF pairs; ranges are half-open UTF-8 byte offsets.
+///
+/// Limitations:
+/// - `case_sensitive: false` performs **ASCII-only** case folding.
+/// - Currently materializes `buffer.to_string()`; bounded chunked scanning for
+///   100 MiB fixtures is tracked as a follow-up under #12 (E10).
 pub fn find_matches(
     buffer: &TextBuffer,
     query: &str,
@@ -143,6 +150,10 @@ pub fn find_matches(
             }
         }
         pos += 1;
+    }
+
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(SearchError::Cancelled);
     }
 
     Ok(matches)
