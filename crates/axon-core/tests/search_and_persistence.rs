@@ -263,7 +263,7 @@ fn recovery_preserves_true_base_len_and_stays_dirty_on_change_length_and_conflic
     checkpoint_recovery(&mut journal, &clock, "hello-1", &doc, &state).unwrap();
 
     // 1) Restored doc carries TRUE base length (5), NOT recovered length (11), and is DIRTY.
-    let (restored_doc, mut restored_state) =
+    let (mut restored_doc, mut restored_state) =
         restore_recovery(&journal, "hello-1", HistoryLimits::default())
             .unwrap()
             .unwrap();
@@ -274,6 +274,13 @@ fn recovery_preserves_true_base_len_and_stays_dirty_on_change_length_and_conflic
         restored_state.version().unwrap().hash,
         state.version().unwrap().hash
     );
+
+    // Unchanged base with recovered dirty doc returns Unchanged without altering doc.
+    assert_eq!(
+        reload_from_fs(&fs, &mut restored_doc, &mut restored_state, None).unwrap(),
+        ReloadOutcome::Unchanged
+    );
+    assert_eq!(restored_doc.text(), "hello world");
 
     // Save to UNCHANGED base succeeds cleanly and clears dirty state.
     save_to_fs(
@@ -420,4 +427,47 @@ fn recovery_handles_new_file_deleted_base_and_legacy_hash_only_records() {
         .unwrap_err(),
         PersistenceError::Save(SaveError::Conflict(_))
     ));
+}
+
+#[test]
+fn dirty_unchanged_reload_and_deleted_known_base_preserve_edits() {
+    let mut fs = MemoryFileSystem::new();
+    fs.seed_file("/ws/deleted.txt", b"original");
+
+    let (mut doc, mut state) =
+        open_from_fs(&fs, "/ws/deleted.txt", None, HistoryLimits::default()).unwrap();
+    doc.replace(doc.revision(), 8..8, " unsaved").unwrap();
+    assert!(state.is_dirty(&doc));
+
+    // Unchanged base with ordinary dirty doc returns Unchanged without altering edits.
+    assert_eq!(
+        reload_from_fs(&fs, &mut doc, &mut state, None).unwrap(),
+        ReloadOutcome::Unchanged
+    );
+    assert_eq!(doc.text(), "original unsaved");
+
+    // Delete known base file on disk: save must conflict (no silent recreate)
+    // and reload must return NotFound while preserving unsaved edits.
+    fs.remove("/ws/deleted.txt");
+    let save_err = save_to_fs(
+        &mut fs,
+        &doc,
+        &mut state,
+        SymlinkPolicy::Reject,
+        Durability::SyncFile,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        save_err,
+        PersistenceError::Save(SaveError::Conflict(_))
+    ));
+    assert_eq!(fs.raw_bytes("/ws/deleted.txt"), None);
+
+    let reload_err = reload_from_fs(&fs, &mut doc, &mut state, None).unwrap_err();
+    assert!(matches!(
+        reload_err,
+        PersistenceError::Load(axon_platform::LoadError::NotFound)
+    ));
+    assert_eq!(doc.text(), "original unsaved");
+    assert!(state.is_dirty(&doc));
 }

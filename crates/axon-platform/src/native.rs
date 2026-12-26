@@ -928,4 +928,61 @@ mod tests {
         journal.clear("main.rs-01").unwrap();
         assert_eq!(journal.load("main.rs-01").unwrap(), None);
     }
+
+    #[test]
+    fn native_recovery_v1_legacy_decode_and_v2_bounds_checks() {
+        // Real AXONREC1 v1 serialized fixture (no base_len field).
+        let doc_key = "legacy-v1";
+        let target_path = "/repo/src/old.rs";
+        let payload = b"recovered v1 bytes";
+        let base_hash = ContentHash::compute(b"orig");
+        let payload_hash = ContentHash::compute(payload);
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(JOURNAL_MAGIC);
+        v1.extend_from_slice(&123_456u64.to_le_bytes());
+        v1.push(1);
+        v1.extend_from_slice(base_hash.as_bytes());
+        v1.extend_from_slice(&(doc_key.len() as u32).to_le_bytes());
+        v1.extend_from_slice(&(target_path.len() as u32).to_le_bytes());
+        v1.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        v1.extend_from_slice(doc_key.as_bytes());
+        v1.extend_from_slice(target_path.as_bytes());
+        v1.extend_from_slice(payload);
+        v1.extend_from_slice(payload_hash.as_bytes());
+
+        let decoded = decode_recovery_entry(&v1).unwrap();
+        assert_eq!(decoded.doc_key, doc_key);
+        assert_eq!(decoded.target_path, target_path);
+        assert_eq!(decoded.base_hash, Some(base_hash));
+        assert_eq!(decoded.base_len, None);
+        assert_eq!(decoded.bytes, payload);
+        assert_eq!(decoded.created_at_ms, 123_456);
+
+        // AXONREC2 bad base_len tag rejected.
+        let v2_entry = RecoveryEntry {
+            doc_key: "v2-check".into(),
+            target_path: "/repo/a.rs".into(),
+            base_hash: Some(base_hash),
+            base_len: Some(4),
+            bytes: b"new".to_vec(),
+            created_at_ms: 9,
+        };
+        let mut bad_tag = encode_recovery_entry(&v2_entry).unwrap();
+        bad_tag[49] = 2;
+        assert!(matches!(
+            decode_recovery_entry(&bad_tag),
+            Err(RecoveryError::Corrupt(_))
+        ));
+
+        // AXONREC2 truncated header / record length rejected.
+        let valid_v2 = encode_recovery_entry(&v2_entry).unwrap();
+        assert!(matches!(
+            decode_recovery_entry(&valid_v2[..70]),
+            Err(RecoveryError::Corrupt(_))
+        ));
+        assert!(matches!(
+            decode_recovery_entry(&valid_v2[..valid_v2.len() - 1]),
+            Err(RecoveryError::Corrupt(_))
+        ));
+    }
 }

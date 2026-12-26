@@ -194,7 +194,7 @@ pub fn reload_from_fs(
         BaseVersion::HashOnly(h) => h == loaded.version.hash,
         BaseVersion::NewFile => false,
     };
-    if matches_base && !state.is_dirty(doc) {
+    if matches_base {
         return Ok(ReloadOutcome::Unchanged);
     }
     if state.is_dirty(doc) {
