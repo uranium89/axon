@@ -290,7 +290,7 @@ impl Document {
         let (step, changes) = self.apply_sorted_edits(&sorted)?;
 
         self.revision = Revision(next_rev);
-        if !matches!(tx.origin, Origin::Undo | Origin::Redo) && !step.forward_edits.is_empty() {
+        if !matches!(tx.origin, Origin::Undo | Origin::Redo) && step.byte_cost > 0 {
             self.clear_redo();
             self.push_undo(tx.undo_group, tx.origin, step);
         }
@@ -321,8 +321,17 @@ impl Document {
 
         let mut all_changes = Vec::new();
         let mut step_changes = Vec::with_capacity(entry.steps.len());
-        for step in entry.steps.iter().rev() {
-            let sorted = validate_and_sort_edits(&self.buffer, &step.inverse_edits)?;
+        for (idx, step) in entry.steps.iter().rev().enumerate() {
+            let sorted = match validate_and_sort_edits(&self.buffer, &step.inverse_edits) {
+                Ok(s) => s,
+                Err(err) => {
+                    if idx == 0 {
+                        self.history_bytes = self.history_bytes.saturating_add(entry.byte_cost);
+                        self.undo_stack.push(entry);
+                    }
+                    return Err(err);
+                }
+            };
             let (_, changes) = self.apply_sorted_edits(&sorted)?;
             all_changes.extend(changes.iter().cloned());
             step_changes.push(changes);
@@ -361,8 +370,17 @@ impl Document {
 
         let mut all_changes = Vec::new();
         let mut step_changes = Vec::with_capacity(entry.steps.len());
-        for step in &entry.steps {
-            let sorted = validate_and_sort_edits(&self.buffer, &step.forward_edits)?;
+        for (idx, step) in entry.steps.iter().enumerate() {
+            let sorted = match validate_and_sort_edits(&self.buffer, &step.forward_edits) {
+                Ok(s) => s,
+                Err(err) => {
+                    if idx == 0 {
+                        self.history_bytes = self.history_bytes.saturating_add(entry.byte_cost);
+                        self.redo_stack.push(entry);
+                    }
+                    return Err(err);
+                }
+            };
             let (_, changes) = self.apply_sorted_edits(&sorted)?;
             all_changes.extend(changes.iter().cloned());
             step_changes.push(changes);
@@ -438,6 +456,15 @@ impl Document {
             });
         }
 
+        let inverse_edits = normalize_inverse_edits_for_crlf(&self.buffer, inverse_edits);
+        let stored_inverse_bytes: usize = inverse_edits
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(e.replacement.len()));
+        let forward_bytes: usize = sorted
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(e.replacement.len()));
+        let byte_cost = byte_cost.max(stored_inverse_bytes.saturating_add(forward_bytes));
+
         Ok((
             EditStep {
                 inverse_edits,
@@ -500,4 +527,45 @@ fn validate_and_sort_edits(buffer: &TextBuffer, edits: &[Edit]) -> Result<Vec<Ed
         }
     }
     Ok(sorted)
+}
+
+fn is_inside_crlf(buffer: &TextBuffer, offset: usize) -> bool {
+    let rope = buffer.rope();
+    offset > 0
+        && offset < rope.len_bytes()
+        && rope.byte(offset - 1) == b'\r'
+        && rope.byte(offset) == b'\n'
+}
+
+/// Ensures post-edit inverse edits never have a start, end, or shared boundary
+/// inside a CRLF pair created across an edit boundary.
+///
+/// Adjacent edits whose shared boundary splits `\r\n` are coalesced first,
+/// then any outer edge still inside `\r\n` is widened by 1 byte to include the
+/// pairing `\r` or `\n` verbatim.
+fn normalize_inverse_edits_for_crlf(buffer: &TextBuffer, inverse_edits: Vec<Edit>) -> Vec<Edit> {
+    let mut coalesced: Vec<Edit> = Vec::with_capacity(inverse_edits.len());
+    for edit in inverse_edits {
+        if let Some(prev) = coalesced.last_mut() {
+            if prev.end_byte == edit.start_byte && is_inside_crlf(buffer, edit.start_byte) {
+                prev.end_byte = edit.end_byte;
+                prev.replacement.push_str(&edit.replacement);
+                continue;
+            }
+        }
+        coalesced.push(edit);
+    }
+
+    for edit in &mut coalesced {
+        if is_inside_crlf(buffer, edit.start_byte) {
+            edit.start_byte -= 1;
+            edit.replacement.insert(0, '\r');
+        }
+        if is_inside_crlf(buffer, edit.end_byte) {
+            edit.end_byte += 1;
+            edit.replacement.push('\n');
+        }
+    }
+
+    coalesced
 }

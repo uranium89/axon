@@ -348,3 +348,134 @@ fn undo_redo_restores_exact_selections_and_handles_duplicate_inserts() {
     doc.redo().unwrap();
     assert_eq!(doc.text(), "xABy");
 }
+
+#[test]
+fn crlf_created_across_edit_boundaries_round_trips_undo_redo() {
+    // 1) Insert LF after lone CR.
+    let mut doc = Document::new("a\rb".into());
+    doc.replace(doc.revision(), 2..2, "\n").unwrap();
+    assert_eq!(doc.text(), "a\r\nb");
+    doc.undo().unwrap();
+    assert_eq!(doc.text(), "a\rb");
+    doc.redo().unwrap();
+    assert_eq!(doc.text(), "a\r\nb");
+
+    // 2) Insert CR before lone LF.
+    let mut doc = Document::new("a\nb".into());
+    doc.replace(doc.revision(), 1..1, "\r").unwrap();
+    assert_eq!(doc.text(), "a\r\nb");
+    doc.undo().unwrap();
+    assert_eq!(doc.text(), "a\nb");
+    doc.redo().unwrap();
+    assert_eq!(doc.text(), "a\r\nb");
+
+    // 3) Delete text between CR and LF.
+    let mut doc = Document::new("a\rX\nb".into());
+    doc.replace(doc.revision(), 2..3, "").unwrap();
+    assert_eq!(doc.text(), "a\r\nb");
+    doc.undo().unwrap();
+    assert_eq!(doc.text(), "a\rX\nb");
+    doc.redo().unwrap();
+    assert_eq!(doc.text(), "a\r\nb");
+
+    // 4) Adjacent multi-edit creating CRLF across the shared boundary.
+    let mut doc = Document::with_id(DocumentId(4), "ab".into(), HistoryLimits::default());
+    let g = doc.next_undo_group();
+    doc.apply(user_transaction(
+        DocumentId(4),
+        doc.revision(),
+        g,
+        vec![Edit::new(0..1, "\r"), Edit::new(1..2, "\n")],
+    ))
+    .unwrap();
+    assert_eq!(doc.text(), "\r\n");
+    doc.undo().unwrap();
+    assert_eq!(doc.text(), "ab");
+    doc.redo().unwrap();
+    assert_eq!(doc.text(), "\r\n");
+
+    // 5) Three-edit chain spanning the new CRLF boundary.
+    let mut doc = Document::with_id(DocumentId(5), "ab".into(), HistoryLimits::default());
+    let g = doc.next_undo_group();
+    doc.apply(user_transaction(
+        DocumentId(5),
+        doc.revision(),
+        g,
+        vec![
+            Edit::new(0..1, "\r"),
+            Edit::new(1..1, ""),
+            Edit::new(1..2, "\n"),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(doc.text(), "\r\n");
+    doc.undo().unwrap();
+    assert_eq!(doc.text(), "ab");
+    doc.redo().unwrap();
+    assert_eq!(doc.text(), "\r\n");
+}
+
+#[test]
+fn noop_zero_byte_edit_does_not_pollute_history_or_clear_redo() {
+    let mut doc = Document::new("hi".into());
+    doc.replace(doc.revision(), 2..2, "!").unwrap();
+    assert_eq!(doc.history_stats().undo_groups, 1);
+
+    doc.undo().unwrap();
+    assert_eq!(doc.text(), "hi");
+    assert_eq!(doc.history_stats().redo_groups, 1);
+
+    // Pure zero-byte insert advances revision but preserves undo/redo history.
+    let rev_before = doc.revision();
+    doc.replace(rev_before, 0..0, "").unwrap();
+    assert_eq!(doc.revision().get(), rev_before.get() + 1);
+    assert_eq!(doc.history_stats().undo_groups, 0);
+    assert_eq!(doc.history_stats().redo_groups, 1);
+
+    doc.redo().unwrap();
+    assert_eq!(doc.text(), "hi!");
+}
+
+#[test]
+fn editor_selection_history_stays_aligned_when_max_groups_evicts() {
+    let limits = HistoryLimits {
+        max_bytes: 1024,
+        max_groups: 2,
+    };
+    let mut editor = Editor::new();
+    let doc_id = editor.open_document("".into(), limits);
+    let view = editor.open_view(doc_id).unwrap();
+
+    editor.dispatch(view, Command::Insert("a".into())).unwrap(); // caret 0 -> 1
+    editor.dispatch(view, Command::Insert("b".into())).unwrap(); // caret 1 -> 2
+                                                                 // Third group evicts group 1 while keeping undo_groups == 2.
+    editor.dispatch(view, Command::Insert("c".into())).unwrap(); // caret 2 -> 3
+    assert_eq!(
+        editor.document(doc_id).unwrap().history_stats().undo_groups,
+        2
+    );
+    assert_eq!(
+        editor
+            .document(doc_id)
+            .unwrap()
+            .history_stats()
+            .dropped_groups,
+        1
+    );
+
+    // Undoing "c" must restore caret to 2 (not stale snapshot from "b").
+    editor.dispatch(view, Command::Undo).unwrap();
+    assert_eq!(editor.document(doc_id).unwrap().text(), "ab");
+    assert_eq!(
+        editor.view(view).unwrap().selections.primary(),
+        Selection::caret(2)
+    );
+
+    // Undoing "b" must restore caret to 1.
+    editor.dispatch(view, Command::Undo).unwrap();
+    assert_eq!(editor.document(doc_id).unwrap().text(), "a");
+    assert_eq!(
+        editor.view(view).unwrap().selections.primary(),
+        Selection::caret(1)
+    );
+}

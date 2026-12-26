@@ -133,10 +133,10 @@ impl Editor {
             .documents
             .get_mut(&doc_id)
             .ok_or(EditorError::UnknownDocument)?;
-        let prev_undo = doc.history_stats().undo_groups;
+        let prev_stats = doc.history_stats();
         let changeset = doc.apply(tx)?;
         let stats = doc.history_stats();
-        self.sync_selection_history_after_apply(doc_id, prev_undo, stats, None);
+        self.sync_selection_history_after_apply(doc_id, prev_stats, stats, None);
         self.map_views_for_steps(doc_id, std::slice::from_ref(&changeset.changes), None);
         Ok(changeset)
     }
@@ -201,7 +201,7 @@ impl Editor {
                     .iter()
                     .map(|s| Edit::new(s.range(), text.clone()))
                     .collect();
-                let prev_undo = doc.history_stats().undo_groups;
+                let prev_stats = doc.history_stats();
                 let group = doc.next_undo_group();
                 let tx = Transaction {
                     document: doc_id,
@@ -218,7 +218,7 @@ impl Editor {
                     let after_sel = v.selections.clone();
                     self.sync_selection_history_after_apply(
                         doc_id,
-                        prev_undo,
+                        prev_stats,
                         stats,
                         Some(SelectionSnapshot {
                             view: view_id,
@@ -250,7 +250,7 @@ impl Editor {
                 if edits.is_empty() {
                     return Ok(None);
                 }
-                let prev_undo = doc.history_stats().undo_groups;
+                let prev_stats = doc.history_stats();
                 let group = doc.next_undo_group();
                 let cs = doc.apply(Transaction {
                     document: doc_id,
@@ -266,7 +266,7 @@ impl Editor {
                     let after_sel = v.selections.clone();
                     self.sync_selection_history_after_apply(
                         doc_id,
-                        prev_undo,
+                        prev_stats,
                         stats,
                         Some(SelectionSnapshot {
                             view: view_id,
@@ -299,7 +299,7 @@ impl Editor {
                 if edits.is_empty() {
                     return Ok(None);
                 }
-                let prev_undo = doc.history_stats().undo_groups;
+                let prev_stats = doc.history_stats();
                 let group = doc.next_undo_group();
                 let cs = doc.apply(Transaction {
                     document: doc_id,
@@ -315,7 +315,7 @@ impl Editor {
                     let after_sel = v.selections.clone();
                     self.sync_selection_history_after_apply(
                         doc_id,
-                        prev_undo,
+                        prev_stats,
                         stats,
                         Some(SelectionSnapshot {
                             view: view_id,
@@ -436,7 +436,7 @@ impl Editor {
     fn sync_selection_history_after_apply(
         &mut self,
         doc_id: DocumentId,
-        prev_undo: usize,
+        prev_stats: HistoryStats,
         stats: HistoryStats,
         snapshot: Option<SelectionSnapshot>,
     ) {
@@ -445,10 +445,17 @@ impl Editor {
             redo.clear();
         }
         let undo = self.undo_selections.entry(doc_id).or_default();
-        if stats.undo_groups > prev_undo {
+        let dropped_delta = stats
+            .dropped_groups
+            .saturating_sub(prev_stats.dropped_groups);
+        let added_new_group =
+            stats.undo_groups.saturating_add(dropped_delta) > prev_stats.undo_groups;
+        if added_new_group {
             undo.push(snapshot);
-        } else if let (Some(snap), Some(Some(existing))) = (snapshot, undo.last_mut()) {
-            existing.after = snap.after;
+        } else if stats.bytes != prev_stats.bytes {
+            if let (Some(snap), Some(Some(existing))) = (snapshot, undo.last_mut()) {
+                existing.after = snap.after;
+            }
         }
         while undo.len() > stats.undo_groups {
             undo.remove(0);
