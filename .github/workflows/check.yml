@@ -2,8 +2,12 @@ name: Rust checks
 on:
   push:
     branches: [main]
+    tags: ["v*", "rc*", "*-rc*"]
   pull_request:
     branches: [main]
+  schedule:
+    # Full cross-platform verification on main (03:00 UTC daily).
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       full:
@@ -24,6 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       mode: ${{ steps.select.outputs.mode }}
+      tier: ${{ steps.select.outputs.tier }}
       reason: ${{ steps.select.outputs.reason }}
       run_fmt: ${{ steps.select.outputs.run_fmt }}
       run_native: ${{ steps.select.outputs.run_native }}
@@ -43,6 +48,7 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
           FORCE_FULL: ${{ inputs.full }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -53,8 +59,18 @@ jobs:
           META="$RUNNER_TEMP/cargo-metadata.json"
           DIFF="$RUNNER_TEMP/name-status.txt"
 
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            python3 .github/scripts/select_ci.py --event schedule --ref "$GIT_REF" --github-output "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$GIT_REF" == refs/tags/* ]]; then
+            python3 .github/scripts/select_ci.py --event "$EVENT_NAME" --ref "$GIT_REF" --github-output "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${FORCE_FULL:-true}" != "false" ]; then
-            python3 .github/scripts/select_ci.py --force-full --github-output "$GITHUB_OUTPUT"
+            python3 .github/scripts/select_ci.py --force-full --event "$EVENT_NAME" --ref "$GIT_REF" --github-output "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -62,6 +78,8 @@ jobs:
             python3 .github/scripts/select_ci.py \
               --diff-failed \
               --diff-reason "cargo metadata failed" \
+              --event "$EVENT_NAME" \
+              --ref "$GIT_REF" \
               --github-output "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -101,11 +119,15 @@ jobs:
             python3 .github/scripts/select_ci.py \
               --metadata "$META" \
               --name-status-file "$DIFF" \
+              --event "$EVENT_NAME" \
+              --ref "$GIT_REF" \
               --github-output "$GITHUB_OUTPUT"
           else
             python3 .github/scripts/select_ci.py \
               --diff-failed \
               --diff-reason "$DIFF_REASON" \
+              --event "$EVENT_NAME" \
+              --ref "$GIT_REF" \
               --github-output "$GITHUB_OUTPUT"
           fi
 
@@ -170,10 +192,11 @@ jobs:
           CHECK_WASM_CORE: ${{ needs.changes.outputs.check_wasm_core }}
           WASM_RESULT: ${{ needs.wasm.result }}
           MODE: ${{ needs.changes.outputs.mode }}
+          TIER: ${{ needs.changes.outputs.tier }}
           REASON: ${{ needs.changes.outputs.reason }}
         run: |
           set -euo pipefail
-          echo "mode=${MODE:-unknown} reason=${REASON:-unknown}"
+          echo "mode=${MODE:-unknown} tier=${TIER:-unknown} reason=${REASON:-unknown}"
           python3 - <<'PY'
           import os, sys
           sys.path.insert(0, ".github/scripts")

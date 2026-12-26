@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""Deterministic CI impact selector for the Axon Cargo workspace (issue #28).
+"""Deterministic two-tier CI impact selector for the Axon Cargo workspace (#28, #31).
 
 Uses only the Python 3 standard library. Reads `cargo metadata --no-deps
 --format-version 1 --locked` JSON and `git diff --name-status` output, then
 computes the affected workspace crates via reverse transitive path dependencies.
 
-Any ambiguity, failed diff, unknown path, workflow/shared-config edit,
-manifest/lockfile/toolchain edit, new/unknown crate, or explicit full-run
-request fails safe to `mode = "full"`.
+Two-tier OS selection policy (#31):
+- Pure portable crates/changes (no OS/terminal/filesystem/process/FFI constructs
+  in affected crate sources or dependencies) run required `ubuntu-latest` plus
+  affected `wasm`/`browser.mjs` on PRs without blocking on `macos-latest`.
+- OS-specific crates, OS/target/FFI source constructs, deleted/unreadable source
+  files, shared config/workflow/manifest/lockfile/toolchain edits, unknown or
+  new crates, ambiguous/failed diffs, nightly schedules, release tags, and
+  manual full runs keep the full 3-OS native matrix (including `macos-latest`)
+  plus `wasm`/`browser.mjs`.
 """
 
 from __future__ import annotations
@@ -15,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from collections import deque
 from dataclasses import asdict, dataclass
@@ -22,6 +29,39 @@ from pathlib import Path
 from typing import Iterable
 
 ALL_NATIVE_OS = ("ubuntu-latest", "macos-latest", "windows-latest")
+PORTABLE_NATIVE_OS = ("ubuntu-latest",)
+
+# Crates that inherently own OS/terminal/filesystem/host/desktop/FFI surfaces.
+OS_SPECIFIC_CRATES = frozenset(
+    {
+        "axon-platform",
+        "axon-tui",
+        "axon-host",
+        "axon-lsp",
+        "axon-agent",
+        "axon-server",
+        "axon-gpui",
+    }
+)
+
+# Source-level patterns that conservatively require the full 3-OS native matrix.
+OS_SPECIFIC_PATTERNS = tuple(
+    re.compile(p)
+    for p in (
+        r"\btarget_os\b",
+        r"\btarget_family\b",
+        r"\btarget_env\b",
+        r"\btarget_vendor\b",
+        r"\btarget_endian\b",
+        r"\bcfg\s*\([^)]*\b(unix|windows|macos|linux|ios|android|freebsd)\b",
+        r"\bstd::os::",
+        r"\bstd::process::",
+        r"\bstd::fs::",
+        r'\bextern\s+"(?:C|system|stdcall|win64|cdecl)"',
+        r"#\s*\[\s*link\b",
+        r"\bunsafe\b",
+    )
+)
 
 # Files that always trigger a full workspace verification across all targets.
 FULL_TRIGGER_EXACT = frozenset(
@@ -65,6 +105,7 @@ DOC_PREFIXES = ("docs/",)
 @dataclass(frozen=True)
 class Selection:
     mode: str  # "full" | "scoped" | "docs-only"
+    tier: str  # "full" | "os-specific" | "portable" | "docs-only"
     reason: str
     run_fmt: bool
     run_native: bool
@@ -78,6 +119,7 @@ class Selection:
     def to_github_outputs(self) -> dict[str, str]:
         return {
             "mode": self.mode,
+            "tier": self.tier,
             "reason": self.reason,
             "run_fmt": "true" if self.run_fmt else "false",
             "run_native": "true" if self.run_native else "false",
@@ -131,11 +173,7 @@ def _normalize_path(path: str) -> str:
 def load_workspace_graph(
     metadata: dict, repo_root: str | None = None
 ) -> tuple[dict[str, str], dict[str, set[str]]]:
-    """Return `(crate_dir -> crate_name, crate_name -> reverse_dependents)`.
-
-    Workspace root paths are normalized relative to `repo_root` (or
-    `metadata["workspace_root"]`).
-    """
+    """Return `(crate_dir -> crate_name, crate_name -> reverse_dependents)`."""
     ws_root = Path(repo_root or metadata["workspace_root"]).resolve()
     member_ids = set(metadata.get("workspace_members", []))
     packages = metadata.get("packages", [])
@@ -163,7 +201,6 @@ def load_workspace_graph(
         consumer = pkg["name"]
         for dep in pkg.get("dependencies", []):
             dep_name = dep.get("name")
-            # Path dependencies inside the workspace have a non-null `path`.
             if dep_name in name_set and dep.get("path") is not None:
                 rev_deps.setdefault(dep_name, set()).add(consumer)
 
@@ -173,13 +210,72 @@ def load_workspace_graph(
 def _is_doc_path(path: str) -> bool:
     if path in DOC_EXACT or path.startswith(DOC_PREFIXES):
         return True
-    # Top-level Markdown ADRs / notes (e.g., ADR-001.md) are docs-only.
     return "/" not in path and path.lower().endswith(".md")
+
+
+def has_os_specific_constructs(source: str) -> str | None:
+    """Return the first matched OS-specific/FFI pattern name, or `None`."""
+    for pattern in OS_SPECIFIC_PATTERNS:
+        if pattern.search(source):
+            return pattern.pattern
+    return None
+
+
+def detect_os_sensitivity(
+    affected_crates: Iterable[str],
+    dir_to_name: dict[str, str],
+    changed_paths: Iterable[str],
+    *,
+    repo_root: str | None = None,
+    source_overrides: dict[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Return `(needs_all_os, reason)` for the affected crate closure.
+
+    Checks:
+    1. Any affected crate in `OS_SPECIFIC_CRATES` -> all 3 OSes.
+    2. Any deleted/missing/unreadable changed non-doc source file -> all 3 OSes.
+    3. Any changed `.rs` file (or `source_overrides` in unit tests) containing
+       OS/target/process/fs/FFI/`unsafe` constructs -> all 3 OSes.
+    """
+    affected_set = set(affected_crates)
+    for crate in sorted(affected_set):
+        if crate in OS_SPECIFIC_CRATES:
+            return True, f"OS-specific crate affected: {crate}"
+
+    if source_overrides is not None:
+        for path, content in sorted(source_overrides.items()):
+            match = has_os_specific_constructs(content)
+            if match is not None:
+                return True, f"OS-specific construct in {path} ({match})"
+        return False, "portable changed sources only"
+
+    if repo_root is None:
+        return True, "repo root unavailable for portability scan"
+
+    root = Path(repo_root)
+    for rel_path in sorted(set(changed_paths)):
+        if _is_doc_path(rel_path):
+            continue
+        full_path = root / rel_path
+        if not full_path.exists():
+            return True, f"deleted or missing changed path: {rel_path}"
+        if not rel_path.endswith(".rs"):
+            continue
+        try:
+            text = full_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            return True, f"unreadable changed source {rel_path}: {exc}"
+        match = has_os_specific_constructs(text)
+        if match is not None:
+            return True, f"OS-specific construct in {rel_path} ({match})"
+
+    return False, "portable changed sources only"
 
 
 def _full_selection(reason: str, changed_paths: Iterable[str]) -> Selection:
     return Selection(
         mode="full",
+        tier="full",
         reason=reason,
         run_fmt=True,
         run_native=True,
@@ -200,10 +296,19 @@ def select_ci(
     force_full: bool = False,
     diff_failed: bool = False,
     diff_reason: str = "",
+    event_name: str = "",
+    git_ref: str = "",
+    source_overrides: dict[str, str] | None = None,
 ) -> Selection:
-    """Compute the deterministic CI selection plan."""
+    """Compute the deterministic two-tier CI selection plan."""
     if force_full:
         return _full_selection("manual or explicit full run requested", changed_paths)
+    if event_name == "schedule":
+        return _full_selection("scheduled nightly full verification", changed_paths)
+    if git_ref.startswith("refs/tags/"):
+        return _full_selection(
+            f"release tag full verification: {git_ref}", changed_paths
+        )
     if diff_failed:
         msg = diff_reason or "git diff unavailable or ambiguous"
         return _full_selection(msg, changed_paths)
@@ -211,7 +316,6 @@ def select_ci(
         return _full_selection("empty diff; failing safe to full", changed_paths)
 
     dir_to_name, rev_deps = load_workspace_graph(metadata, repo_root=repo_root)
-    # Match longest prefix first in case crates are ever nested.
     crate_dirs = sorted(dir_to_name.items(), key=lambda kv: len(kv[0]), reverse=True)
 
     direct_crates: set[str] = set()
@@ -239,7 +343,6 @@ def select_ci(
                 f"unknown or new crate path: {path}", changed_paths
             )
 
-        # Crate manifest changes can add/remove deps or targets -> full check.
         rel_in_crate = path[len(matched_dir) + 1 :] if path != matched_dir else ""
         if rel_in_crate == "Cargo.toml":
             return _full_selection(
@@ -252,6 +355,7 @@ def select_ci(
         if docs_seen:
             return Selection(
                 mode="docs-only",
+                tier="docs-only",
                 reason="documentation-only changes",
                 run_fmt=False,
                 run_native=False,
@@ -262,9 +366,10 @@ def select_ci(
                 affected_crates=[],
                 changed_paths=list(changed_paths),
             )
-        return _full_selection("no classified paths; failing safe to full", changed_paths)
+        return _full_selection(
+            "no classified paths; failing safe to full", changed_paths
+        )
 
-    # Reverse transitive closure over workspace path dependencies.
     affected: set[str] = set(direct_crates)
     queue: deque[str] = deque(sorted(direct_crates))
     while queue:
@@ -278,15 +383,25 @@ def select_ci(
     check_wasm_core = "axon-core" in affected
     run_wasm = "axon-web" in affected or check_wasm_core
 
-    # Keep all 3 native OSes whenever non-web-only crates are affected.
-    if affected == {"axon-web"}:
-        native_os = ["ubuntu-latest"]
-    else:
+    effective_root = repo_root or metadata.get("workspace_root")
+    needs_all_os, os_reason = detect_os_sensitivity(
+        affected_sorted,
+        dir_to_name,
+        changed_paths,
+        repo_root=effective_root,
+        source_overrides=source_overrides,
+    )
+    if needs_all_os:
         native_os = list(ALL_NATIVE_OS)
+        tier = "os-specific"
+    else:
+        native_os = list(PORTABLE_NATIVE_OS)
+        tier = "portable"
 
     return Selection(
         mode="scoped",
-        reason=f"affected crates: {', '.join(affected_sorted)}",
+        tier=tier,
+        reason=f"affected crates: {', '.join(affected_sorted)} ({os_reason})",
         run_fmt=True,
         run_native=True,
         run_wasm=run_wasm,
@@ -327,13 +442,15 @@ def _write_github_output(path: str, outputs: dict[str, str]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Axon CI affected-crate selector")
+    parser = argparse.ArgumentParser(description="Axon two-tier CI selector")
     parser.add_argument("--metadata", help="Path to cargo metadata JSON file")
     parser.add_argument(
         "--name-status-file",
         help="Path to git diff --name-status output (default: stdin)",
     )
     parser.add_argument("--repo-root", help="Override workspace root path")
+    parser.add_argument("--event", default="", help="GitHub event name")
+    parser.add_argument("--ref", dest="git_ref", default="", help="Git ref")
     parser.add_argument("--force-full", action="store_true")
     parser.add_argument("--diff-failed", action="store_true")
     parser.add_argument("--diff-reason", default="")
@@ -344,17 +461,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if args.diff_failed or args.force_full:
+    if (
+        args.diff_failed
+        or args.force_full
+        or args.event == "schedule"
+        or args.git_ref.startswith("refs/tags/")
+    ):
         selection = select_ci(
             [],
             {"workspace_root": ".", "workspace_members": [], "packages": []},
             force_full=args.force_full,
             diff_failed=args.diff_failed,
             diff_reason=args.diff_reason,
+            event_name=args.event,
+            git_ref=args.git_ref,
         )
     else:
         if not args.metadata:
-            parser.error("--metadata is required unless --force-full or --diff-failed")
+            parser.error("--metadata is required unless full run is already triggered")
         with open(args.metadata, encoding="utf-8") as fh:
             metadata = json.load(fh)
         if args.name_status_file:
@@ -364,7 +488,13 @@ def main(argv: list[str] | None = None) -> int:
             raw = sys.stdin.read()
         try:
             paths = parse_name_status(raw)
-            selection = select_ci(paths, metadata, repo_root=args.repo_root)
+            selection = select_ci(
+                paths,
+                metadata,
+                repo_root=args.repo_root,
+                event_name=args.event,
+                git_ref=args.git_ref,
+            )
         except ValueError as exc:
             selection = _full_selection(f"diff parse error: {exc}", [])
 
