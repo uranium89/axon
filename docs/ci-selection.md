@@ -1,43 +1,40 @@
-# CI impact selection rules (issue #28)
+# CI impact selection & two-tier OS policy (#28, #31)
 
-`.github/workflows/check.yml` uses `.github/scripts/select_ci.py` (Python 3 standard library only) together with `cargo metadata --no-deps --format-version 1 --locked` to run only the crates and targets affected by a change.
+`.github/workflows/check.yml` uses `.github/scripts/select_ci.py` (Python 3 standard library only) together with `cargo metadata --no-deps --format-version 1 --locked` and source-level portability scanning to select only the crates, targets, and operating systems required for a change.
+
+## Rationale (two-tier policy)
+
+GitHub-hosted `macos-latest` runners on private repositories frequently experience 6–15+ minute queue stalls while `ubuntu-latest`, `windows-latest`, and `wasm` complete in ~20–35s. Running `macos-latest` on pure-portable edits adds queue latency without proportional risk reduction. The two-tier policy removes that bottleneck **without** weakening OS-specific, release, or nightly coverage.
 
 ## Triggers and deduplication
 
 - **Pull requests to `main`**: runs once per PR head; superseded runs for the same PR are cancelled via `concurrency`.
-- **Pushes to `main`**: runs on merge commits to `main` (never cancelled in progress). Feature-branch pushes no longer trigger duplicate CI alongside PR workflows.
-- **Manual `workflow_dispatch`**: defaults to `full: true` to force a full workspace run across all OSes and WASM.
+- **Pushes to `main`**: runs impact-selected CI (no duplicate full CI for portable merges); never cancelled in progress.
+- **Release candidates / tags (`v*`, `rc*`, `*-rc*`)**: always runs **full** 3-OS + `wasm` + `browser.mjs` verification (**no publication**).
+- **Nightly schedule (`0 3 * * *` UTC)**: runs **full** 3-OS + `wasm` + `browser.mjs` verification on `main`.
+- **Manual `workflow_dispatch`**: defaults to `full: true` to force a full cross-platform run.
 
 ## Selection rules
 
-| Change type | Mode | Jobs executed |
+| Change type | Mode / Tier | Jobs executed |
 |---|---|---|
-| Shared config / workflow / toolchain (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.github/**`, `.cargo/**`, `crates/*/Cargo.toml`) | `full` | All 3 native OSes (`ubuntu-latest`, `macos-latest`, `windows-latest`, `--workspace`) + `wasm` + `browser.mjs` |
-| Unknown path, new crate, failed/empty diff, ambiguous history, or `full: true` | `full` | Same fail-safe full verification |
-| Docs-only (`docs/**`, `LICENSE`, `README.md`, `AGENTS.md`, `PRD.md`, `ARCHITECTURE.md`, top-level `*.md`) | `docs-only` | `changes` + `ci-summary` only (no Rust/WASM builds) |
-| Crate source changes (including renames — both old and new paths — and deletions) | `scoped` | `fmt` + reverse transitive path dependents on native OSes; `wasm` runs when `axon-core` or `axon-web` is in the closure |
+| Nightly `schedule`, release tag (`refs/tags/*`), `workflow_dispatch` (`full: true`) | `full` / `full` | All 3 native OSes (`--workspace`) + `wasm` + `browser.mjs` |
+| Shared config / workflow / toolchain (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.github/**`, `.cargo/**`, `crates/*/Cargo.toml`) | `full` / `full` | All 3 native OSes (`--workspace`) + `wasm` + `browser.mjs` |
+| Unknown path, new crate, failed/empty diff, or ambiguous history | `full` / `full` | Fail-safe full verification |
+| Docs-only (`docs/**`, `LICENSE`, `README.md`, `AGENTS.md`, `PRD.md`, `ARCHITECTURE.md`, top-level `*.md`) | `docs-only` / `docs-only` | `changes` + `ci-summary` only |
+| OS-specific crates (`axon-platform`, `axon-tui`, `axon-host`, `axon-lsp`, `axon-agent`, `axon-server`, `axon-gpui`), deleted/unreadable source files, or source files containing OS/target/FFI constructs (`target_os`, `target_family`, `target_env`, `target_vendor`, `target_endian`, `cfg(unix/windows/macos/linux/...)`, `std::os::`, `std::process::`, `std::fs::`, `extern "C"`, `#[link(...)]`, `unsafe`) | `scoped` / `os-specific` | `fmt` + all 3 native OSes for affected reverse transitive dependents; `wasm` if `axon-core`/`axon-web` affected |
+| Demonstrably portable crates/sources only (e.g., `axon-buffer`, `axon-core`, `axon-web`, pure-portable files) | `scoped` / `portable` | `fmt` + `ubuntu-latest` for affected reverse transitive dependents; `wasm` + `browser.mjs` if `axon-core`/`axon-web` affected (**skips `macos-latest`**) |
 
-Examples on the current workspace graph (`axon-web` → `axon-core` → `axon-buffer`):
-- `crates/axon-cli/**` → `axon-cli` only on native OSes; **skips** `wasm` and unrelated crates.
-- `crates/axon-platform/**` → `axon-platform` only on native OSes; **skips** `wasm`.
-- `crates/axon-web/**` → `axon-web` on `ubuntu-latest` + `wasm` + `browser.mjs` (skips `macos-latest`/`windows-latest` native matrix).
-- `crates/axon-buffer/**` → `axon-buffer`, `axon-core`, `axon-web` on all 3 native OSes + `wasm` core check + `axon-web` release/smoke/browser.
-- `crates/axon-core/**` → `axon-core`, `axon-web` on all 3 native OSes + `wasm` core check + `axon-web` release/smoke/browser.
+## Post-merge regression handling
+
+If the nightly `schedule` run on `main` fails on `macos-latest` or `windows-latest`:
+1. File/reopen a bug issue with the exact failing commit SHA, job ID, and log snippet.
+2. Fix forward (or revert if urgent) in a dedicated PR—which automatically gets full 3-OS verification when it touches OS-specific code or config.
+3. Add a regression test covering the OS-specific behavior.
 
 ## Aggregate gate (`ci-summary`)
 
-The `ci-summary` job runs with `if: always()` after `changes`, `native`, and `wasm`. It fails if:
-- `changes` did not succeed,
-- any selected job (`native` or `wasm`) did not succeed (including `failure`, `cancelled`, or unexpected `skipped`), or
-- any unselected job failed.
-
-Note: On GitHub Free private repositories, branch-protection/ruleset APIs return HTTP 403 (`Upgrade to GitHub Pro or make this repository public to enable this feature`). No repository settings were modified.
-
-## Tradeoffs
-
-- `cargo fmt --all -- --check` still checks formatting across the workspace on any scoped code change (very fast, catches cross-file style issues).
-- Native desktop GUI jobs do not exist yet in Axon; this workflow covers workspace native crates plus the existing `axon-core`/`axon-web` WASM and headless Chrome checks.
-- Crate `Cargo.toml` changes intentionally fail safe to `full` because they can alter features, dependencies, or crate targets.
+The `ci-summary` job runs with `if: always()` after `changes`, `native`, and `wasm` with no `continue-on-error`. It fails if `changes` did not succeed, any selected job failed/cancelled/abandoned/unexpectedly skipped, or any unselected job failed.
 
 ## Running tests locally
 
