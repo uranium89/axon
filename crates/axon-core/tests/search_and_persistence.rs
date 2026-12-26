@@ -471,3 +471,226 @@ fn dirty_unchanged_reload_and_deleted_known_base_preserve_edits() {
     assert_eq!(doc.text(), "original unsaved");
     assert!(state.is_dirty(&doc));
 }
+
+fn naive_find_all(text: &str, query: &str, case_sensitive: bool) -> Vec<(usize, usize, String)> {
+    let haystack = text.as_bytes();
+    let needle = query.as_bytes();
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let limit = haystack.len() - needle.len();
+    while pos <= limit {
+        let end = pos + needle.len();
+        let eq = if case_sensitive {
+            &haystack[pos..end] == needle
+        } else {
+            haystack[pos..end]
+                .iter()
+                .zip(needle.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        };
+        let inside_crlf = |off: usize| {
+            off > 0 && off < haystack.len() && haystack[off - 1] == b'\r' && haystack[off] == b'\n'
+        };
+        if text.is_char_boundary(pos)
+            && text.is_char_boundary(end)
+            && eq
+            && !inside_crlf(pos)
+            && !inside_crlf(end)
+        {
+            out.push((pos, end, text[pos..end].to_owned()));
+            pos = end;
+            continue;
+        }
+        pos += 1;
+    }
+    out
+}
+
+#[test]
+fn chunked_search_matches_naive_oracle_across_rope_chunks() {
+    // Build a multi-chunk UTF-8 + CRLF document (> 12 KiB, spans many Ropey chunks).
+    let mut text = String::new();
+    for i in 0..300 {
+        if i % 3 == 0 {
+            text.push_str("AxOn_🦀_界_\r\n");
+        } else if i % 3 == 1 {
+            text.push_str("aaa_axon_e\u{0301}_FooBar\n");
+        } else {
+            text.push_str("prefix_foobar_suffix_aXaX\r\n");
+        }
+    }
+    let doc = Document::new(text.clone());
+    assert!(doc.buffer().rope().chunks().count() > 2);
+
+    for (query, case_sensitive) in [
+        ("axon", false),
+        ("AxOn", true),
+        ("🦀_界", true),
+        ("aa", true),
+        ("foobar", false),
+        ("\r", true),
+        ("\n", true),
+        ("e\u{0301}", true),
+    ] {
+        let expected = naive_find_all(&text, query, case_sensitive);
+        let actual = find_matches(
+            doc.buffer(),
+            query,
+            SearchOptions {
+                case_sensitive,
+                max_matches: None,
+            },
+            None,
+        )
+        .unwrap();
+        let actual_tuples: Vec<(usize, usize, String)> = actual
+            .into_iter()
+            .map(|m| (m.range.start, m.range.end, m.matched))
+            .collect();
+        assert_eq!(
+            actual_tuples, expected,
+            "mismatch for query={query:?} case_sensitive={case_sensitive}"
+        );
+    }
+
+    // Verify capped scan and pre-cancelled scan on the multi-chunk rope.
+    let capped = find_matches(
+        doc.buffer(),
+        "foobar",
+        SearchOptions {
+            case_sensitive: false,
+            max_matches: Some(5),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(capped.len(), 5);
+
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    assert_eq!(
+        find_matches(
+            doc.buffer(),
+            "foobar",
+            SearchOptions::default(),
+            Some(&cancel)
+        ),
+        Err(SearchError::Cancelled)
+    );
+}
+
+#[test]
+fn history_budget_enforces_byte_and_group_limits() {
+    let limits = HistoryLimits {
+        max_bytes: 64,
+        max_groups: 4,
+    };
+    let mut doc = Document::with_id(axon_core::DocumentId(42), "start".into(), limits);
+    for _ in 0..25 {
+        let rev = doc.revision();
+        doc.replace(rev, 0..0, "abcdef").unwrap();
+    }
+    let stats = doc.history_stats();
+    assert!(stats.undo_groups <= limits.max_groups);
+    assert!(stats.bytes <= limits.max_bytes);
+    assert!(stats.dropped_groups > 0);
+
+    // Every retained undo entry must still apply cleanly without corruption.
+    let remaining = stats.undo_groups;
+    for _ in 0..remaining {
+        doc.undo().unwrap();
+    }
+    assert_eq!(doc.history_stats().undo_groups, 0);
+}
+
+#[test]
+fn chunked_search_handles_long_queries_and_exact_chunk_edges() {
+    // 1) Build a multi-chunk rope (> 8 KiB) with an embedded query longer than a single chunk (> 1,500 bytes).
+    let mut long_needle = String::with_capacity(2_000);
+    for i in 0..140 {
+        if i % 2 == 0 {
+            long_needle.push_str("AxOn_🦀_LONG_");
+        } else {
+            long_needle.push_str("界_segment_");
+        }
+    }
+    assert!(long_needle.len() > 1_500);
+
+    let mut text = String::new();
+    text.push_str(&"a".repeat(2_048));
+    text.push_str(&long_needle);
+    text.push_str("\r\n");
+    text.push_str(&"b".repeat(2_048));
+    text.push_str(&long_needle.to_ascii_lowercase());
+    text.push('\n');
+
+    let doc = Document::new(text.clone());
+    let first_chunk_len = doc.buffer().rope().chunks().next().unwrap().len();
+    assert!(long_needle.len() > first_chunk_len);
+
+    // Exact match against naive oracle across multiple Ropey chunks.
+    let expected = naive_find_all(&text, &long_needle, false);
+    assert_eq!(expected.len(), 2);
+    let actual = find_matches(
+        doc.buffer(),
+        &long_needle,
+        SearchOptions {
+            case_sensitive: false,
+            max_matches: None,
+        },
+        None,
+    )
+    .unwrap();
+    let actual_tuples: Vec<(usize, usize, String)> = actual
+        .into_iter()
+        .map(|m| (m.range.start, m.range.end, m.matched))
+        .collect();
+    assert_eq!(actual_tuples, expected);
+
+    // 2) Exact chunk-edge needle and cross-chunk CRLF pair.
+    let mut edge_text = "x".repeat(first_chunk_len.saturating_sub(2));
+    edge_text.push_str("EDGE\r\nTAIL");
+    edge_text.push_str(&"y".repeat(2_048));
+    let edge_doc = Document::new(edge_text.clone());
+    let edge_expected = naive_find_all(&edge_text, "EDGE", true);
+    let edge_actual =
+        find_matches(edge_doc.buffer(), "EDGE", SearchOptions::default(), None).unwrap();
+    let edge_tuples: Vec<(usize, usize, String)> = edge_actual
+        .into_iter()
+        .map(|m| (m.range.start, m.range.end, m.matched))
+        .collect();
+    assert_eq!(edge_tuples, edge_expected);
+    assert!(
+        find_matches(edge_doc.buffer(), "\r", SearchOptions::default(), None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        find_matches(edge_doc.buffer(), "\n", SearchOptions::default(), None)
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3) Capped semantics: 0, 1, and full-length caps match truncated oracle.
+    for cap in [0usize, 1, 2, 5] {
+        let capped = find_matches(
+            doc.buffer(),
+            &long_needle,
+            SearchOptions {
+                case_sensitive: false,
+                max_matches: Some(cap),
+            },
+            None,
+        )
+        .unwrap();
+        let truncated: Vec<(usize, usize, String)> = expected.iter().take(cap).cloned().collect();
+        let got: Vec<(usize, usize, String)> = capped
+            .into_iter()
+            .map(|m| (m.range.start, m.range.end, m.matched))
+            .collect();
+        assert_eq!(got, truncated, "cap={cap}");
+    }
+}
