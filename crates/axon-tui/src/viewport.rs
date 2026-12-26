@@ -471,7 +471,7 @@ mod tests {
             .dispatch(session.view, Command::Insert("!".to_string()))
             .expect("insert");
         let f2 = session.frame().expect("frame 2");
-        assert!(f2.rows[0].text.contains("!line1"));
+        assert_eq!(f2.rows[0].text, "!\u{feff}line1");
         assert!(f2.status.as_deref().unwrap_or("").contains('*'));
     }
 }
