@@ -1,0 +1,481 @@
+//! Headless viewport, status formatting, input events, and frame composition
+//! backed directly by `axon_core::Editor` / `axon_core::ViewSnapshot`.
+//!
+//! Holds **no** duplicate authoritative document buffer. Produces plain
+//! structured [`ViewportFrame`] data (no ANSI escape sequences) ready to feed
+//! into Ratatui `Buffer` / `Paragraph` once `ratatui` and `crossterm` are
+//! approved and pinned.
+
+use axon_buffer::LineEnding;
+use axon_core::{
+    BaseVersion, DocumentId, Editor, EditorError, HistoryLimits, PersistenceError, SavedState,
+    ViewId, ViewSnapshot, DEFAULT_TAB_WIDTH,
+};
+use axon_platform::FileSystem;
+use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+/// Minimal input events consumed by the M2.1 viewport scaffold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEvent {
+    Quit,
+    Resize { width: u16, height: u16 },
+    ScrollUp(usize),
+    ScrollDown(usize),
+    None,
+}
+
+/// View-only viewport state kept strictly separate from authoritative buffer text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Viewport {
+    pub top_line: usize,
+    pub left_col: usize,
+    pub width: u16,
+    pub height: u16,
+    pub tab_width: usize,
+    pub readonly: bool,
+    pub should_quit: bool,
+}
+
+impl Viewport {
+    /// Create a viewport for the given terminal dimensions.
+    pub fn new(width: u16, height: u16, readonly: bool) -> Self {
+        Self {
+            top_line: 0,
+            left_col: 0,
+            width,
+            height,
+            tab_width: DEFAULT_TAB_WIDTH,
+            readonly,
+            should_quit: false,
+        }
+    }
+
+    /// Number of rows available for document text (reserves 1 row for status when `height >= 1`).
+    pub fn text_rows(&self) -> usize {
+        usize::from(self.height).saturating_sub(1)
+    }
+
+    /// Half-open line range to request from [`Editor::view_snapshot`].
+    pub fn visible_line_range(&self) -> Range<usize> {
+        let end = self.top_line.saturating_add(self.text_rows());
+        self.top_line..end
+    }
+
+    /// Resize the viewport and clamp scroll bounds against `total_lines`.
+    pub fn resize(&mut self, width: u16, height: u16, total_lines: usize) {
+        self.width = width;
+        self.height = height;
+        self.clamp_scroll(total_lines);
+    }
+
+    /// Clamp `top_line` so scrolling never runs past the end of the document.
+    pub fn clamp_scroll(&mut self, total_lines: usize) {
+        let max_top = total_lines.saturating_sub(self.text_rows().max(1));
+        if self.top_line > max_top {
+            self.top_line = max_top;
+        }
+    }
+
+    /// Scroll vertically by `delta` lines (negative scrolls up, positive down).
+    pub fn scroll_lines(&mut self, delta: isize, total_lines: usize) {
+        if delta < 0 {
+            self.top_line = self.top_line.saturating_sub(delta.unsigned_abs());
+        } else {
+            self.top_line = self.top_line.saturating_add(delta as usize);
+        }
+        self.clamp_scroll(total_lines);
+    }
+
+    /// Apply a minimal viewport [`InputEvent`].
+    pub fn apply_input(&mut self, event: InputEvent, total_lines: usize) {
+        match event {
+            InputEvent::Quit => self.should_quit = true,
+            InputEvent::Resize { width, height } => self.resize(width, height, total_lines),
+            InputEvent::ScrollUp(n) => {
+                self.top_line = self.top_line.saturating_sub(n);
+            }
+            InputEvent::ScrollDown(n) => {
+                self.top_line = self.top_line.saturating_add(n);
+                self.clamp_scroll(total_lines);
+            }
+            InputEvent::None => {}
+        }
+    }
+}
+
+/// One clipped visual row prepared for a frontend renderer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisualLine {
+    /// Zero-based document line index, or `None` for empty rows past EOF.
+    pub line_index: Option<usize>,
+    /// Tab-expanded, control-sanitized UTF-8 text fitting within `width` cells.
+    pub text: String,
+    pub truncated_left: bool,
+    pub truncated_right: bool,
+}
+
+/// Complete structured frame composed from a [`ViewSnapshot`] and [`Viewport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewportFrame {
+    pub width: u16,
+    pub height: u16,
+    pub rows: Vec<VisualLine>,
+    /// Status row text (`None` when `height == 0`).
+    pub status: Option<String>,
+}
+
+/// Session tying together the authoritative [`Editor`], its active view ID,
+/// persisted metadata, and view-only [`Viewport`] state.
+pub struct DocumentSession {
+    pub editor: Editor,
+    pub document: DocumentId,
+    pub view: ViewId,
+    pub saved: SavedState,
+    pub viewport: Viewport,
+}
+
+impl DocumentSession {
+    /// Open a document directly through a [`FileSystem`] port into [`Editor`]
+    /// without cloning the loaded buffer text.
+    pub fn open_from_fs(
+        fs: &dyn FileSystem,
+        path: &str,
+        max_bytes: Option<u64>,
+        limits: HistoryLimits,
+        width: u16,
+        height: u16,
+        readonly: bool,
+    ) -> Result<Self, PersistenceError> {
+        let loaded = fs.load(path, max_bytes)?;
+        let mut editor = Editor::new();
+        let document = editor.open_document(loaded.decoded.text, limits);
+        let view = match editor.open_view(document) {
+            Ok(id) => id,
+            Err(_) => {
+                return Err(PersistenceError::Edit(axon_core::EditError::InvalidRange(
+                    axon_buffer::RangeError::OutOfBounds,
+                )));
+            }
+        };
+        let rev = editor.document(document).map(|d| d.revision()).ok();
+        let saved = SavedState {
+            path: loaded.path,
+            base: BaseVersion::Known(loaded.version),
+            saved_revision: rev,
+        };
+        Ok(Self {
+            editor,
+            document,
+            view,
+            saved,
+            viewport: Viewport::new(width, height, readonly),
+        })
+    }
+
+    /// Build a [`ViewportFrame`] from a fresh [`ViewSnapshot`] of the editor.
+    pub fn frame(&self) -> Result<ViewportFrame, EditorError> {
+        let snapshot = self
+            .editor
+            .view_snapshot(self.view, self.viewport.visible_line_range())?;
+        let is_dirty = self
+            .editor
+            .document(self.document)
+            .map(|doc| self.saved.is_dirty(doc))
+            .unwrap_or(false);
+        Ok(compose_frame(
+            &snapshot,
+            &self.viewport,
+            &self.saved.path,
+            is_dirty,
+        ))
+    }
+}
+
+/// Compose a structured [`ViewportFrame`] from a core [`ViewSnapshot`].
+pub fn compose_frame(
+    snapshot: &ViewSnapshot,
+    viewport: &Viewport,
+    label: &str,
+    is_dirty: bool,
+) -> ViewportFrame {
+    let text_rows = viewport.text_rows();
+    let max_cols = usize::from(viewport.width);
+    let mut rows = Vec::with_capacity(text_rows);
+
+    for i in 0..text_rows {
+        if let Some(line) = snapshot.lines.get(i) {
+            let (text, truncated_left, truncated_right) =
+                expand_and_clip_line(line, viewport.left_col, max_cols, viewport.tab_width);
+            rows.push(VisualLine {
+                line_index: Some(snapshot.line_range.start.saturating_add(i)),
+                text,
+                truncated_left,
+                truncated_right,
+            });
+        } else {
+            rows.push(VisualLine {
+                line_index: None,
+                text: String::new(),
+                truncated_left: false,
+                truncated_right: false,
+            });
+        }
+    }
+
+    let status = if viewport.height >= 1 {
+        let raw = format_status(label, snapshot, viewport, is_dirty);
+        let (clipped, _, _) = expand_and_clip_line(&raw, 0, max_cols, viewport.tab_width);
+        Some(clipped)
+    } else {
+        None
+    };
+
+    ViewportFrame {
+        width: viewport.width,
+        height: viewport.height,
+        rows,
+        status,
+    }
+}
+
+/// Format a deterministic single-line status bar summarizing document metadata.
+pub fn format_status(
+    label: &str,
+    snapshot: &ViewSnapshot,
+    viewport: &Viewport,
+    is_dirty: bool,
+) -> String {
+    let eol = match snapshot.line_ending {
+        LineEnding::None => "NONE",
+        LineEnding::Lf => "LF",
+        LineEnding::Crlf => "CRLF",
+        LineEnding::Mixed => "MIX",
+    };
+    let bom = if snapshot.has_bom { " BOM" } else { "" };
+    let ro = if viewport.readonly { " [RO]" } else { "" };
+    let dirty = if is_dirty { "*" } else { "" };
+    let line_1 = snapshot.line_range.start.saturating_add(1);
+    format!(
+        "{label}{dirty}{ro} | r{} | L{line_1} | {eol}{bom} | Ctrl+Q quit",
+        snapshot.revision.0
+    )
+}
+
+/// Expand tabs to explicit stops, neutralize raw C0/DEL control bytes so
+/// untrusted file text cannot inject terminal escape sequences, and clip a
+/// single line to `[start_col, start_col + max_cols)` without splitting wide
+/// grapheme clusters across either boundary.
+pub fn expand_and_clip_line(
+    line: &str,
+    start_col: usize,
+    max_cols: usize,
+    tab_width: usize,
+) -> (String, bool, bool) {
+    if max_cols == 0 {
+        let has_content = !line.is_empty();
+        return (String::new(), start_col > 0 && has_content, has_content);
+    }
+
+    let end_col = start_col.saturating_add(max_cols);
+    let mut out = String::new();
+    let mut col = 0usize;
+    let mut truncated_left = false;
+    let mut truncated_right = false;
+
+    for grapheme in line.graphemes(true) {
+        if grapheme == "\t" {
+            let w = if tab_width == 0 {
+                0
+            } else {
+                tab_width - (col % tab_width)
+            };
+            for _ in 0..w {
+                if col < start_col {
+                    truncated_left = true;
+                } else if col < end_col {
+                    out.push(' ');
+                } else {
+                    truncated_right = true;
+                }
+                col = col.saturating_add(1);
+            }
+            continue;
+        }
+
+        let sanitized = sanitize_grapheme(grapheme);
+        let w = sanitized.width();
+        let next_col = col.saturating_add(w);
+
+        if w == 0 {
+            if col >= start_col && col < end_col && !out.is_empty() {
+                out.push_str(&sanitized);
+            }
+            continue;
+        }
+
+        if next_col <= start_col {
+            truncated_left = true;
+        } else if col < start_col && next_col > start_col {
+            // Wide grapheme straddles the left viewport edge; pad with spaces
+            // instead of splitting the cell.
+            truncated_left = true;
+            let visible_end = next_col.min(end_col);
+            for _ in start_col..visible_end {
+                out.push(' ');
+            }
+            if next_col > end_col {
+                truncated_right = true;
+            }
+        } else if col >= end_col {
+            truncated_right = true;
+            break;
+        } else if next_col > end_col {
+            // Wide grapheme does not fit before the right edge.
+            truncated_right = true;
+            break;
+        } else {
+            out.push_str(&sanitized);
+        }
+
+        col = next_col;
+    }
+
+    (out, truncated_left, truncated_right)
+}
+
+fn sanitize_grapheme(grapheme: &str) -> String {
+    let mut needs_replace = false;
+    for ch in grapheme.chars() {
+        if ch.is_control() && ch != '\t' {
+            needs_replace = true;
+            break;
+        }
+    }
+    if !needs_replace {
+        return grapheme.to_string();
+    }
+    let mut out = String::with_capacity(grapheme.len());
+    for ch in grapheme.chars() {
+        if ch.is_control() && ch != '\t' {
+            out.push('\u{fffd}');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axon_core::Command;
+    use axon_platform::memory::InMemoryFs;
+
+    #[test]
+    fn empty_and_short_terminals_never_underflow() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document(String::new(), HistoryLimits::default());
+        let view = editor.open_view(doc).expect("open view");
+
+        for (w, h) in [(0, 0), (1, 1), (80, 1), (80, 2), (10, 0)] {
+            let vp = Viewport::new(w, h, false);
+            let snap = editor
+                .view_snapshot(view, vp.visible_line_range())
+                .expect("snapshot");
+            let frame = compose_frame(&snap, &vp, "empty.txt", false);
+            assert_eq!(frame.rows.len(), vp.text_rows());
+            assert_eq!(frame.status.is_some(), h >= 1);
+            if let Some(status) = &frame.status {
+                assert!(status.width() <= usize::from(w));
+            }
+        }
+    }
+
+    #[test]
+    fn expands_tabs_and_preserves_unicode_and_wide_glyphs() {
+        let (text, left, right) = expand_and_clip_line("a\tb\t界e\u{0301}", 0, 20, 4);
+        assert_eq!(text, "a   b   界e\u{0301}");
+        assert!(!left);
+        assert!(!right);
+
+        // Zero tab width does not panic.
+        let (zero_tab, _, _) = expand_and_clip_line("a\tb", 0, 10, 0);
+        assert_eq!(zero_tab, "ab");
+    }
+
+    #[test]
+    fn wide_glyph_never_splits_across_left_or_right_edge() {
+        // "界" occupies columns [1, 3).
+        let (right_clip, left, right) = expand_and_clip_line("a界b", 0, 2, 4);
+        assert_eq!(right_clip, "a");
+        assert!(!left);
+        assert!(right);
+
+        let (left_clip, left, right) = expand_and_clip_line("a界b", 2, 2, 4);
+        assert_eq!(left_clip, " b");
+        assert!(left);
+        assert!(!right);
+    }
+
+    #[test]
+    fn neutralizes_control_and_escape_bytes() {
+        let (text, _, _) = expand_and_clip_line("hi\x1b[31m!", 0, 20, 4);
+        assert!(!text.contains('\x1b'));
+        assert!(text.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn resize_and_scroll_clamp_cleanly() {
+        let mut vp = Viewport::new(40, 5, true);
+        vp.apply_input(InputEvent::ScrollDown(100), 10);
+        // 5 rows -> 4 text rows -> max top_line is 6.
+        assert_eq!(vp.top_line, 6);
+        vp.apply_input(
+            InputEvent::Resize {
+                width: 40,
+                height: 20,
+            },
+            10,
+        );
+        assert_eq!(vp.top_line, 0);
+        vp.apply_input(InputEvent::Quit, 10);
+        assert!(vp.should_quit);
+    }
+
+    #[test]
+    fn frame_reads_authoritative_editor_without_duplicate_buffer() {
+        let mut fs = InMemoryFs::new();
+        fs.put_file(
+            "demo.txt",
+            b"\xef\xbb\xbfline1\r\nline2\r\n".to_vec(),
+            false,
+        );
+
+        let mut session = DocumentSession::open_from_fs(
+            &fs,
+            "demo.txt",
+            None,
+            HistoryLimits::default(),
+            60,
+            4,
+            false,
+        )
+        .expect("open from fs");
+
+        let f1 = session.frame().expect("frame 1");
+        assert_eq!(f1.rows.len(), 3);
+        assert!(f1.rows[0].text.contains("line1"));
+        assert!(f1.status.as_deref().unwrap_or("").contains("CRLF BOM"));
+        assert!(!f1.status.as_deref().unwrap_or("").contains('*'));
+
+        session
+            .editor
+            .dispatch(session.view, Command::Insert("!".to_string()))
+            .expect("insert");
+        let f2 = session.frame().expect("frame 2");
+        assert!(f2.rows[0].text.contains("!line1"));
+        assert!(f2.status.as_deref().unwrap_or("").contains('*'));
+    }
+}
