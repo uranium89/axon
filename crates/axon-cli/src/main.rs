@@ -34,8 +34,12 @@ fn main() -> ExitCode {
     }
 }
 
-fn open_and_run(path: &str, readonly: bool) -> ExitCode {
+fn open_and_run(path: &str, _requested_readonly: bool) -> ExitCode {
     let fs = NativeFileSystem::new();
+    // M2.1 (#7) is a read-only viewer (no editing/save yet), so always display
+    // explicit `[RO]` mode and allow `q`/`Ctrl+Q` quit. `_requested_readonly`
+    // is preserved in `axon_cli::args` for M2.2 (#8) editing mode.
+    let effective_readonly = true;
     let mut session = match DocumentSession::open_from_fs(
         &fs,
         path,
@@ -43,7 +47,7 @@ fn open_and_run(path: &str, readonly: bool) -> ExitCode {
         HistoryLimits::default(),
         80,
         24,
-        readonly,
+        effective_readonly,
     ) {
         Ok(session) => session,
         Err(err) => {

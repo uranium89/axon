@@ -277,7 +277,7 @@ mod tests {
         assert!(status.contains("notes.txt"), "status={status:?}");
         assert!(status.contains("[RO]"), "status={status:?}");
         assert!(status.contains("CRLF BOM"), "status={status:?}");
-        assert!(status.contains("Ctrl+Q quit"), "status={status:?}");
+        assert!(status.contains("q/Ctrl+Q quit"), "status={status:?}");
 
         // Dirty indicator updates immediately from authoritative Editor state.
         session

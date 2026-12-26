@@ -12,6 +12,6 @@ pub mod viewport;
 pub use guard::{TerminalGuard, TerminalSession};
 pub use ratatui_view::{map_crossterm_event, render_frame, run_viewer, CrosstermSession, Theme};
 pub use viewport::{
-    compose_frame, expand_and_clip_line, format_status, DocumentSession, InputEvent, Viewport,
-    ViewportFrame, VisualLine,
+    compose_frame, expand_and_clip_line, format_status, format_status_for_width, DocumentSession,
+    InputEvent, Viewport, ViewportFrame, VisualLine,
 };

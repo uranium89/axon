@@ -225,9 +225,9 @@ pub fn compose_frame(
     }
 
     let status = if viewport.height >= 1 {
-        let raw = format_status(label, snapshot, viewport, is_dirty);
-        let (clipped, _, _) = expand_and_clip_line(&raw, 0, max_cols, viewport.tab_width);
-        Some(clipped)
+        Some(format_status_for_width(
+            label, snapshot, viewport, is_dirty, max_cols,
+        ))
     } else {
         None
     };
@@ -256,11 +256,115 @@ pub fn format_status(
     let bom = if snapshot.has_bom { " BOM" } else { "" };
     let ro = if viewport.readonly { " [RO]" } else { "" };
     let dirty = if is_dirty { "*" } else { "" };
+    let hint = quit_hint(viewport.readonly);
     let line_1 = snapshot.line_range.start.saturating_add(1);
+    let safe_label = sanitize_grapheme(label);
     format!(
-        "{label}{dirty}{ro} | r{} | L{line_1} | {eol}{bom} | Ctrl+Q quit",
+        "{safe_label}{dirty}{ro} | r{} | L{line_1} | {eol}{bom} | {hint}",
         snapshot.revision.get()
     )
+}
+
+/// Format the status bar to fit within `max_cols` display cells, prioritizing
+/// explicit state (`*`, `[RO]`) and the visible quit shortcut over secondary
+/// metadata and long leading directory segments.
+///
+/// Raw C0/DEL control bytes in `label` are neutralized to `\u{fffd}`.
+pub fn format_status_for_width(
+    label: &str,
+    snapshot: &ViewSnapshot,
+    viewport: &Viewport,
+    is_dirty: bool,
+    max_cols: usize,
+) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+
+    let safe_label = sanitize_grapheme(label);
+    let eol = match snapshot.line_ending {
+        LineEnding::None => "NONE",
+        LineEnding::Lf => "LF",
+        LineEnding::Crlf => "CRLF",
+        LineEnding::Mixed => "MIX",
+    };
+    let bom = if snapshot.has_bom { " BOM" } else { "" };
+    let ro = if viewport.readonly { " [RO]" } else { "" };
+    let dirty = if is_dirty { "*" } else { "" };
+    let hint = quit_hint(viewport.readonly);
+    let line_1 = snapshot.line_range.start.saturating_add(1);
+    let rev = snapshot.revision.get();
+
+    // Ordered from richest to most compact so mode and quit hint survive on narrow screens.
+    let suffixes = [
+        format!("{dirty}{ro} | r{rev} | L{line_1} | {eol}{bom} | {hint}"),
+        format!("{dirty}{ro} | L{line_1} | {hint}"),
+        format!("{dirty}{ro} | {hint}"),
+    ];
+
+    // Prefer keeping at least the basename/tail of the filename when a suffix fits with room.
+    let label_width = safe_label.width();
+    for suffix in &suffixes {
+        let suffix_width = suffix.width();
+        if label_width.saturating_add(suffix_width) <= max_cols {
+            return format!("{safe_label}{suffix}");
+        }
+    }
+
+    for suffix in &suffixes {
+        let suffix_width = suffix.width();
+        if suffix_width < max_cols {
+            let room = max_cols - suffix_width;
+            if room >= 6 {
+                let clipped = truncate_left_graphemes(&safe_label, room);
+                return format!("{clipped}{suffix}");
+            }
+        }
+    }
+
+    // Narrow fallback: prioritize mode + quit hint before clipping safely.
+    let minimal = suffixes.last().map(String::as_str).unwrap_or(hint);
+    let trimmed = minimal.trim_start();
+    let (clipped, _, _) = expand_and_clip_line(trimmed, 0, max_cols, viewport.tab_width);
+    clipped
+}
+
+fn quit_hint(readonly: bool) -> &'static str {
+    if readonly {
+        "q/Ctrl+Q quit"
+    } else {
+        "Ctrl+Q quit"
+    }
+}
+
+fn truncate_left_graphemes(text: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if text.width() <= max_cols {
+        return text.to_string();
+    }
+    if max_cols == 1 {
+        return "\u{2026}".to_string();
+    }
+
+    let budget = max_cols - 1; // Reserve 1 column for leading ellipsis.
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for g in text.graphemes(true).rev() {
+        let w = g.width();
+        if used.saturating_add(w) > budget {
+            break;
+        }
+        used = used.saturating_add(w);
+        kept.push(g);
+    }
+    kept.reverse();
+    let mut out = String::from("\u{2026}");
+    for g in kept {
+        out.push_str(g);
+    }
+    out
 }
 
 /// Expand tabs to explicit stops, neutralize raw C0/DEL control bytes so
@@ -473,5 +577,37 @@ mod tests {
         let f2 = session.frame().expect("frame 2");
         assert_eq!(f2.rows[0].text, "!\u{feff}line1");
         assert!(f2.status.as_deref().unwrap_or("").contains('*'));
+    }
+
+    #[test]
+    fn narrow_status_prioritizes_mode_and_quit_hint_for_long_unicode_paths() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("hello\r\n".to_string(), HistoryLimits::default());
+        let view = editor.open_view(doc).expect("open view");
+        let snap = editor.view_snapshot(view, 0..1).expect("snapshot");
+
+        let long_path = "very/deeply/nested/directory/\x1b[31m日本語テスト🦀-notes.txt";
+        for width in [50usize, 32usize] {
+            let vp = Viewport::new(width as u16, 4, true);
+            let status = format_status_for_width(long_path, &snap, &vp, false, width);
+            assert!(status.width() <= width, "width={width} status={status:?}");
+            assert!(!status.contains('\x1b'), "escape leaked: {status:?}");
+            assert!(status.contains("[RO]"), "missing [RO]: {status:?}");
+            assert!(
+                status.contains("q/Ctrl+Q quit"),
+                "missing quit hint: {status:?}"
+            );
+            let expected_suffix = if width >= 50 { "-notes.txt" } else { "s.txt" };
+            assert!(
+                status.contains(expected_suffix),
+                "missing basename suffix {expected_suffix}: {status:?}"
+            );
+        }
+
+        // Extremely narrow terminal still never overflows or leaks controls.
+        let vp_tiny = Viewport::new(10, 2, true);
+        let tiny = format_status_for_width(long_path, &snap, &vp_tiny, false, 10);
+        assert!(tiny.width() <= 10, "tiny={tiny:?}");
+        assert!(!tiny.contains('\x1b'));
     }
 }
