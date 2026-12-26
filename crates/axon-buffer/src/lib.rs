@@ -1,7 +1,17 @@
-//! UTF-8 offset validation for the M0 String prototype.
+//! UTF-8 buffer wrapper, offset validation, position conversions, and EOL policy.
+//!
+//! `wasm32-unknown-unknown` compatible (`ropey`, `unicode-segmentation`, `unicode-width`).
+
+mod buffer;
+mod eol;
+
+pub use buffer::{display_width, LineCol, PositionEncoding, PositionError, TextBuffer};
+pub use eol::{detect_line_ending, has_utf8_bom, strip_utf8_bom, EolPolicy, LineEnding, UTF8_BOM};
+
 use std::ops::Range;
 
-#[derive(Debug, PartialEq, Eq)]
+/// Validation errors for half-open UTF-8 byte ranges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangeError {
     OutOfBounds,
     Reversed,
@@ -9,6 +19,7 @@ pub enum RangeError {
     InsideCrlf,
 }
 
+/// Validate a half-open UTF-8 byte range against bounds, scalar, and CRLF boundaries.
 pub fn validate(text: &str, range: &Range<usize>) -> Result<(), RangeError> {
     if range.start > range.end {
         return Err(RangeError::Reversed);
