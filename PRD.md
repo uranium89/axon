@@ -86,7 +86,7 @@ Core commands must behave identically across clients on identical event traces, 
 - Every benchmark run records machine, revision, platform, versions, dataset, sample count and p50/p95/p99; no fabricated results.
 - Five pilot users can complete open/edit/save, search/replace, navigation and recovery without assistance; qualitative feedback tracked, not telemetry by default.
 - Desktop/web preview assets and dependencies have documented licenses. No public release without maintainer approval, product license choice and brand clearance.
-- Risk register and release gates maintained in [ROADMAP.md](ROADMAP.md).
+- Risks are tracked in [issue #20](https://github.com/uranium89/axon/issues/20) and release gates in [GitHub Milestones](https://github.com/uranium89/axon/milestones).
 
 ## 8. Open decisions
 Distribution naming/CLI conflicts; target operating systems and browsers; terminal clipboard policy; GPU/IME access requirements; agent sandbox technology and remote authentication. No repository creation or implementation is implied by this specification.
