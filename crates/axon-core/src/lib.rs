@@ -1,58 +1,28 @@
-//! M0 single-document, single-replacement transaction spike.
-pub use axon_buffer::RangeError;
-use std::ops::Range;
+//! Portable headless editor core backed by `axon_buffer::TextBuffer`.
+//!
+//! No OS, process, network, UI, or native runtime dependencies; compiles to
+//! `wasm32-unknown-unknown`.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Revision(u64);
+mod document;
+mod editor;
+mod selection;
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum EditError {
-    Stale,
-    InvalidRange(RangeError),
-    RevisionExhausted,
-}
-
-pub struct Document {
-    text: String,
-    revision: Revision,
-}
-
-impl Document {
-    pub fn new(text: String) -> Self {
-        Self {
-            text,
-            revision: Revision::default(),
-        }
-    }
-
-    pub fn snapshot(&self) -> (Revision, &str) {
-        (self.revision, &self.text)
-    }
-
-    /// Replace a half-open UTF-8 byte range. Input line endings are literal.
-    pub fn replace(
-        &mut self,
-        expected: Revision,
-        bytes: Range<usize>,
-        insert: &str,
-    ) -> Result<Revision, EditError> {
-        if expected != self.revision {
-            return Err(EditError::Stale);
-        }
-        axon_buffer::validate(&self.text, &bytes).map_err(EditError::InvalidRange)?;
-        let next = expected
-            .0
-            .checked_add(1)
-            .ok_or(EditError::RevisionExhausted)?;
-        self.text.replace_range(bytes, insert);
-        self.revision = Revision(next);
-        Ok(self.revision)
-    }
-}
+pub use axon_buffer::{
+    LineCol, LineEnding, PositionEncoding, PositionError, RangeError, TextBuffer,
+};
+pub use document::{
+    Change, ChangeSet, Document, DocumentId, Edit, EditError, HistoryLimits, HistoryStats, Origin,
+    Revision, Transaction, UndoGroupId, ViewId,
+};
+pub use editor::{
+    user_transaction, Command, Editor, EditorError, ViewSnapshot, ViewState, DEFAULT_TAB_WIDTH,
+};
+pub use selection::{byte_to_utf16_position, move_offset, Movement, Selection, SelectionSet};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ops::Range;
 
     #[test]
     fn rejected_edits_are_atomic() {
@@ -70,14 +40,16 @@ mod tests {
                 doc.replace(rev, range, ""),
                 Err(EditError::InvalidRange(error))
             );
-            assert_eq!(doc.snapshot(), (rev, original));
+            assert_eq!(doc.snapshot().0, rev);
+            assert!(doc.snapshot().1 == original);
         }
-        doc.revision = Revision(u64::MAX);
+        doc.set_revision_for_test(Revision(u64::MAX));
         assert_eq!(
-            doc.replace(doc.revision, 0..0, "x"),
+            doc.replace(doc.revision(), 0..0, "x"),
             Err(EditError::RevisionExhausted)
         );
-        assert_eq!(doc.snapshot(), (Revision(u64::MAX), original));
+        assert_eq!(doc.snapshot().0, Revision(u64::MAX));
+        assert!(doc.snapshot().1 == original);
     }
 
     #[test]
@@ -87,8 +59,10 @@ mod tests {
         let one = doc.replace(initial, 8..8, "e\u{301}").unwrap();
         let two = doc.replace(one, 3..6, "🦀").unwrap();
         assert_eq!(doc.replace(one, 0..3, ""), Err(EditError::Stale));
-        assert_eq!(doc.snapshot(), (Revision(2), "\u{feff}🦀\r\ne\u{301}"));
+        assert_eq!(doc.snapshot().0, Revision(2));
+        assert!(doc.snapshot().1 == "\u{feff}🦀\r\ne\u{301}");
         doc.replace(two, 9..12, "").unwrap();
-        assert_eq!(doc.snapshot(), (Revision(3), "\u{feff}🦀\r\n"));
+        assert_eq!(doc.snapshot().0, Revision(3));
+        assert!(doc.snapshot().1 == "\u{feff}🦀\r\n");
     }
 }
