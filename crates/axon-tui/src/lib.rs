@@ -1,16 +1,16 @@
-//! M2.1 pre-Ratatui terminal viewport model and RAII terminal-mode guard
-//! (issue #7).
+//! M2.1 Ratatui terminal viewport, RAII terminal-mode guard, and Crossterm
+//! viewer loop (issue #7).
 //!
 //! Renders structured [`ViewportFrame`] data straight from
 //! `axon_core::Editor` / `axon_core::ViewSnapshot` with no duplicate
-//! authoritative buffer and no ANSI-only renderer substitute. Wiring the real
-//! `ratatui::Terminal` + `CrosstermBackend` event loop is pending owner
-//! approval of the `ratatui` / `crossterm` dependencies.
+//! authoritative buffer.
 
 pub mod guard;
+pub mod ratatui_view;
 pub mod viewport;
 
 pub use guard::{TerminalGuard, TerminalSession};
+pub use ratatui_view::{map_crossterm_event, render_frame, run_viewer, CrosstermSession, Theme};
 pub use viewport::{
     compose_frame, expand_and_clip_line, format_status, DocumentSession, InputEvent, Viewport,
     ViewportFrame, VisualLine,
