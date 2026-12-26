@@ -14,7 +14,7 @@ Run deterministic tests with `cargo test --locked -p axon-lsp`. On Linux, explic
 AXON_TRUSTED_RUST_BIN=/tmp/axon-rust/bin cargo test --locked --offline -p axon-lsp --test analyzer -- --ignored --nocapture
 ```
 
-The test generates a private standalone rust-project.json and Rust file, clears inherited environment, points HOME at the fixture and disables build scripts, procedural macros and check-on-save. No user workspace is opened. Rust-analyzer 1.101.0 resolved a definition and completion. The full diagnostic report was empty even after a syntax error. Nonempty diagnostics are proven only by the fake server.
+The test generates a private standalone rust-project.json and Rust file, clears inherited environment, points HOME at the fixture and disables build scripts, procedural macros and check-on-save. No user workspace is opened. The fixture sets both sysroot and sysroot_src from the explicitly trusted toolchain. Without those paths, rust-analyzer 1.101.0 returned empty reports even for malformed text. The smoke test requires a resolved definition, a matching completion and nonempty diagnostics after an invalid edit. It then checks invalidation on the next revision. Cold indexing can exceed eight seconds, so this opt-in test allows 30 seconds per request.
 
 ## Dependency review
 

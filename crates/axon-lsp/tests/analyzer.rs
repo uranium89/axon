@@ -8,6 +8,15 @@ use std::{
     time::Duration,
 };
 
+// The analyzer writes caches under its private HOME, including on error paths.
+struct Fixture(PathBuf);
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 #[ignore = "explicit trusted Rust 1.101.0 toolchain directory required"]
 fn isolated_analyzer() {
@@ -16,15 +25,26 @@ fn isolated_analyzer() {
     let dir = PathBuf::from(format!("/tmp/axon-smoke-{}", std::process::id()));
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let _cleanup = Fixture(dir.clone());
     let file = dir.join("main.rs");
     let text = "fn apple() -> i32 { 1 }\nfn main() { let _ = apple(); app }\n";
     fs::write(&file, text).unwrap();
     let project = dir.join("rust-project.json");
-    fs::write(
-        &project,
-        r#"{"crates":[{"is_workspace_member":true,"root_module":"main.rs","edition":"2021","deps":[],"cfg":[]}]} "#,
-    )
-    .unwrap();
+    let sysroot = bin.parent().expect("trusted toolchain root");
+    let sources = sysroot.join("lib/rustlib/src/rust/library");
+    assert!(
+        sources.is_dir(),
+        "the trusted toolchain must include rust-src"
+    );
+    let config = serde_json::json!({
+        "sysroot": sysroot,
+        "sysroot_src": sources,
+        "crates": [{
+            "is_workspace_member": true, "root_module": "main.rs",
+            "edition": "2021", "deps": [], "cfg": []
+        }]
+    });
+    fs::write(&project, config.to_string()).unwrap();
     let child = Command::new(bin.join("rust-analyzer"))
         .env_clear()
         .env("HOME", &dir)
@@ -38,7 +58,7 @@ fn isolated_analyzer() {
         .unwrap();
     let mut client = Client::attach(
         child,
-        Duration::from_secs(8),
+        Duration::from_secs(30),
         format!("file://{}", dir.display()).parse().unwrap(),
     )
     .unwrap();
@@ -52,7 +72,7 @@ fn isolated_analyzer() {
     let mut found = false;
     let mut complete = false;
     let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_secs(10) {
+    while start.elapsed() < Duration::from_secs(45) {
         let result = client.definition(10, text.rfind("apple").unwrap() + 1, || false);
         if let Ok(Some(value)) = result {
             let data = serde_json::to_value(value).unwrap();
@@ -72,13 +92,13 @@ fn isolated_analyzer() {
     }
     client.change("fn main() { let x = \n".into(), 11).unwrap();
     let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_secs(4) {
+    while start.elapsed() < Duration::from_secs(45) {
         client.poll().unwrap();
         client.pull_diagnostics(11, || false).unwrap();
         if client.diagnostics(11).is_some_and(|v| !v.is_empty()) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(250));
     }
     assert!(
         client.diagnostics(11).is_some(),
@@ -89,8 +109,5 @@ fn isolated_analyzer() {
     client.change("fn main() {}\n".into(), 12).unwrap();
     assert!(client.diagnostics(11).is_none());
     client.shutdown().unwrap();
-    fs::remove_file(file).unwrap();
-    fs::remove_file(project).unwrap();
-    fs::remove_dir(&dir).unwrap();
-    assert!(found && complete);
+    assert!(found && complete && count > 0);
 }
