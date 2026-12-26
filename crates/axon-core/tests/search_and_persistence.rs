@@ -605,3 +605,92 @@ fn history_budget_enforces_byte_and_group_limits() {
     }
     assert_eq!(doc.history_stats().undo_groups, 0);
 }
+
+#[test]
+fn chunked_search_handles_long_queries_and_exact_chunk_edges() {
+    // 1) Build a multi-chunk rope (> 8 KiB) with an embedded query longer than a single chunk (> 1,500 bytes).
+    let mut long_needle = String::with_capacity(1_800);
+    for i in 0..100 {
+        if i % 2 == 0 {
+            long_needle.push_str("AxOn_🦀_LONG_");
+        } else {
+            long_needle.push_str("界_segment_");
+        }
+    }
+    assert!(long_needle.len() > 1_500);
+
+    let mut text = String::new();
+    text.push_str(&"a".repeat(2_048));
+    text.push_str(&long_needle);
+    text.push_str("\r\n");
+    text.push_str(&"b".repeat(2_048));
+    text.push_str(&long_needle.to_ascii_lowercase());
+    text.push_str("\n");
+
+    let doc = Document::new(text.clone());
+    let first_chunk_len = doc.buffer().rope().chunks().next().unwrap().len();
+    assert!(long_needle.len() > first_chunk_len);
+
+    // Exact match against naive oracle across multiple Ropey chunks.
+    let expected = naive_find_all(&text, &long_needle, false);
+    assert_eq!(expected.len(), 2);
+    let actual = find_matches(
+        doc.buffer(),
+        &long_needle,
+        SearchOptions {
+            case_sensitive: false,
+            max_matches: None,
+        },
+        None,
+    )
+    .unwrap();
+    let actual_tuples: Vec<(usize, usize, String)> = actual
+        .into_iter()
+        .map(|m| (m.range.start, m.range.end, m.matched))
+        .collect();
+    assert_eq!(actual_tuples, expected);
+
+    // 2) Exact chunk-edge needle and cross-chunk CRLF pair.
+    let mut edge_text = "x".repeat(first_chunk_len.saturating_sub(2));
+    edge_text.push_str("EDGE\r\nTAIL");
+    edge_text.push_str(&"y".repeat(2_048));
+    let edge_doc = Document::new(edge_text.clone());
+    let edge_expected = naive_find_all(&edge_text, "EDGE", true);
+    let edge_actual =
+        find_matches(edge_doc.buffer(), "EDGE", SearchOptions::default(), None).unwrap();
+    let edge_tuples: Vec<(usize, usize, String)> = edge_actual
+        .into_iter()
+        .map(|m| (m.range.start, m.range.end, m.matched))
+        .collect();
+    assert_eq!(edge_tuples, edge_expected);
+    assert!(
+        find_matches(edge_doc.buffer(), "\r", SearchOptions::default(), None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        find_matches(edge_doc.buffer(), "\n", SearchOptions::default(), None)
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3) Capped semantics: 0, 1, and full-length caps match truncated oracle.
+    for cap in [0usize, 1, 2, 5] {
+        let capped = find_matches(
+            doc.buffer(),
+            &long_needle,
+            SearchOptions {
+                case_sensitive: false,
+                max_matches: Some(cap),
+            },
+            None,
+        )
+        .unwrap();
+        let truncated: Vec<(usize, usize, String)> = expected.iter().take(cap).cloned().collect();
+        let got: Vec<(usize, usize, String)> = capped
+            .into_iter()
+            .map(|m| (m.range.start, m.range.end, m.matched))
+            .collect();
+        assert_eq!(got, truncated, "cap={cap}");
+    }
+}

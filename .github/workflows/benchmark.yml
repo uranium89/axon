@@ -1,0 +1,59 @@
+name: M1 benchmarks
+on:
+  workflow_dispatch:
+    inputs:
+      max_mib:
+        description: Maximum fixture size in MiB (1, 10, or 100)
+        required: false
+        type: string
+        default: "100"
+      iterations:
+        description: Total insert+delete iterations on 10 MiB fixture
+        required: false
+        type: string
+        default: "1000"
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/axon-core/examples/m1_benchmarks.rs"
+      - "crates/axon-core/src/search.rs"
+      - ".github/workflows/benchmark.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bench-ubuntu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Record host and toolchain info
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -srm
+          nproc
+          grep -m1 'model name' /proc/cpuinfo || true
+          rustc --version
+          cargo --version
+      - name: Run locked release benchmarks (1/10/100 MiB)
+        shell: bash
+        env:
+          MAX_MIB: ${{ inputs.max_mib || '100' }}
+          ITERATIONS: ${{ inputs.iterations || '1000' }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/m1-benchmarks.txt"
+          cargo run -p axon-core --release --locked --example m1_benchmarks \
+            -- --max-mib "$MAX_MIB" --iterations "$ITERATIONS" | tee "$OUT"
+          {
+            echo "## M1 release benchmark output (\`ubuntu-latest\`)"
+            echo '```text'
+            cat "$OUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

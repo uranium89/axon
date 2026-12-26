@@ -3,14 +3,18 @@
 //! No large fixture binaries are checked in; fixtures are generated from a fixed
 //! `xorshift64*` seed and identified by their 64-bit FNV-1a checksum.
 //!
+//! Every edit, undo, redo, search, and history-budget assertion is checked;
+//! any unexpected error or state mismatch aborts with a non-zero exit code.
+//!
 //! Usage (release profile):
-//! `cargo run -p axon-core --release --example m1_benchmarks`
-//! `cargo run -p axon-core --release --example m1_benchmarks -- --max-mib 10 --iterations 1000`
+//! `cargo run -p axon-core --release --locked --example m1_benchmarks`
+//! `cargo run -p axon-core --release --locked --example m1_benchmarks -- --max-mib 10 --iterations 1000`
 
 use axon_core::{
     find_matches, CancelToken, Document, DocumentId, HistoryLimits, SearchOptions, TextBuffer,
 };
 use std::env;
+use std::fs;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -32,9 +36,11 @@ fn main() {
     let (max_mib, iterations) = parse_args();
     println!("M1 benchmark harness (AX-011 / #12)");
     println!("seed=0x{DEFAULT_SEED:016x} max_mib={max_mib} iterations={iterations}");
+    print_host_info();
     println!(
         "Note: in-memory TextBuffer::new excludes SSD I/O; measure cold file open separately."
     );
+    println!("Note: search case-insensitive folding is ASCII-only (eq_ignore_ascii_case).");
 
     let tiers: &[usize] = &[1, 10, 100];
     for &mib in tiers {
@@ -67,11 +73,15 @@ fn main() {
             },
             None,
         )
-        .expect("search should succeed");
+        .expect("full search must succeed");
         let search_ms = ns_to_ms(search_start.elapsed().as_nanos() as u64);
         println!(
-            "search_full_{mib}mib: matches={} ms={search_ms:.3}",
+            "search_full_{mib}mib: matches={} bytes_scanned={actual_bytes} ms={search_ms:.3}",
             found.len()
+        );
+        assert!(
+            !found.is_empty(),
+            "expected matches for 'foobar' in fixture"
         );
         black_box(&found);
 
@@ -85,8 +95,9 @@ fn main() {
             },
             None,
         )
-        .expect("capped search should succeed");
+        .expect("capped search must succeed");
         let cap_ms = ns_to_ms(cap_start.elapsed().as_nanos() as u64);
+        assert_eq!(capped.len(), 10, "capped search must return exact cap");
         println!(
             "search_cap10_{mib}mib: matches={} ms={cap_ms:.3}",
             capped.len()
@@ -98,60 +109,139 @@ fn main() {
         let cancel_start = Instant::now();
         let cancelled = find_matches(&buffer, "foobar", SearchOptions::default(), Some(&cancel));
         let cancel_us = cancel_start.elapsed().as_nanos() as f64 / 1_000.0;
-        println!(
-            "search_cancelled_{mib}mib: is_err={} us={cancel_us:.3}",
-            cancelled.is_err()
-        );
+        assert!(cancelled.is_err(), "pre-cancelled search must return Err");
+        println!("search_cancelled_{mib}mib: cancelled=true us={cancel_us:.3}");
 
-        // 3) On 10 MiB tier: measure core insert/delete, undo/redo, and history budgets.
+        // 3) On 10 MiB tier: measure core insert, delete, undo, redo, and history budgets.
         if mib == 10 {
-            bench_edits_and_history(buffer.to_string(), iterations);
+            let (raw_for_edit, orig_hash) = generate_fixture(DEFAULT_SEED, target_bytes);
+            bench_edits_and_history(raw_for_edit, orig_hash, iterations);
         }
+    }
+
+    if let Some(rss_kib) = read_peak_rss_kib() {
+        let rss_mib = rss_kib as f64 / 1024.0;
+        println!();
+        println!("peak_rss_kib={rss_kib} peak_rss_mib={rss_mib:.2}");
+    } else {
+        println!();
+        println!("peak_rss_kib=unavailable");
     }
 }
 
-fn bench_edits_and_history(fixture: String, iterations: usize) {
+fn bench_edits_and_history(fixture: String, original_hash: u64, iterations: usize) {
+    let original_bytes = fixture.len();
     let limits = HistoryLimits {
         max_bytes: 32 * 1024 * 1024,
-        max_groups: 1_000,
+        max_groups: iterations.saturating_mul(2).max(1_000),
     };
     let mut doc = Document::with_id(DocumentId(1), fixture, limits);
     let mut rng: u64 = DEFAULT_SEED ^ 0x55aa_55aa_55aa_55aa;
 
-    let mut edit_ns = Vec::with_capacity(iterations);
-    for i in 0..iterations {
+    let half = (iterations / 2).max(1);
+    let mut insert_ns = Vec::with_capacity(half);
+    let mut inserted_bytes = 0usize;
+    for i in 0..half {
         let len = doc.buffer().len_bytes();
         let approx = if i % 2 == 0 {
             (next_u64(&mut rng) as usize) % len.max(1)
         } else {
-            // Coherent nearby edit near middle of file.
             (len / 2).saturating_add(i % 64)
         };
         let pos = clamp_valid_boundary(&doc, approx);
         let rev = doc.revision();
+        let payload = "x";
         let start = Instant::now();
-        let _ = doc.replace(rev, pos..pos, "x");
-        edit_ns.push(start.elapsed().as_nanos() as u64);
+        doc.replace(rev, pos..pos, payload)
+            .expect("insert edit must succeed");
+        insert_ns.push(start.elapsed().as_nanos() as u64);
+        inserted_bytes += payload.len();
     }
-    let edit_p = percentiles(&edit_ns);
-    println!(
-        "edit_10mib_ms: samples={} p50={:.4} p95={:.4} p99={:.4} max={:.4}",
-        edit_p.samples,
-        ns_to_ms(edit_p.p50),
-        ns_to_ms(edit_p.p95),
-        ns_to_ms(edit_p.p99),
-        ns_to_ms(edit_p.max),
+    assert_eq!(
+        doc.buffer().len_bytes(),
+        original_bytes + inserted_bytes,
+        "buffer byte length after inserts must match"
     );
 
-    let mut undo_ns = Vec::with_capacity(doc.history_stats().undo_groups);
-    while doc.history_stats().undo_groups > 0 {
+    let mut delete_ns = Vec::with_capacity(half);
+    let mut deleted_bytes = 0usize;
+    for i in 0..half {
+        let len = doc.buffer().len_bytes();
+        assert!(len > 0, "buffer must remain non-empty for delete bench");
+        let approx = if i % 2 == 0 {
+            (next_u64(&mut rng) as usize) % len
+        } else {
+            (len / 2).saturating_add(i % 64).min(len - 1)
+        };
+        let start_pos = clamp_valid_boundary(&doc, approx);
+        let end_pos = doc.buffer().next_grapheme_boundary(start_pos);
+        if start_pos == end_pos {
+            let prev_pos = doc.buffer().prev_grapheme_boundary(start_pos);
+            let rev = doc.revision();
+            let start = Instant::now();
+            doc.replace(rev, prev_pos..start_pos, "")
+                .expect("delete edit must succeed");
+            delete_ns.push(start.elapsed().as_nanos() as u64);
+            deleted_bytes += start_pos - prev_pos;
+        } else {
+            let rev = doc.revision();
+            let start = Instant::now();
+            doc.replace(rev, start_pos..end_pos, "")
+                .expect("delete edit must succeed");
+            delete_ns.push(start.elapsed().as_nanos() as u64);
+            deleted_bytes += end_pos - start_pos;
+        }
+    }
+    let post_edit_bytes = doc.buffer().len_bytes();
+    assert_eq!(
+        post_edit_bytes,
+        original_bytes + inserted_bytes - deleted_bytes,
+        "buffer byte length after deletes must match"
+    );
+    let post_edit_hash = fnv1a_64_rope(&doc);
+
+    let ins_p = percentiles(&insert_ns);
+    println!(
+        "insert_10mib_ms: samples={} bytes_inserted={inserted_bytes} p50={:.4} p95={:.4} p99={:.4} max={:.4}",
+        ins_p.samples,
+        ns_to_ms(ins_p.p50),
+        ns_to_ms(ins_p.p95),
+        ns_to_ms(ins_p.p99),
+        ns_to_ms(ins_p.max),
+    );
+    let del_p = percentiles(&delete_ns);
+    println!(
+        "delete_10mib_ms: samples={} bytes_deleted={deleted_bytes} p50={:.4} p95={:.4} p99={:.4} max={:.4}",
+        del_p.samples,
+        ns_to_ms(del_p.p50),
+        ns_to_ms(del_p.p95),
+        ns_to_ms(del_p.p99),
+        ns_to_ms(del_p.max),
+    );
+
+    // Bounded undo loop using captured count.
+    let undo_count = doc.history_stats().undo_groups;
+    assert_eq!(
+        undo_count,
+        half * 2,
+        "expected one undo group per insert/delete edit"
+    );
+    let mut undo_ns = Vec::with_capacity(undo_count);
+    for _ in 0..undo_count {
         let start = Instant::now();
-        let _ = doc.undo();
+        doc.undo().expect("undo must succeed");
         undo_ns.push(start.elapsed().as_nanos() as u64);
     }
+    assert_eq!(doc.history_stats().undo_groups, 0);
+    assert_eq!(doc.buffer().len_bytes(), original_bytes);
+    assert_eq!(
+        fnv1a_64_rope(&doc),
+        original_hash,
+        "undo must restore exact original bytes"
+    );
     let undo_p = percentiles(&undo_ns);
     println!(
-        "undo_10mib_ms: samples={} p50={:.4} p95={:.4} p99={:.4} max={:.4}",
+        "undo_10mib_ms: samples={} restored_bytes={original_bytes} restored_hash_match=true p50={:.4} p95={:.4} p99={:.4} max={:.4}",
         undo_p.samples,
         ns_to_ms(undo_p.p50),
         ns_to_ms(undo_p.p95),
@@ -159,15 +249,25 @@ fn bench_edits_and_history(fixture: String, iterations: usize) {
         ns_to_ms(undo_p.max),
     );
 
-    let mut redo_ns = Vec::with_capacity(doc.history_stats().redo_groups);
-    while doc.history_stats().redo_groups > 0 {
+    // Bounded redo loop using captured count.
+    let redo_count = doc.history_stats().redo_groups;
+    assert_eq!(redo_count, undo_count);
+    let mut redo_ns = Vec::with_capacity(redo_count);
+    for _ in 0..redo_count {
         let start = Instant::now();
-        let _ = doc.redo();
+        doc.redo().expect("redo must succeed");
         redo_ns.push(start.elapsed().as_nanos() as u64);
     }
+    assert_eq!(doc.history_stats().redo_groups, 0);
+    assert_eq!(doc.buffer().len_bytes(), post_edit_bytes);
+    assert_eq!(
+        fnv1a_64_rope(&doc),
+        post_edit_hash,
+        "redo must restore exact post-edit bytes"
+    );
     let redo_p = percentiles(&redo_ns);
     println!(
-        "redo_10mib_ms: samples={} p50={:.4} p95={:.4} p99={:.4} max={:.4}",
+        "redo_10mib_ms: samples={} restored_bytes={post_edit_bytes} restored_hash_match=true p50={:.4} p95={:.4} p99={:.4} max={:.4}",
         redo_p.samples,
         ns_to_ms(redo_p.p50),
         ns_to_ms(redo_p.p95),
@@ -175,7 +275,7 @@ fn bench_edits_and_history(fixture: String, iterations: usize) {
         ns_to_ms(redo_p.max),
     );
 
-    // Small budget verification report.
+    // Small history budget enforcement check.
     let small_limits = HistoryLimits {
         max_bytes: 64,
         max_groups: 4,
@@ -183,12 +283,25 @@ fn bench_edits_and_history(fixture: String, iterations: usize) {
     let mut small = Document::with_id(DocumentId(2), "seed".into(), small_limits);
     for _ in 0..20 {
         let rev = small.revision();
-        let _ = small.replace(rev, 0..0, "abcdef");
+        small
+            .replace(rev, 0..0, "abcdef")
+            .expect("small budget edit must succeed");
     }
     let stats = small.history_stats();
+    assert!(stats.undo_groups <= small_limits.max_groups);
+    assert!(stats.bytes <= small_limits.max_bytes);
+    assert!(stats.dropped_groups > 0);
+    for _ in 0..stats.undo_groups {
+        small.undo().expect("retained undo entry must succeed");
+    }
+    assert_eq!(small.history_stats().undo_groups, 0);
     println!(
-        "history_budget_check: undo_groups={} bytes={} dropped_groups={}",
-        stats.undo_groups, stats.bytes, stats.dropped_groups
+        "history_budget_check: undo_groups={} max_groups={} bytes={} max_bytes={} dropped_groups={}",
+        stats.undo_groups,
+        small_limits.max_groups,
+        stats.bytes,
+        small_limits.max_bytes,
+        stats.dropped_groups
     );
 }
 
@@ -230,6 +343,38 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+fn fnv1a_64_rope(doc: &Document) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for chunk in doc.buffer().rope().chunks() {
+        for &b in chunk.as_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+fn print_host_info() {
+    if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
+        if let Some(model) = cpuinfo
+            .lines()
+            .find(|l| l.starts_with("model name"))
+            .and_then(|l| l.split(':').nth(1))
+        {
+            println!("cpu_model={}", model.trim());
+        }
+    }
+}
+
+fn read_peak_rss_kib() -> Option<u64> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    status
+        .lines()
+        .find(|l| l.starts_with("VmHWM:"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|v| v.parse::<u64>().ok())
 }
 
 struct Percentiles {
