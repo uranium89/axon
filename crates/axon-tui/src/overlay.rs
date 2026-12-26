@@ -588,6 +588,7 @@ impl OverlayController {
                 let min_msg = format!("Replace {count}? Y/Enter Esc");
                 max_rows >= 2 && max_cols >= min_msg.width()
             }
+            OverlayKind::ReplaceQuery | OverlayKind::ReplaceWith => max_rows >= 3 && max_cols >= 12,
             OverlayKind::FilePicker | OverlayKind::CommandPalette => max_rows >= 3 && max_cols >= 6,
             _ => max_rows >= 2 && max_cols >= 4,
         }

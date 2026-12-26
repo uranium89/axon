@@ -976,6 +976,55 @@ mod tests {
             .unwrap_or("")
             .contains("Resize terminal"));
 
+        // Height 3 (max_rows = 2: title + single field) hides the other input row,
+        // so even 1-4 match replace must be blocked and leave document unchanged.
+        session.viewport.resize(40, 3, 1);
+        for kind in [OverlayKind::ReplaceQuery, OverlayKind::ReplaceWith] {
+            overlays.kind = kind;
+            overlays.search.query = "a".to_string();
+            overlays.search.replacement = "Z".to_string();
+            handle_overlay_event(&enter_press, &mut overlays, &mut session, &mut fs);
+            assert_eq!(overlays.kind, kind);
+            assert_eq!(
+                session
+                    .editor
+                    .document(session.document)
+                    .expect("doc")
+                    .text(),
+                "a a a a a a\n"
+            );
+        }
+
+        // Narrow terminal with height 3 also blocks 2-match replace without mutation.
+        let mut small_fs = MemoryFileSystem::new();
+        small_fs.seed_file("s.txt", b"a a\n".to_vec());
+        let mut small_session = DocumentSession::open_from_fs(
+            &small_fs,
+            "s.txt",
+            None,
+            HistoryLimits::default(),
+            40,
+            3,
+            false,
+        )
+        .expect("open small");
+        overlays.kind = OverlayKind::ReplaceWith;
+        handle_overlay_event(
+            &enter_press,
+            &mut overlays,
+            &mut small_session,
+            &mut small_fs,
+        );
+        assert_eq!(overlays.kind, OverlayKind::ReplaceWith);
+        assert_eq!(
+            small_session
+                .editor
+                .document(small_session.document)
+                .expect("doc")
+                .text(),
+            "a a\n"
+        );
+
         // Repeat Enter must NOT auto-confirm ConfirmReplaceAll even on a full-size terminal.
         session.viewport.resize(80, 24, 1);
         overlays.kind = OverlayKind::ConfirmReplaceAll { count: 6 };
