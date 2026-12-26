@@ -44,7 +44,7 @@ jobs:
       native_os_json: ${{ steps.select.outputs.native_os_json }}
       affected_crates_json: ${{ steps.select.outputs.affected_crates_json }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Run selector unit tests
@@ -155,7 +155,7 @@ jobs:
         os: ${{ fromJSON(needs.changes.outputs.native_os_json) }}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - if: needs.changes.outputs.run_fmt == 'true'
         run: cargo fmt --all -- --check
       - name: Check, test, and clippy affected crates
@@ -179,7 +179,7 @@ jobs:
     if: needs.changes.outputs.run_wasm == 'true' || needs.changes.outputs.check_wasm_core == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - if: needs.changes.outputs.check_wasm_core == 'true'
         run: cargo check -p axon-core --target wasm32-unknown-unknown --locked
       - if: needs.changes.outputs.run_wasm == 'true'
@@ -196,7 +196,7 @@ jobs:
     needs: [changes, native, wasm]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify all selected checks succeeded
         shell: bash
         env:
