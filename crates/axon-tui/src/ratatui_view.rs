@@ -6,6 +6,10 @@
 //! authoritative buffer. Follows `docs/ux-guidelines.md` (TasteKit).
 
 use crate::guard::{TerminalGuard, TerminalSession};
+use crate::keymap::BoundCommand;
+use crate::overlay::{OverlayController, OverlayKind, OverlayView};
+use crate::palette::filter_palette;
+use crate::picker::{filter_picker_entries, PickerScanState};
 use crate::viewport::{DocumentSession, EditorAction, UiMode, ViewportFrame};
 use axon_core::Movement;
 use axon_platform::FileSystem;
@@ -25,6 +29,7 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use ratatui::{Frame, Terminal};
 use std::io::{self, Write};
+use std::path::Path;
 use std::time::Duration;
 
 /// Semantic style roles for the M2.1 terminal editor/viewer.
@@ -268,35 +273,264 @@ pub fn run_viewer(session: &mut DocumentSession, fs: &mut dyn FileSystem) -> io:
         TerminalGuard::enter(CrosstermSession::new(io::stdout())).map_err(|(err, _session)| err)?;
     let theme = Theme::default();
 
-    run_loop(session, fs, guard, &theme)
+    let root = Path::new(&session.saved.path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| Path::new(".").to_path_buf());
+    let mut overlays = OverlayController::new(root);
+
+    run_loop(session, fs, &mut overlays, guard, &theme)
+}
+
+/// Render an active M2.2 overlay panel above the bottom status bar.
+///
+/// Degrades gracefully on short/narrow terminals (`0×0`, `1×1`, `30×3`) without
+/// panic or underflow.
+pub fn render_overlay(frame: &mut Frame<'_>, overlay: &OverlayView, theme: &Theme) {
+    let area = frame.area();
+    if area.width == 0 || area.height < 2 {
+        return;
+    }
+    let available = usize::from(area.height.saturating_sub(1));
+    let needed = overlay.rows.len().saturating_add(1); // title + rows
+    let panel_h = needed.min(available) as u16;
+    if panel_h == 0 {
+        return;
+    }
+    let start_y = area.y + area.height - 1 - panel_h;
+    let panel = Rect::new(area.x, start_y, area.width, panel_h);
+
+    let mut lines = Vec::with_capacity(usize::from(panel_h));
+    lines.push(Line::styled(overlay.title.as_str(), theme.prompt_bar));
+    for (idx, row) in overlay
+        .rows
+        .iter()
+        .take(usize::from(panel_h.saturating_sub(1)))
+        .enumerate()
+    {
+        let style = if overlay.selected_row == Some(idx) {
+            theme.selection
+        } else {
+            theme.status_bar
+        };
+        lines.push(Line::styled(row.as_str(), style));
+    }
+    frame.render_widget(ratatui::widgets::Clear, panel);
+    frame.render_widget(Paragraph::new(lines).style(theme.status_bar), panel);
+}
+
+fn handle_overlay_event(
+    ev: &Event,
+    overlays: &mut OverlayController,
+    session: &mut DocumentSession,
+    fs: &mut dyn FileSystem,
+) -> bool {
+    if !overlays.is_active() {
+        if session.ui_mode == UiMode::Normal {
+            if let Event::Key(key) = ev {
+                if key.kind != KeyEventKind::Release {
+                    match overlays.shortcuts.lookup(key) {
+                        Some(BoundCommand::OpenFilePicker) => {
+                            overlays.open_file_picker();
+                            return true;
+                        }
+                        Some(BoundCommand::OpenCommandPalette) => {
+                            overlays.open_palette();
+                            return true;
+                        }
+                        Some(BoundCommand::OpenSearch) => {
+                            overlays.open_search();
+                            overlays.spawn_search(session);
+                            return true;
+                        }
+                        Some(BoundCommand::OpenReplace) => {
+                            overlays.open_replace();
+                            overlays.spawn_search(session);
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    match ev {
+        Event::Resize(w, h) => {
+            session.apply_action(
+                EditorAction::Resize {
+                    width: *w,
+                    height: *h,
+                },
+                fs,
+            );
+            true
+        }
+        Event::Key(key) if key.kind != KeyEventKind::Release => {
+            if key.code == KeyCode::Esc {
+                overlays.close();
+                return true;
+            }
+            match overlays.kind {
+                OverlayKind::FilePicker => match key.code {
+                    KeyCode::Enter => overlays.open_selected_picker_entry(session, fs),
+                    KeyCode::Up => {
+                        overlays.picker_selected = overlays.picker_selected.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        if let PickerScanState::Entries { items, .. } = &overlays.picker_state {
+                            let len = filter_picker_entries(items, &overlays.picker_query).len();
+                            if overlays.picker_selected + 1 < len {
+                                overlays.picker_selected += 1;
+                            }
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        overlays.picker_query.pop();
+                        overlays.picker_selected = 0;
+                    }
+                    KeyCode::Char(ch)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        overlays.picker_query.push(ch);
+                        overlays.picker_selected = 0;
+                    }
+                    _ => {}
+                },
+                OverlayKind::CommandPalette => match key.code {
+                    KeyCode::Enter => overlays.run_selected_palette_command(session, fs),
+                    KeyCode::Up => {
+                        overlays.palette_selected = overlays.palette_selected.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        let len = filter_palette(&overlays.palette_query).len();
+                        if overlays.palette_selected + 1 < len {
+                            overlays.palette_selected += 1;
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        overlays.palette_query.pop();
+                        overlays.palette_selected = 0;
+                    }
+                    KeyCode::Char(ch)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        overlays.palette_query.push(ch);
+                        overlays.palette_selected = 0;
+                    }
+                    _ => {}
+                },
+                OverlayKind::Search => match key.code {
+                    KeyCode::Enter => {
+                        if !overlays.search.matches.is_empty() {
+                            overlays.jump_to_selected_match(session);
+                            overlays.search.selected =
+                                (overlays.search.selected + 1) % overlays.search.matches.len();
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        overlays.search.query.pop();
+                        overlays.search.selected = 0;
+                        overlays.spawn_search(session);
+                    }
+                    KeyCode::Char(ch)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        overlays.search.query.push(ch);
+                        overlays.search.selected = 0;
+                        overlays.spawn_search(session);
+                    }
+                    _ => {}
+                },
+                OverlayKind::ReplaceQuery => match key.code {
+                    KeyCode::Tab => overlays.kind = OverlayKind::ReplaceWith,
+                    KeyCode::Enter => overlays.request_replace_all(session, false),
+                    KeyCode::Backspace => {
+                        overlays.search.query.pop();
+                        overlays.search.selected = 0;
+                        overlays.spawn_search(session);
+                    }
+                    KeyCode::Char(ch)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        overlays.search.query.push(ch);
+                        overlays.search.selected = 0;
+                        overlays.spawn_search(session);
+                    }
+                    _ => {}
+                },
+                OverlayKind::ReplaceWith => match key.code {
+                    KeyCode::Tab | KeyCode::BackTab => overlays.kind = OverlayKind::ReplaceQuery,
+                    KeyCode::Enter => overlays.request_replace_all(session, false),
+                    KeyCode::Backspace => {
+                        overlays.search.replacement.pop();
+                    }
+                    KeyCode::Char(ch)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        overlays.search.replacement.push(ch);
+                    }
+                    _ => {}
+                },
+                OverlayKind::ConfirmReplaceAll { .. } => match key.code {
+                    KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
+                        overlays.request_replace_all(session, true);
+                    }
+                    KeyCode::Char('n' | 'N') => overlays.close(),
+                    _ => {}
+                },
+                OverlayKind::None => {}
+            }
+            true
+        }
+        _ => true,
+    }
 }
 
 fn run_loop(
     session: &mut DocumentSession,
     fs: &mut dyn FileSystem,
+    overlays: &mut OverlayController,
     mut guard: TerminalGuard<CrosstermSession<io::Stdout>>,
     theme: &Theme,
 ) -> io::Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(guard.session_mut().writer_mut()))?;
 
     while !session.viewport.should_quit {
+        overlays.poll_background(session);
         let frame_data = session
             .frame()
             .map_err(|err| io::Error::other(format!("editor snapshot error: {err:?}")))?;
-        terminal.draw(|f| render_frame(f, &frame_data, theme))?;
+        let overlay_view = overlays.build_view(usize::from(frame_data.width));
+        terminal.draw(|f| {
+            render_frame(f, &frame_data, theme);
+            if let Some(ov) = &overlay_view {
+                render_overlay(f, ov, theme);
+            }
+        })?;
 
-        if event::poll(Duration::from_millis(250))? {
+        if event::poll(Duration::from_millis(50))? {
             let ev = event::read()?;
-            let action = map_crossterm_event(
-                ev,
-                session.ui_mode,
-                session.viewport.readonly,
-                session.viewport.text_rows(),
-            );
-            session.apply_action(action, fs);
+            if !handle_overlay_event(&ev, overlays, session, fs) {
+                let action = map_crossterm_event(
+                    ev,
+                    session.ui_mode,
+                    session.viewport.readonly,
+                    session.viewport.text_rows(),
+                );
+                session.apply_action(action, fs);
+            }
         }
     }
 
+    overlays.close();
     drop(terminal);
     if let Err(errs) = guard.restore() {
         if let Some(first) = errs.into_iter().next() {
@@ -574,5 +808,61 @@ mod tests {
                 .text(),
             original
         );
+    }
+
+    #[test]
+    fn test_backend_renders_overlays_and_short_terminals() {
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file("doc.txt", b"hello world hello\n".to_vec());
+        let mut session = DocumentSession::open_from_fs(
+            &fs,
+            "doc.txt",
+            None,
+            HistoryLimits::default(),
+            60,
+            10,
+            false,
+        )
+        .expect("open");
+        let mut overlays = OverlayController::new(std::path::PathBuf::from("."));
+        let theme = Theme::default();
+
+        // Command palette overlay renders cleanly.
+        overlays.open_palette();
+        let backend = TestBackend::new(60, 10);
+        let mut terminal = Terminal::new(backend).expect("term");
+        let f = session.frame().expect("frame");
+        let ov = overlays.build_view(60).expect("ov");
+        terminal
+            .draw(|fr| {
+                render_frame(fr, &f, &theme);
+                render_overlay(fr, &ov, &theme);
+            })
+            .expect("draw");
+        let mut saw_palette = false;
+        for y in 0..10 {
+            if buffer_row_text(terminal.backend().buffer(), y).contains("Command palette") {
+                saw_palette = true;
+            }
+        }
+        assert!(saw_palette);
+
+        // Short/zero terminals render Search overlay without panicking.
+        overlays.open_search();
+        overlays.search.query = "hello".to_string();
+        for (w, h) in [(0, 0), (1, 1), (30, 3)] {
+            session.viewport.resize(w, h, 1);
+            let b = TestBackend::new(w, h);
+            let mut t = Terminal::new(b).expect("term");
+            let fd = session.frame().expect("frame");
+            let ov2 = overlays.build_view(usize::from(w));
+            t.draw(|fr| {
+                render_frame(fr, &fd, &theme);
+                if let Some(o) = &ov2 {
+                    render_overlay(fr, o, &theme);
+                }
+            })
+            .expect("draw");
+        }
     }
 }
