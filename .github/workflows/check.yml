@@ -21,3 +21,5 @@ jobs:
       - run: cargo check -p axon-core --target wasm32-unknown-unknown --locked
       - run: cargo build -p axon-web --release --target wasm32-unknown-unknown --locked
       - run: node crates/axon-web/smoke.mjs
+      - run: google-chrome --version
+      - run: node crates/axon-web/browser.mjs
