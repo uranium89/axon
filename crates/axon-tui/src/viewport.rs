@@ -371,7 +371,7 @@ fn sanitize_grapheme(grapheme: &str) -> String {
 mod tests {
     use super::*;
     use axon_core::Command;
-    use axon_platform::memory::InMemoryFs;
+    use axon_platform::memory::MemoryFileSystem;
 
     #[test]
     fn empty_and_short_terminals_never_underflow() {
@@ -446,7 +446,7 @@ mod tests {
 
     #[test]
     fn frame_reads_authoritative_editor_without_duplicate_buffer() {
-        let mut fs = InMemoryFs::new();
+        let mut fs = MemoryFileSystem::new();
         fs.seed_file("demo.txt", b"\xef\xbb\xbfline1\r\nline2\r\n".to_vec());
 
         let mut session = DocumentSession::open_from_fs(
