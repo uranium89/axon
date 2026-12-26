@@ -45,10 +45,36 @@ struct Document {
 impl Client {
     /// Takes ownership of the server. Drop kills and reaps the direct child.
     pub fn attach(child: Child, timeout: Duration, trusted_root: Uri) -> io::Result<Self> {
-        Self::initialize(Transport::attach(child)?, timeout, Some(trusted_root))
+        Self::attach_cancellable(child, timeout, trusted_root, || false)
     }
 
+    /// Same as [`Self::attach`], allowing initialization to abort promptly when
+    /// `cancel()` becomes `true` (e.g. user stops/restarts/exits on a hung server).
+    pub fn attach_cancellable(
+        child: Child,
+        timeout: Duration,
+        trusted_root: Uri,
+        cancel: impl FnMut() -> bool,
+    ) -> io::Result<Self> {
+        Self::initialize_cancellable(
+            Transport::attach(child)?,
+            timeout,
+            Some(trusted_root),
+            cancel,
+        )
+    }
+
+    #[cfg(test)]
     fn initialize(io: Transport, timeout: Duration, root: Option<Uri>) -> io::Result<Self> {
+        Self::initialize_cancellable(io, timeout, root, || false)
+    }
+
+    fn initialize_cancellable(
+        io: Transport,
+        timeout: Duration,
+        root: Option<Uri>,
+        cancel: impl FnMut() -> bool,
+    ) -> io::Result<Self> {
         let mut client = Self {
             io,
             timeout,
@@ -64,10 +90,17 @@ impl Client {
                 "processId":null, "rootUri":root,
                 "capabilities":{"general":{"positionEncodings":["utf-8","utf-16","utf-32"]},
                     "textDocument":{"diagnostic":{"relatedDocumentSupport":false},"publishDiagnostics":{"versionSupport":true}}},
-                "initializationOptions":{"cargo":{"buildScripts":{"enable":false},"offline":true},
-                    "procMacro":{"enable":false},"checkOnSave":false,"diagnostics":{"enable":true}}
+                "initializationOptions":{
+                    "cargo":{
+                        "buildScripts":{"enable":false},
+                        "offline":true
+                    },
+                    "procMacro":{"enable":false},
+                    "checkOnSave":false,
+                    "diagnostics":{"enable":true}
+                }
             }),
-            || false,
+            cancel,
         )?;
         let caps = result["capabilities"].take();
         if !caps.is_object() {

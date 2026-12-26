@@ -29,6 +29,7 @@ These are planned commands, not installation instructions. The initial release i
 |---|---|
 | [PRD.md](PRD.md) | Product vision, personas, scope, requirements and acceptance criteria |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Design, data model, dependency and license research, WASM gate, benchmark methodology |
+| [docs/lsp-client.md](docs/lsp-client.md) | Opt-in native LSP trust model, safe defaults, and limitations |
 | [AGENTS.md](AGENTS.md) | Coding-agent instructions, engineering constraints and verification |
 | [GitHub Milestones](https://github.com/uranium89/axon/milestones) | Release sequence and acceptance gates |
 | [GitHub Issues](https://github.com/uranium89/axon/issues) | Work items, dependencies, risks and verification results |

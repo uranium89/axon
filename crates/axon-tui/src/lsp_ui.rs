@@ -5,18 +5,23 @@
 //!   analyzer binary path (`AXON_LSP_BIN`) and an explicit trusted workspace root
 //!   (`AXON_LSP_ROOT`) that canonically contains the active document, plus an
 //!   explicit user action (`F6` to start/stop, `F7` to restart).
-//! - All LSP I/O runs on a dedicated worker thread with bounded channels and
-//!   cooperative cancellation; the render/event loop never blocks.
+//! - All LSP I/O runs on a dedicated worker thread with bounded channels,
+//!   cancellable `initialize`/requests, and non-blocking off-loop teardown so
+//!   `F6`/`F7`/exit stay responsive even on a hung server.
 //! - Uses an LF-normalized shadow copy for `axon-lsp` with exact bidirectional
 //!   byte offset mapping so CRLF documents are never mutated.
+//! - Coalesces bursts of `Sync` edits without dropping queued `Definition` or
+//!   `Completion` commands; preserves ordering until the latest `Sync` succeeds.
 //! - Discards stale responses/diagnostics whose `(doc_id, revision, generation)`
 //!   no longer matches the authoritative buffer.
-//! - Restart kills/reaps the previous analyzer child, spawns a **new PID**,
-//!   re-opens the current dirty buffer at its current revision, and preserves
-//!   text, cursor, selection, undo history, and terminal state.
+//! - Applies validated completion replacements (explicit `textEdit` or
+//!   identifier prefix before caret) as one revision-checked transaction,
+//!   refusing read-only buffers and stale caret/selection states.
+//! - Restart hands the previous worker handle to the new worker thread so the
+//!   event thread never blocks AND no two analyzers overlap or orphan.
 
 use crate::viewport::{sanitize_control_chars, DocumentSession};
-use axon_core::{Command, DocumentId, Revision, Selection};
+use axon_core::{user_transaction, Command, DocumentId, Edit, Revision, Selection, UndoGroupId};
 use axon_lsp::{
     parse_completions, parse_definition_for_doc, parse_diagnostics_for_doc, path_to_file_uri,
     Client, LspCompletionItem, LspDiagnostic, LspSeverity, MAX_COMPLETION_ITEMS,
@@ -181,6 +186,24 @@ pub fn lf_byte_to_doc(doc_text: &str, lf_byte: usize) -> usize {
     i
 }
 
+/// Return the starting byte offset of the contiguous identifier prefix
+/// (`char::is_alphanumeric() || ch == '_'`) immediately preceding `caret`.
+pub fn ident_prefix_start(text: &str, caret: usize) -> usize {
+    let clamped = caret.min(text.len());
+    let Some(prefix) = text.get(..clamped) else {
+        return clamped;
+    };
+    let mut start = clamped;
+    for (idx, ch) in prefix.char_indices().rev() {
+        if ch.is_alphanumeric() || ch == '_' {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    start
+}
+
 /// Observable LSP lifecycle state for explicit status-bar labels.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum LspStatus {
@@ -242,7 +265,7 @@ enum WorkerEvt {
 /// High-level UI notification emitted when [`LspController::poll`] finishes work.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LspUiEffect {
-    /// Open completion overlay with the sanitized plain-text candidates.
+    /// Open completion overlay with the validated plain-text candidates.
     ShowCompletions,
 }
 
@@ -255,14 +278,40 @@ struct WorkerHandle {
     join: Option<JoinHandle<()>>,
 }
 
+impl WorkerHandle {
+    /// Signal cancellation without blocking the event/render thread, returning
+    /// the join handle so a successor worker can wait before spawning a new PID.
+    fn signal_stop(mut self) -> Option<JoinHandle<()>> {
+        self.shutdown.store(true, Ordering::Relaxed);
+        let _ = self.tx.try_send(WorkerCmd::Shutdown);
+        self.join.take()
+    }
+}
+
 impl Drop for WorkerHandle {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
         let _ = self.tx.try_send(WorkerCmd::Shutdown);
+        // Never block the event/render thread joining a potentially hung server.
+        // Reap off-loop so the child is killed/reaped via Transport::drop.
         if let Some(join) = self.join.take() {
-            let _ = join.join();
+            let _ = thread::Builder::new()
+                .name("axon-lsp-reaper".to_string())
+                .spawn(move || {
+                    let _ = join.join();
+                });
         }
     }
+}
+
+/// Origin snapshot captured when a completion request/list is created so stale
+/// caret movement, selection changes, or edits invalidate acceptance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompletionOrigin {
+    pub doc_id: DocumentId,
+    pub revision: Revision,
+    pub anchor: usize,
+    pub head: usize,
 }
 
 /// Native opt-in LSP session controller attached to the TUI event loop.
@@ -273,7 +322,7 @@ pub struct LspController {
     pub diagnostics_revision: Option<Revision>,
     pub completions: Vec<LspCompletionItem>,
     pub completions_selected: usize,
-    pub completions_revision: Option<Revision>,
+    pub completions_origin: Option<CompletionOrigin>,
     pub last_doc_id: Option<DocumentId>,
     pub last_synced_revision: Option<Revision>,
     pub generation: u64,
@@ -289,7 +338,7 @@ impl LspController {
             diagnostics_revision: None,
             completions: Vec::new(),
             completions_selected: 0,
-            completions_revision: None,
+            completions_origin: None,
             last_doc_id: None,
             last_synced_revision: None,
             generation: 0,
@@ -309,6 +358,18 @@ impl LspController {
         match self.status {
             LspStatus::Ready { pid } => Some(pid),
             _ => None,
+        }
+    }
+
+    /// Clear any active completion items/origin and bump generation so late
+    /// in-flight completion responses cannot reopen the overlay.
+    pub fn invalidate_completions(&mut self) {
+        self.completions.clear();
+        self.completions_selected = 0;
+        self.completions_origin = None;
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(worker) = self.worker.as_ref() {
+            worker.latest_gen.store(self.generation, Ordering::Relaxed);
         }
     }
 
@@ -341,7 +402,7 @@ impl LspController {
     }
 
     /// Toggle LSP on/off (`F6`): explicit opt-in start when off/disconnected,
-    /// clean shutdown when starting/running.
+    /// non-blocking shutdown when starting/running.
     pub fn toggle(&mut self, session: &mut DocumentSession) {
         if self.worker.is_some() {
             self.stop();
@@ -351,20 +412,32 @@ impl LspController {
         }
     }
 
-    /// Explicitly stop the active worker and kill/reap the analyzer child.
+    /// Explicitly stop the active worker without blocking the event loop.
     pub fn stop(&mut self) {
         self.worker = None;
         self.diagnostics.clear();
         self.diagnostics_revision = None;
-        self.completions.clear();
-        self.completions_revision = None;
+        self.invalidate_completions();
         self.last_synced_revision = None;
         self.status = LspStatus::Off;
     }
 
     /// Start the dedicated worker for the active trusted document.
     pub fn start(&mut self, session: &mut DocumentSession) {
+        self.start_with_prev(session, None);
+    }
+
+    fn start_with_prev(
+        &mut self,
+        session: &mut DocumentSession,
+        prev_join: Option<JoinHandle<()>>,
+    ) {
         let Some(cfg) = self.config.clone() else {
+            if let Some(join) = prev_join {
+                let _ = thread::spawn(move || {
+                    let _ = join.join();
+                });
+            }
             session.status_message =
                 Some("LSP disabled: set trusted AXON_LSP_BIN and AXON_LSP_ROOT".to_string());
             return;
@@ -372,6 +445,11 @@ impl LspController {
         let canon_doc = match cfg.validate_doc_path(Path::new(&session.saved.path)) {
             Ok(p) => p,
             Err(msg) => {
+                if let Some(join) = prev_join {
+                    let _ = thread::spawn(move || {
+                        let _ = join.join();
+                    });
+                }
                 self.status = LspStatus::Disconnected(msg.clone());
                 session.status_message = Some(msg);
                 return;
@@ -379,23 +457,35 @@ impl LspController {
         };
         let (doc_id, rev, raw_text) = match session.editor.document(session.document) {
             Ok(doc) => (session.document, doc.revision(), doc.text()),
-            Err(_) => return,
+            Err(_) => {
+                if let Some(join) = prev_join {
+                    let _ = thread::spawn(move || {
+                        let _ = join.join();
+                    });
+                }
+                return;
+            }
         };
         let lf_text = to_lf_shadow(&raw_text);
         if lf_text.len() > MAX_LSP_DOC_BYTES {
+            if let Some(join) = prev_join {
+                let _ = thread::spawn(move || {
+                    let _ = join.join();
+                });
+            }
             session.status_message = Some("LSP refused: document exceeds 1 MiB limit".to_string());
             return;
         }
 
-        // Drop any previous worker cleanly before spawning the new one.
-        self.worker = None;
+        // If an older worker somehow remains, hand its join handle to the new worker
+        // so the event loop never blocks AND no two analyzers overlap.
+        let prev = prev_join.or_else(|| self.worker.take().and_then(WorkerHandle::signal_stop));
+
         self.diagnostics.clear();
         self.diagnostics_revision = None;
-        self.completions.clear();
-        self.completions_revision = None;
+        self.invalidate_completions();
         self.last_doc_id = Some(doc_id);
         self.last_synced_revision = Some(rev);
-        self.generation = self.generation.wrapping_add(1);
         self.status = LspStatus::Starting;
 
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<WorkerCmd>(CMD_CAPACITY);
@@ -409,6 +499,12 @@ impl LspController {
         let w_latest_gen = latest_gen.clone();
 
         let join = thread::spawn(move || {
+            if let Some(old) = prev {
+                let _ = old.join();
+            }
+            if w_shutdown.load(Ordering::Relaxed) {
+                return;
+            }
             run_worker(
                 cfg,
                 canon_doc,
@@ -434,11 +530,17 @@ impl LspController {
         session.status_message = Some("LSP starting...".to_string());
     }
 
-    /// Restart the analyzer with a **new child PID**, preserving dirty buffer
-    /// text, cursor, selection, undo history, and terminal state.
+    /// Restart the analyzer with a **new child PID**, returning immediately on
+    /// the event thread while the successor worker reaps the old analyzer first
+    /// (zero overlap, preserves dirty buffer/cursor/selection/undo/terminal).
     pub fn restart(&mut self, session: &mut DocumentSession) {
-        self.stop();
-        self.start(session);
+        let prev = self.worker.take().and_then(WorkerHandle::signal_stop);
+        self.diagnostics.clear();
+        self.diagnostics_revision = None;
+        self.invalidate_completions();
+        self.last_synced_revision = None;
+        self.status = LspStatus::Off;
+        self.start_with_prev(session, prev);
         if matches!(self.status, LspStatus::Starting) {
             session.status_message =
                 Some("LSP restarting (current buffer preserved)...".to_string());
@@ -475,6 +577,8 @@ impl LspController {
             self.last_synced_revision = Some(rev);
             self.diagnostics.clear();
             self.diagnostics_revision = None;
+            self.completions.clear();
+            self.completions_origin = None;
         }
     }
 
@@ -531,10 +635,19 @@ impl LspController {
             return;
         };
         let rev = doc.revision();
+        let sel = view.selections.primary();
         let raw = doc.text();
-        let lf_byte = doc_byte_to_lf(&raw, view.selections.primary().head);
+        let lf_byte = doc_byte_to_lf(&raw, sel.head);
         self.generation = self.generation.wrapping_add(1);
         let gen = self.generation;
+        self.completions.clear();
+        self.completions_selected = 0;
+        self.completions_origin = Some(CompletionOrigin {
+            doc_id: session.document,
+            revision: rev,
+            anchor: sel.anchor,
+            head: sel.head,
+        });
         worker.latest_rev.store(rev.get(), Ordering::Relaxed);
         worker.latest_gen.store(gen, Ordering::Relaxed);
         match worker.tx.try_send(WorkerCmd::Completion {
@@ -547,46 +660,113 @@ impl LspController {
                 session.status_message = Some("LSP: requesting completions...".to_string());
             }
             Err(TrySendError::Full(_)) => {
+                self.completions_origin = None;
                 session.status_message = Some("LSP busy (queue full)".to_string());
             }
             Err(TrySendError::Disconnected(_)) => {
+                self.completions_origin = None;
                 self.status = LspStatus::Disconnected("worker disconnected".to_string());
                 session.status_message = Some("LSP disconnected — press F7 to restart".to_string());
             }
         }
     }
 
-    /// Insert the currently selected plain-text completion candidate if the
-    /// authoritative document revision still matches the completion snapshot.
+    /// Apply the currently selected validated completion candidate as **one
+    /// revision-checked edit transaction** (single undo group).
+    ///
+    /// - Refuses read-only documents without modifying the buffer.
+    /// - Refuses stale `(doc_id, revision, anchor, head)` origins.
+    /// - Replaces the validated `textEdit` range when present, otherwise
+    ///   replaces the contiguous identifier prefix before the caret (`app` → `apple`).
     pub fn apply_selected_completion(&mut self, session: &mut DocumentSession) -> bool {
-        let current_rev = session
-            .editor
-            .document(session.document)
-            .map(|d| d.revision())
-            .ok();
-        if self.completions_revision != current_rev {
-            session.status_message = Some("Completion discarded: document changed".to_string());
-            self.completions.clear();
-            self.completions_revision = None;
+        if session.viewport.readonly {
+            session.status_message = Some("Read-only: completion disabled".to_string());
+            self.invalidate_completions();
             return false;
         }
-        let Some(item) = self.completions.get(self.completions_selected) else {
+        let Some(origin) = self.completions_origin else {
+            self.invalidate_completions();
             return false;
         };
-        let text = item.insert_text.clone();
-        self.completions.clear();
-        self.completions_revision = None;
-        if session
-            .editor
-            .dispatch(session.view, Command::Insert(text))
-            .is_ok()
+        let (Ok(doc), Ok(view)) = (
+            session.editor.document(session.document),
+            session.editor.view(session.view),
+        ) else {
+            self.invalidate_completions();
+            return false;
+        };
+        let current_rev = doc.revision();
+        let sel = view.selections.primary();
+        if origin.doc_id != session.document
+            || origin.revision != current_rev
+            || origin.anchor != sel.anchor
+            || origin.head != sel.head
         {
-            session.sync_caret_viewport();
-            session.status_message = None;
-            self.sync_if_changed(session);
-            true
-        } else {
-            false
+            session.status_message = Some("Completion discarded: cursor/doc changed".to_string());
+            self.invalidate_completions();
+            return false;
+        }
+        let Some(item) = self.completions.get(self.completions_selected).cloned() else {
+            self.invalidate_completions();
+            return false;
+        };
+        let doc_text = doc.text();
+        let (start, end) = match item.replace_range {
+            Some((lf_start, lf_end)) => {
+                let ds = lf_byte_to_doc(&doc_text, lf_start);
+                let de = lf_byte_to_doc(&doc_text, lf_end);
+                if ds > de
+                    || de > doc_text.len()
+                    || !doc_text.is_char_boundary(ds)
+                    || !doc_text.is_char_boundary(de)
+                {
+                    session.status_message =
+                        Some("Completion rejected: invalid edit range".to_string());
+                    self.invalidate_completions();
+                    return false;
+                }
+                (ds, de)
+            }
+            None => {
+                let start = ident_prefix_start(&doc_text, sel.head);
+                let end = sel.head.min(doc_text.len());
+                if start > end
+                    || !doc_text.is_char_boundary(start)
+                    || !doc_text.is_char_boundary(end)
+                {
+                    session.status_message =
+                        Some("Completion rejected: invalid caret range".to_string());
+                    self.invalidate_completions();
+                    return false;
+                }
+                (start, end)
+            }
+        };
+
+        self.invalidate_completions();
+        let undo_group = UndoGroupId(u64::MAX.wrapping_sub(current_rev.get()));
+        let tx = user_transaction(
+            session.document,
+            current_rev,
+            undo_group,
+            vec![Edit::new(start..end, &item.new_text)],
+        );
+        match session.editor.apply(tx) {
+            Ok(_) => {
+                let new_caret = start.saturating_add(item.new_text.len());
+                let _ = session.editor.dispatch(
+                    session.view,
+                    Command::SetSelection(Selection::new(new_caret, new_caret)),
+                );
+                session.sync_caret_viewport();
+                session.status_message = None;
+                self.sync_if_changed(session);
+                true
+            }
+            Err(_) => {
+                session.status_message = Some("Completion rejected: document changed".to_string());
+                false
+            }
         }
     }
 
@@ -596,11 +776,13 @@ impl LspController {
         let mut effect = None;
         let mut disconnected = None;
         let current_doc = session.document;
-        let current_rev = session
-            .editor
-            .document(current_doc)
-            .map(|d| d.revision().get())
-            .ok();
+        let (current_rev, current_sel) = match (
+            session.editor.document(current_doc),
+            session.editor.view(session.view),
+        ) {
+            (Ok(d), Ok(v)) => (Some(d.revision().get()), Some(v.selections.primary())),
+            _ => (None, None),
+        };
 
         if let Some(worker) = self.worker.as_ref() {
             loop {
@@ -665,16 +847,22 @@ impl LspController {
                         generation,
                         items,
                     }) => {
+                        let origin_matches = matches!((self.completions_origin, current_sel), (Some(o), Some(s))
+                            if o.doc_id == doc_id
+                                && o.revision.get() == revision
+                                && o.anchor == s.anchor
+                                && o.head == s.head);
                         if doc_id == current_doc
                             && current_rev == Some(revision)
                             && generation == self.generation
+                            && origin_matches
                         {
                             if items.is_empty() {
+                                self.completions_origin = None;
                                 session.status_message = Some("LSP: no completions".to_string());
                             } else {
                                 self.completions = items;
                                 self.completions_selected = 0;
-                                self.completions_revision = Some(Revision::new(revision));
                                 effect = Some(LspUiEffect::ShowCompletions);
                             }
                         }
@@ -697,6 +885,7 @@ impl LspController {
 
         if let Some(msg) = disconnected {
             self.worker = None;
+            self.invalidate_completions();
             self.status = LspStatus::Disconnected(msg.clone());
             session.status_message = Some(sanitize_control_chars(&format!(
                 "LSP disconnected ({msg}) — press F7 to restart"
@@ -753,6 +942,58 @@ impl LspController {
     }
 }
 
+/// Coalescing queue helper extracted so burst Sync + queued Definition/Completion
+/// ordering is deterministically unit-testable without spawning a server.
+#[derive(Default)]
+struct PendingQueue {
+    sync: Option<(u64, String)>,
+    cmd: Option<WorkerCmd>,
+}
+
+impl PendingQueue {
+    fn ingest(&mut self, incoming: WorkerCmd, doc_id: DocumentId, current_rev: u64) {
+        match incoming {
+            WorkerCmd::Sync {
+                doc_id: d,
+                revision,
+                lf_text,
+            } => {
+                if d == doc_id
+                    && revision > current_rev
+                    && self.sync.as_ref().is_none_or(|(r, _)| revision >= *r)
+                {
+                    self.sync = Some((revision, lf_text));
+                }
+            }
+            other => {
+                // Preserve non-Sync command (Definition/Completion/Shutdown) instead of dropping it!
+                self.cmd = Some(other);
+            }
+        }
+    }
+
+    fn drain_syncs(&mut self, rx: &Receiver<WorkerCmd>, doc_id: DocumentId, current_rev: u64) {
+        while self.cmd.is_none() {
+            match rx.try_recv() {
+                Ok(next) => self.ingest(next, doc_id, current_rev),
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn take_ready_cmd(&mut self) -> Option<WorkerCmd> {
+        if self.sync.is_some() {
+            // Wait until the latest Sync actually succeeds before running Definition/Completion.
+            if matches!(self.cmd, Some(WorkerCmd::Shutdown)) {
+                return self.cmd.take();
+            }
+            None
+        } else {
+            self.cmd.take()
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_worker(
     cfg: LspConfig,
@@ -790,13 +1031,20 @@ fn run_worker(
     };
     let pid = child.id();
 
-    let mut client = match Client::attach(child, cfg.timeout, root_uri) {
+    let mut client = match Client::attach_cancellable(child, cfg.timeout, root_uri, || {
+        shutdown.load(Ordering::Relaxed)
+    }) {
         Ok(c) => c,
         Err(err) => {
-            let _ = evt_tx.try_send(WorkerEvt::Disconnected(format!("init failed: {err}")));
+            if !shutdown.load(Ordering::Relaxed) {
+                let _ = evt_tx.try_send(WorkerEvt::Disconnected(format!("init failed: {err}")));
+            }
             return;
         }
     };
+    if shutdown.load(Ordering::Relaxed) {
+        return;
+    }
     if let Err(err) = client.open(doc_uri.clone(), current_lf_text.clone(), initial_rev) {
         let _ = evt_tx.try_send(WorkerEvt::Disconnected(format!("didOpen failed: {err}")));
         return;
@@ -804,12 +1052,11 @@ fn run_worker(
 
     let mut current_rev = initial_rev;
     let mut last_diags: Option<Vec<LspDiagnostic>> = None;
-    let mut pending_sync: Option<(u64, String)> = None;
+    let mut queue = PendingQueue::default();
     let mut need_diag_pull = false;
     let mut startup_recheck: Option<Instant> = None;
     let _ = evt_tx.try_send(WorkerEvt::Ready { pid });
 
-    // Best-effort initial diagnostic poll/pull.
     let _ = client.pull_diagnostics(current_rev, || {
         shutdown.load(Ordering::Relaxed) || latest_rev.load(Ordering::Relaxed) != current_rev
     });
@@ -821,7 +1068,6 @@ fn run_worker(
             MAX_DIAGNOSTIC_ITEMS,
         );
         if parsed.is_empty() {
-            // Analyzer may still be warming up right after initialize/didOpen; retry once.
             startup_recheck = Some(Instant::now() + Duration::from_millis(1500));
         }
         last_diags = Some(parsed.clone());
@@ -844,8 +1090,9 @@ fn run_worker(
                 need_diag_pull = true;
             }
         }
-        // Coalesce any burst of queued Sync messages before flushing to LSP.
-        if let Some((rev, text)) = pending_sync.take() {
+
+        // Flush any pending latest Sync before dispatching queued Definition/Completion.
+        if let Some((rev, text)) = queue.sync.take() {
             if rev > current_rev {
                 match client.change(text.clone(), rev) {
                     Ok(()) => {
@@ -855,8 +1102,7 @@ fn run_worker(
                         need_diag_pull = true;
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        // Bounded transport queue is transiently full; retry next tick.
-                        pending_sync = Some((rev, text));
+                        queue.sync = Some((rev, text));
                     }
                     Err(err) => {
                         let _ = evt_tx
@@ -866,8 +1112,112 @@ fn run_worker(
                 }
             }
         }
+
+        let next_cmd = match queue.take_ready_cmd() {
+            Some(cmd) => Some(cmd),
+            None => match cmd_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(cmd) => {
+                    queue.ingest(cmd, doc_id, current_rev);
+                    queue.drain_syncs(&cmd_rx, doc_id, current_rev);
+                    queue.take_ready_cmd()
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+        };
+
+        if let Some(cmd) = next_cmd {
+            match cmd {
+                WorkerCmd::Shutdown => break,
+                WorkerCmd::Sync { .. } => {}
+                WorkerCmd::Definition {
+                    doc_id: req_doc,
+                    revision,
+                    generation,
+                    lf_byte,
+                } => {
+                    if req_doc == doc_id && revision == current_rev {
+                        let stale = || {
+                            shutdown.load(Ordering::Relaxed)
+                                || latest_rev.load(Ordering::Relaxed) != revision
+                                || latest_gen.load(Ordering::Relaxed) != generation
+                        };
+                        match client.definition(revision, lf_byte, stale) {
+                            Ok(resp) => {
+                                let target_lf_byte = parse_definition_for_doc(
+                                    resp,
+                                    &doc_uri,
+                                    &current_lf_text,
+                                    client.encoding(),
+                                )
+                                .map(|d| d.lf_byte_offset);
+                                let _ = evt_tx.try_send(WorkerEvt::Definition {
+                                    doc_id,
+                                    revision,
+                                    generation,
+                                    target_lf_byte,
+                                });
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+                                let _ = evt_tx
+                                    .try_send(WorkerEvt::Disconnected("broken pipe".to_string()));
+                                return;
+                            }
+                            Err(err) => {
+                                let _ = evt_tx.try_send(WorkerEvt::Error(format!(
+                                    "LSP definition error: {err}"
+                                )));
+                            }
+                        }
+                    }
+                }
+                WorkerCmd::Completion {
+                    doc_id: req_doc,
+                    revision,
+                    generation,
+                    lf_byte,
+                } => {
+                    if req_doc == doc_id && revision == current_rev {
+                        let stale = || {
+                            shutdown.load(Ordering::Relaxed)
+                                || latest_rev.load(Ordering::Relaxed) != revision
+                                || latest_gen.load(Ordering::Relaxed) != generation
+                        };
+                        match client.completion(revision, lf_byte, stale) {
+                            Ok(resp) => {
+                                let items = parse_completions(
+                                    resp,
+                                    &current_lf_text,
+                                    client.encoding(),
+                                    MAX_COMPLETION_ITEMS,
+                                );
+                                let _ = evt_tx.try_send(WorkerEvt::Completion {
+                                    doc_id,
+                                    revision,
+                                    generation,
+                                    items,
+                                });
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+                                let _ = evt_tx
+                                    .try_send(WorkerEvt::Disconnected("broken pipe".to_string()));
+                                return;
+                            }
+                            Err(err) => {
+                                let _ = evt_tx.try_send(WorkerEvt::Error(format!(
+                                    "LSP completion error: {err}"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if need_diag_pull
-            && pending_sync.is_none()
+            && queue.sync.is_none()
             && latest_rev.load(Ordering::Relaxed) == current_rev
         {
             need_diag_pull = false;
@@ -875,142 +1225,6 @@ fn run_worker(
                 shutdown.load(Ordering::Relaxed)
                     || latest_rev.load(Ordering::Relaxed) != current_rev
             });
-        }
-
-        match cmd_rx.recv_timeout(Duration::from_millis(60)) {
-            Ok(WorkerCmd::Shutdown) => break,
-            Ok(WorkerCmd::Sync {
-                doc_id: sync_doc,
-                revision,
-                lf_text,
-            }) => {
-                if sync_doc != doc_id {
-                    continue;
-                }
-                if revision > current_rev {
-                    pending_sync = Some((revision, lf_text));
-                }
-                // Drain any additional immediately queued Syncs so we send only the latest.
-                let mut next_non_sync = None;
-                while let Ok(extra) = cmd_rx.try_recv() {
-                    match extra {
-                        WorkerCmd::Sync {
-                            doc_id: d,
-                            revision: r,
-                            lf_text: t,
-                        } if d == doc_id && r > current_rev => {
-                            pending_sync = Some((r, t));
-                        }
-                        WorkerCmd::Sync { .. } => {}
-                        other => {
-                            next_non_sync = Some(other);
-                            break;
-                        }
-                    }
-                }
-                if let Some((rev, text)) = pending_sync.take() {
-                    if rev > current_rev {
-                        match client.change(text.clone(), rev) {
-                            Ok(()) => {
-                                current_rev = rev;
-                                current_lf_text = text;
-                                last_diags = None;
-                                need_diag_pull = true;
-                            }
-                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                                pending_sync = Some((rev, text));
-                            }
-                            Err(err) => {
-                                let _ = evt_tx.try_send(WorkerEvt::Disconnected(format!(
-                                    "didChange failed: {err}"
-                                )));
-                                return;
-                            }
-                        }
-                    }
-                }
-                if let Some(WorkerCmd::Shutdown) = next_non_sync {
-                    break;
-                }
-            }
-            Ok(WorkerCmd::Definition {
-                doc_id: req_doc,
-                revision,
-                generation,
-                lf_byte,
-            }) => {
-                if req_doc != doc_id || revision != current_rev {
-                    continue;
-                }
-                let stale = || {
-                    shutdown.load(Ordering::Relaxed)
-                        || latest_rev.load(Ordering::Relaxed) != revision
-                        || latest_gen.load(Ordering::Relaxed) != generation
-                };
-                match client.definition(revision, lf_byte, stale) {
-                    Ok(resp) => {
-                        let target_lf_byte = parse_definition_for_doc(
-                            resp,
-                            &doc_uri,
-                            &current_lf_text,
-                            client.encoding(),
-                        )
-                        .map(|d| d.lf_byte_offset);
-                        let _ = evt_tx.try_send(WorkerEvt::Definition {
-                            doc_id,
-                            revision,
-                            generation,
-                            target_lf_byte,
-                        });
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
-                        let _ = evt_tx.try_send(WorkerEvt::Disconnected("broken pipe".to_string()));
-                        return;
-                    }
-                    Err(err) => {
-                        let _ = evt_tx
-                            .try_send(WorkerEvt::Error(format!("LSP definition error: {err}")));
-                    }
-                }
-            }
-            Ok(WorkerCmd::Completion {
-                doc_id: req_doc,
-                revision,
-                generation,
-                lf_byte,
-            }) => {
-                if req_doc != doc_id || revision != current_rev {
-                    continue;
-                }
-                let stale = || {
-                    shutdown.load(Ordering::Relaxed)
-                        || latest_rev.load(Ordering::Relaxed) != revision
-                        || latest_gen.load(Ordering::Relaxed) != generation
-                };
-                match client.completion(revision, lf_byte, stale) {
-                    Ok(resp) => {
-                        let items = parse_completions(resp, MAX_COMPLETION_ITEMS);
-                        let _ = evt_tx.try_send(WorkerEvt::Completion {
-                            doc_id,
-                            revision,
-                            generation,
-                            items,
-                        });
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
-                        let _ = evt_tx.try_send(WorkerEvt::Disconnected("broken pipe".to_string()));
-                        return;
-                    }
-                    Err(err) => {
-                        let _ = evt_tx
-                            .try_send(WorkerEvt::Error(format!("LSP completion error: {err}")));
-                    }
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
         if let Err(err) = client.poll() {
@@ -1035,12 +1249,18 @@ fn run_worker(
         }
     }
 
-    let _ = client.shutdown();
+    if !shutdown.load(Ordering::Relaxed) {
+        let _ = client.shutdown();
+    }
+    // Otherwise drop(client) -> Transport::drop kills and reaps the child immediately.
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::viewport::EditorAction;
+    use axon_core::{Command, HistoryLimits};
+    use axon_platform::memory::MemoryFileSystem;
 
     #[test]
     fn lf_crlf_shadow_offset_mapping_round_trips_unicode() {
@@ -1058,6 +1278,190 @@ mod tests {
             let mapped_back = lf_byte_to_doc(crlf, mapped_lf);
             assert_eq!(mapped_back, idx, "round-trip failed at doc byte {idx}");
         }
+    }
+
+    #[test]
+    fn pending_queue_preserves_definition_after_burst_sync() {
+        let doc_id = DocumentId(1);
+        let (tx, rx) = mpsc::sync_channel(8);
+        tx.send(WorkerCmd::Sync {
+            doc_id,
+            revision: 1,
+            lf_text: "a".into(),
+        })
+        .unwrap();
+        tx.send(WorkerCmd::Sync {
+            doc_id,
+            revision: 2,
+            lf_text: "ab".into(),
+        })
+        .unwrap();
+        tx.send(WorkerCmd::Definition {
+            doc_id,
+            revision: 2,
+            generation: 7,
+            lf_byte: 1,
+        })
+        .unwrap();
+
+        let mut q = PendingQueue::default();
+        q.drain_syncs(&rx, doc_id, 0);
+        // Must hold latest sync (rev 2) AND preserve Definition (never dropped!).
+        assert_eq!(q.sync.as_ref().map(|(r, _)| *r), Some(2));
+        // Definition MUST wait until Sync succeeds.
+        assert!(q.take_ready_cmd().is_none());
+        // Simulate successful Sync flush:
+        q.sync = None;
+        assert!(matches!(
+            q.take_ready_cmd(),
+            Some(WorkerCmd::Definition {
+                revision: 2,
+                generation: 7,
+                lf_byte: 1,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn completion_replaces_prefix_and_text_edit_with_undo_and_readonly_guards() {
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file(
+            "c.rs",
+            "fn main() {\r\n    let x = \"界\"; app\r\n}\r\n"
+                .as_bytes()
+                .to_vec(),
+        );
+        let mut session = DocumentSession::open_from_fs(
+            &fs,
+            "c.rs",
+            None,
+            HistoryLimits::default(),
+            80,
+            24,
+            false,
+        )
+        .unwrap();
+        let text = session.editor.document(session.document).unwrap().text();
+        let caret = text.find("app").unwrap() + 3;
+        session
+            .editor
+            .dispatch(
+                session.view,
+                Command::SetSelection(Selection::new(caret, caret)),
+            )
+            .unwrap();
+        let rev = session
+            .editor
+            .document(session.document)
+            .unwrap()
+            .revision();
+
+        // 1. Prefix completion (no textEdit): `app` -> `apple`, NOT `appapple`!
+        let mut lsp = LspController::new(None);
+        lsp.completions = vec![LspCompletionItem {
+            label: "apple".into(),
+            new_text: "apple".into(),
+            replace_range: None,
+            detail: None,
+        }];
+        lsp.completions_origin = Some(CompletionOrigin {
+            doc_id: session.document,
+            revision: rev,
+            anchor: caret,
+            head: caret,
+        });
+        assert!(lsp.apply_selected_completion(&mut session));
+        assert_eq!(
+            session.editor.document(session.document).unwrap().text(),
+            "fn main() {\r\n    let x = \"界\"; apple\r\n}\r\n"
+        );
+        // Single undo restores exact original CRLF/Unicode text!
+        session.apply_action(EditorAction::Undo, &mut fs);
+        assert_eq!(
+            session.editor.document(session.document).unwrap().text(),
+            "fn main() {\r\n    let x = \"界\"; app\r\n}\r\n"
+        );
+
+        // 2. Explicit textEdit range mapped through LF->CRLF shadow.
+        let rev2 = session
+            .editor
+            .document(session.document)
+            .unwrap()
+            .revision();
+        let lf = to_lf_shadow(&text);
+        let lf_start = lf.find("app").unwrap();
+        let lf_end = lf_start + 3;
+        session
+            .editor
+            .dispatch(
+                session.view,
+                Command::SetSelection(Selection::new(caret, caret)),
+            )
+            .unwrap();
+        lsp.completions = vec![LspCompletionItem {
+            label: "apply_fn".into(),
+            new_text: "apply_fn".into(),
+            replace_range: Some((lf_start, lf_end)),
+            detail: None,
+        }];
+        lsp.completions_origin = Some(CompletionOrigin {
+            doc_id: session.document,
+            revision: rev2,
+            anchor: caret,
+            head: caret,
+        });
+        assert!(lsp.apply_selected_completion(&mut session));
+        assert_eq!(
+            session.editor.document(session.document).unwrap().text(),
+            "fn main() {\r\n    let x = \"界\"; apply_fn\r\n}\r\n"
+        );
+
+        // 3. Stale caret movement rejects completion without editing.
+        let rev3 = session
+            .editor
+            .document(session.document)
+            .unwrap()
+            .revision();
+        lsp.completions = vec![LspCompletionItem {
+            label: "nope".into(),
+            new_text: "nope".into(),
+            replace_range: None,
+            detail: None,
+        }];
+        lsp.completions_origin = Some(CompletionOrigin {
+            doc_id: session.document,
+            revision: rev3,
+            anchor: 0,
+            head: 0,
+        });
+        assert!(!lsp.apply_selected_completion(&mut session));
+
+        // 4. Readonly document rejects completion without editing.
+        session.viewport.readonly = true;
+        let cur = session
+            .editor
+            .view(session.view)
+            .unwrap()
+            .selections
+            .primary();
+        lsp.completions = vec![LspCompletionItem {
+            label: "ro".into(),
+            new_text: "ro".into(),
+            replace_range: None,
+            detail: None,
+        }];
+        lsp.completions_origin = Some(CompletionOrigin {
+            doc_id: session.document,
+            revision: rev3,
+            anchor: cur.anchor,
+            head: cur.head,
+        });
+        assert!(!lsp.apply_selected_completion(&mut session));
+        assert_eq!(
+            session.editor.document(session.document).unwrap().text(),
+            "fn main() {\r\n    let x = \"界\"; apply_fn\r\n}\r\n"
+        );
     }
 
     #[test]

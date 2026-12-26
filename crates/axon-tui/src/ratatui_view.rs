@@ -649,8 +649,7 @@ fn run_loop(
                     Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
                         KeyCode::Esc => {
                             lsp_completion_open = false;
-                            lsp.completions.clear();
-                            lsp.completions_revision = None;
+                            lsp.invalidate_completions();
                         }
                         KeyCode::Up => {
                             lsp.completions_selected = lsp.completions_selected.saturating_sub(1);

@@ -5,8 +5,8 @@
 
 use crate::position::Encoding;
 use lsp_types::{
-    CompletionItem, CompletionResponse, Diagnostic, DiagnosticSeverity, GotoDefinitionResponse,
-    InsertTextFormat, Location, Uri,
+    CompletionItem, CompletionResponse, CompletionTextEdit, Diagnostic, DiagnosticSeverity,
+    GotoDefinitionResponse, InsertTextFormat, Location, Uri,
 };
 use std::io;
 use std::path::Path;
@@ -37,10 +37,15 @@ pub struct LspDiagnostic {
     pub message: String,
 }
 
+/// Validated, plain-text completion item.
+///
+/// If `replace_range` is `Some((lf_start, lf_end))`, both offsets were validated
+/// against the LF shadow document on UTF-8 character boundaries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspCompletionItem {
     pub label: String,
-    pub insert_text: String,
+    pub new_text: String,
+    pub replace_range: Option<(usize, usize)>,
     pub detail: Option<String>,
 }
 
@@ -52,7 +57,7 @@ pub struct LspDefinition {
 }
 
 /// Neutralize C0/DEL control bytes (including ESC/CR/LF) and truncate safely
-/// on a UTF-8 character boundary.
+/// on a UTF-8 character boundary. Used for display-only messages/labels.
 pub fn sanitize_lsp_text(input: &str, max_bytes: usize) -> String {
     let mut out = String::with_capacity(input.len().min(max_bytes));
     for ch in input.chars() {
@@ -172,10 +177,15 @@ pub fn parse_definition_for_doc(
 
 /// Extract safe, plain-text completion candidates from an LSP response.
 ///
-/// Explicitly **refuses** snippet items (`InsertTextFormat::SNIPPET`) and drops
-/// any server-side `command` or `additional_text_edits`.
+/// Strictly **rejects** (rather than silently truncating or transforming):
+/// - snippet items (`InsertTextFormat::SNIPPET` or `$` placeholders in `insert_text`/`new_text`)
+/// - items with a server `command` or non-empty `additional_text_edits`
+/// - inserted text containing C0/DEL control bytes (including ESC/CR/LF) or exceeding [`MAX_LSP_TEXT_BYTES`]
+/// - `InsertAndReplace` or out-of-bounds / invalid-boundary `textEdit` ranges
 pub fn parse_completions(
     resp: Option<CompletionResponse>,
+    lf_text: &str,
+    encoding: Encoding,
     max_items: usize,
 ) -> Vec<LspCompletionItem> {
     let raw_items: Vec<CompletionItem> = match resp {
@@ -188,34 +198,70 @@ pub fn parse_completions(
         if out.len() >= max_items {
             break;
         }
-        // Never accept snippets or execute server commands.
-        if item.insert_text_format == Some(InsertTextFormat::SNIPPET) {
+        // Reject snippets, server commands, and multi-range additional edits.
+        if item.insert_text_format == Some(InsertTextFormat::SNIPPET)
+            || item.command.is_some()
+            || item
+                .additional_text_edits
+                .as_ref()
+                .is_some_and(|e| !e.is_empty())
+        {
             continue;
         }
+
+        let (raw_new_text, replace_range) = match item.text_edit {
+            Some(CompletionTextEdit::Edit(edit)) => {
+                let Some(start) = encoding.offset(lf_text, edit.range.start) else {
+                    continue;
+                };
+                let Some(end) = encoding.offset(lf_text, edit.range.end) else {
+                    continue;
+                };
+                if start > end
+                    || end > lf_text.len()
+                    || !lf_text.is_char_boundary(start)
+                    || !lf_text.is_char_boundary(end)
+                {
+                    continue;
+                }
+                (edit.new_text, Some((start, end)))
+            }
+            Some(CompletionTextEdit::InsertAndReplace(_)) => {
+                // Reject ambiguous insert-and-replace payloads.
+                continue;
+            }
+            None => {
+                let text = item
+                    .insert_text
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| item.label.clone());
+                (text, None)
+            }
+        };
+
+        // Never silently truncate or strip control bytes from code to be inserted.
+        if raw_new_text.is_empty()
+            || raw_new_text.len() > MAX_LSP_TEXT_BYTES
+            || raw_new_text.chars().any(char::is_control)
+            || raw_new_text.contains('$')
+        {
+            continue;
+        }
+
         let label = sanitize_lsp_text(&item.label, MAX_LSP_TEXT_BYTES);
         if label.is_empty() {
             continue;
-        }
-        let candidate_text = item
-            .insert_text
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&item.label);
-        let insert_text = sanitize_lsp_text(candidate_text, MAX_LSP_TEXT_BYTES);
-        if insert_text.is_empty() || insert_text.contains('$') {
-            // Also guard against untagged snippet placeholders like `$0` or `${1:x}`.
-            if item.insert_text.is_some() && insert_text.contains('$') {
-                continue;
-            }
         }
         let detail = item
             .detail
             .as_deref()
             .map(|d| sanitize_lsp_text(d, 80))
             .filter(|s| !s.is_empty());
+
         out.push(LspCompletionItem {
             label,
-            insert_text,
+            new_text: raw_new_text,
+            replace_range,
             detail,
         });
     }
@@ -236,7 +282,7 @@ fn offset_of_line_start(text: &str, line: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lsp_types::{Position, Range};
+    use lsp_types::{Command, Position, Range, TextEdit};
 
     #[test]
     fn definition_rejects_external_uri_and_oob_positions() {
@@ -266,11 +312,20 @@ mod tests {
     }
 
     #[test]
-    fn completions_filter_snippets_and_sanitize_controls() {
+    fn completions_strictly_reject_snippets_commands_controls_and_oversized() {
+        let text = "fn main() { app }\n";
         let resp = Some(CompletionResponse::Array(vec![
             CompletionItem {
                 label: "apple".to_string(),
                 detail: Some("fn()\x1b[31m".to_string()),
+                ..CompletionItem::default()
+            },
+            CompletionItem {
+                label: "edited".to_string(),
+                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                    range: Range::new(Position::new(0, 12), Position::new(0, 15)),
+                    new_text: "apply_fn".to_string(),
+                })),
                 ..CompletionItem::default()
             },
             CompletionItem {
@@ -284,11 +339,38 @@ mod tests {
                 insert_text: Some("foo($0)".to_string()),
                 ..CompletionItem::default()
             },
+            CompletionItem {
+                label: "with_cmd".to_string(),
+                command: Some(Command::new("exec".into(), "workspace.run".into(), None)),
+                ..CompletionItem::default()
+            },
+            CompletionItem {
+                label: "with_ctrl".to_string(),
+                insert_text: Some("bad\x1b[31mcode".to_string()),
+                ..CompletionItem::default()
+            },
+            CompletionItem {
+                label: "oversized".to_string(),
+                insert_text: Some("x".repeat(MAX_LSP_TEXT_BYTES + 1)),
+                ..CompletionItem::default()
+            },
+            CompletionItem {
+                label: "oob_edit".to_string(),
+                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                    range: Range::new(Position::new(10, 0), Position::new(10, 3)),
+                    new_text: "nope".to_string(),
+                })),
+                ..CompletionItem::default()
+            },
         ]));
-        let items = parse_completions(resp, MAX_COMPLETION_ITEMS);
-        assert_eq!(items.len(), 1);
+        let items = parse_completions(resp, text, Encoding::Utf16, MAX_COMPLETION_ITEMS);
+        assert_eq!(items.len(), 2);
         assert_eq!(items[0].label, "apple");
+        assert_eq!(items[0].new_text, "apple");
+        assert_eq!(items[0].replace_range, None);
         assert!(!items[0].detail.as_deref().unwrap().contains('\x1b'));
+        assert_eq!(items[1].new_text, "apply_fn");
+        assert_eq!(items[1].replace_range, Some((12, 15)));
     }
 
     #[test]
