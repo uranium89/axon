@@ -6,7 +6,7 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    # Full cross-platform verification on main (03:00 UTC daily).
+    # Full cross-platform verification on main (03:00 UTC daily; macOS skipped by default per #35).
     - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
@@ -15,6 +15,11 @@ on:
         required: false
         type: boolean
         default: true
+      include_macos:
+        description: Include macos-latest runner (temporarily disabled by default; Vinh tests macOS locally)
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -34,6 +39,7 @@ jobs:
       run_native: ${{ steps.select.outputs.run_native }}
       run_wasm: ${{ steps.select.outputs.run_wasm }}
       check_wasm_core: ${{ steps.select.outputs.check_wasm_core }}
+      include_macos: ${{ steps.select.outputs.include_macos }}
       native_packages_args: ${{ steps.select.outputs.native_packages_args }}
       native_os_json: ${{ steps.select.outputs.native_os_json }}
       affected_crates_json: ${{ steps.select.outputs.affected_crates_json }}
@@ -50,6 +56,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           GIT_REF: ${{ github.ref }}
           FORCE_FULL: ${{ inputs.full }}
+          INCLUDE_MACOS: ${{ inputs.include_macos }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
@@ -59,18 +66,23 @@ jobs:
           META="$RUNNER_TEMP/cargo-metadata.json"
           DIFF="$RUNNER_TEMP/name-status.txt"
 
+          MACOS_ARGS=()
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${INCLUDE_MACOS:-false}" = "true" ]; then
+            MACOS_ARGS=(--include-macos)
+          fi
+
           if [ "$EVENT_NAME" = "schedule" ]; then
-            python3 .github/scripts/select_ci.py --event schedule --ref "$GIT_REF" --github-output "$GITHUB_OUTPUT"
+            python3 .github/scripts/select_ci.py --event schedule --ref "$GIT_REF" "${MACOS_ARGS[@]}" --github-output "$GITHUB_OUTPUT"
             exit 0
           fi
 
           if [[ "$GIT_REF" == refs/tags/* ]]; then
-            python3 .github/scripts/select_ci.py --event "$EVENT_NAME" --ref "$GIT_REF" --github-output "$GITHUB_OUTPUT"
+            python3 .github/scripts/select_ci.py --event "$EVENT_NAME" --ref "$GIT_REF" "${MACOS_ARGS[@]}" --github-output "$GITHUB_OUTPUT"
             exit 0
           fi
 
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${FORCE_FULL:-true}" != "false" ]; then
-            python3 .github/scripts/select_ci.py --force-full --event "$EVENT_NAME" --ref "$GIT_REF" --github-output "$GITHUB_OUTPUT"
+            python3 .github/scripts/select_ci.py --force-full --event "$EVENT_NAME" --ref "$GIT_REF" "${MACOS_ARGS[@]}" --github-output "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -80,6 +92,7 @@ jobs:
               --diff-reason "cargo metadata failed" \
               --event "$EVENT_NAME" \
               --ref "$GIT_REF" \
+              "${MACOS_ARGS[@]}" \
               --github-output "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -121,6 +134,7 @@ jobs:
               --name-status-file "$DIFF" \
               --event "$EVENT_NAME" \
               --ref "$GIT_REF" \
+              "${MACOS_ARGS[@]}" \
               --github-output "$GITHUB_OUTPUT"
           else
             python3 .github/scripts/select_ci.py \
@@ -128,6 +142,7 @@ jobs:
               --diff-reason "$DIFF_REASON" \
               --event "$EVENT_NAME" \
               --ref "$GIT_REF" \
+              "${MACOS_ARGS[@]}" \
               --github-output "$GITHUB_OUTPUT"
           fi
 
@@ -193,10 +208,11 @@ jobs:
           WASM_RESULT: ${{ needs.wasm.result }}
           MODE: ${{ needs.changes.outputs.mode }}
           TIER: ${{ needs.changes.outputs.tier }}
+          INCLUDE_MACOS: ${{ needs.changes.outputs.include_macos }}
           REASON: ${{ needs.changes.outputs.reason }}
         run: |
           set -euo pipefail
-          echo "mode=${MODE:-unknown} tier=${TIER:-unknown} reason=${REASON:-unknown}"
+          echo "mode=${MODE:-unknown} tier=${TIER:-unknown} include_macos=${INCLUDE_MACOS:-false} reason=${REASON:-unknown}"
           python3 - <<'PY'
           import os, sys
           sys.path.insert(0, ".github/scripts")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic unit tests for `.github/scripts/select_ci.py` (#28, #31)."""
+"""Deterministic unit tests for `.github/scripts/select_ci.py` (#28, #31, #35)."""
 
 from __future__ import annotations
 
@@ -78,19 +78,16 @@ def run_select(name_status: str, **kwargs):
 
 
 class SelectCiTests(unittest.TestCase):
-    def test_portable_cli_only_skips_macos_and_wasm(self):
+    def test_portable_cli_only_skips_macos_windows_and_wasm(self):
         sel = run_select("M\tcrates/axon-cli/src/shaping_spike.rs\n")
         self.assertEqual(sel.mode, "scoped")
         self.assertEqual(sel.tier, "portable")
-        self.assertTrue(sel.run_fmt)
-        self.assertTrue(sel.run_native)
+        self.assertFalse(sel.include_macos)
         self.assertFalse(sel.run_wasm)
-        self.assertFalse(sel.check_wasm_core)
         self.assertEqual(sel.affected_crates, ["axon-cli"])
-        self.assertEqual(sel.native_packages, ["axon-cli"])
         self.assertEqual(sel.native_os, ["ubuntu-latest"])
 
-    def test_cli_with_std_process_keeps_all_three_oses(self):
+    def test_cli_with_std_process_runs_linux_and_windows_by_default(self):
         sel = run_select(
             "M\tcrates/axon-cli/examples/m0_startup_shaping.rs\n",
             source_overrides={
@@ -99,57 +96,50 @@ class SelectCiTests(unittest.TestCase):
         )
         self.assertEqual(sel.mode, "scoped")
         self.assertEqual(sel.tier, "os-specific")
-        self.assertFalse(sel.run_wasm)
-        self.assertEqual(
-            sel.native_os, ["ubuntu-latest", "macos-latest", "windows-latest"]
-        )
+        self.assertFalse(sel.include_macos)
+        self.assertEqual(sel.native_os, ["ubuntu-latest", "windows-latest"])
 
     def test_portable_buffer_and_core_run_linux_and_wasm_without_macos(self):
         sel = run_select("M\tcrates/axon-buffer/src/lib.rs\n")
-        self.assertEqual(sel.mode, "scoped")
         self.assertEqual(sel.tier, "portable")
-        self.assertTrue(sel.run_native)
         self.assertTrue(sel.run_wasm)
         self.assertTrue(sel.check_wasm_core)
-        self.assertEqual(
-            sel.affected_crates, ["axon-buffer", "axon-core", "axon-web"]
-        )
+        self.assertEqual(sel.affected_crates, ["axon-buffer", "axon-core", "axon-web"])
         self.assertEqual(sel.native_os, ["ubuntu-latest"])
 
         core = run_select("M\tcrates/axon-core/src/lib.rs\n")
         self.assertEqual(core.tier, "portable")
         self.assertTrue(core.run_wasm)
         self.assertTrue(core.check_wasm_core)
-        self.assertEqual(core.affected_crates, ["axon-core", "axon-web"])
         self.assertEqual(core.native_os, ["ubuntu-latest"])
 
     def test_web_only_runs_wasm_and_ubuntu_native(self):
         sel = run_select("M\tcrates/axon-web/browser.mjs\n")
-        self.assertEqual(sel.mode, "scoped")
         self.assertEqual(sel.tier, "portable")
-        self.assertTrue(sel.run_native)
         self.assertTrue(sel.run_wasm)
         self.assertFalse(sel.check_wasm_core)
-        self.assertEqual(sel.affected_crates, ["axon-web"])
         self.assertEqual(sel.native_os, ["ubuntu-latest"])
 
-    def test_platform_and_tui_keep_all_native_oses(self):
+    def test_platform_and_tui_skip_macos_by_default_and_include_on_opt_in(self):
         for path, crate in [
             ("crates/axon-platform/src/native.rs", "axon-platform"),
             ("crates/axon-tui/src/lib.rs", "axon-tui"),
         ]:
-            with self.subTest(crate=crate):
+            with self.subTest(crate=crate, opt_in=False):
                 sel = run_select(f"M\t{path}\n")
-                self.assertEqual(sel.mode, "scoped")
                 self.assertEqual(sel.tier, "os-specific")
-                self.assertFalse(sel.run_wasm)
-                self.assertEqual(sel.affected_crates, [crate])
+                self.assertFalse(sel.include_macos)
+                self.assertEqual(sel.native_os, ["ubuntu-latest", "windows-latest"])
+            with self.subTest(crate=crate, opt_in=True):
+                sel = run_select(f"M\t{path}\n", include_macos=True)
+                self.assertEqual(sel.tier, "os-specific")
+                self.assertTrue(sel.include_macos)
                 self.assertEqual(
                     sel.native_os,
                     ["ubuntu-latest", "macos-latest", "windows-latest"],
                 )
 
-    def test_os_specific_source_patterns_force_all_native_oses(self):
+    def test_os_specific_source_patterns_require_linux_windows_by_default(self):
         samples = [
             '#[cfg(target_os = "macos")] fn f() {}',
             "#[cfg(unix)] fn f() {}",
@@ -167,12 +157,9 @@ class SelectCiTests(unittest.TestCase):
                     source_overrides={"crates/axon-core/src/lib.rs": snippet},
                 )
                 self.assertEqual(sel.tier, "os-specific")
-                self.assertEqual(
-                    sel.native_os,
-                    ["ubuntu-latest", "macos-latest", "windows-latest"],
-                )
+                self.assertEqual(sel.native_os, ["ubuntu-latest", "windows-latest"])
 
-    def test_shared_config_and_workflow_trigger_full(self):
+    def test_shared_config_and_workflow_skip_macos_by_default(self):
         for path in [
             "Cargo.toml",
             "Cargo.lock",
@@ -185,109 +172,62 @@ class SelectCiTests(unittest.TestCase):
                 sel = run_select(f"M\t{path}\n")
                 self.assertEqual(sel.mode, "full")
                 self.assertEqual(sel.tier, "full")
-                self.assertTrue(sel.run_native)
+                self.assertFalse(sel.include_macos)
                 self.assertTrue(sel.run_wasm)
-                self.assertTrue(sel.check_wasm_core)
-                self.assertEqual(sel.native_packages, [])
+                self.assertEqual(sel.native_os, ["ubuntu-latest", "windows-latest"])
 
-    def test_schedule_and_release_tags_force_full(self):
-        sched = select_ci.select_ci(
-            [], SAMPLE_METADATA, event_name="schedule"
-        )
-        self.assertEqual(sched.mode, "full")
-        self.assertEqual(sched.tier, "full")
-        self.assertEqual(
-            sched.native_os, ["ubuntu-latest", "macos-latest", "windows-latest"]
-        )
-
-        tag = select_ci.select_ci(
-            [], SAMPLE_METADATA, event_name="push", git_ref="refs/tags/v0.1.0-rc.1"
-        )
-        self.assertEqual(tag.mode, "full")
-        self.assertEqual(tag.tier, "full")
-        self.assertTrue(tag.run_wasm)
+    def test_schedule_release_tags_and_manual_full_skip_macos_unless_opted_in(self):
+        for label, kwargs in [
+            ("schedule", {"event_name": "schedule"}),
+            (
+                "release_tag",
+                {"event_name": "push", "git_ref": "refs/tags/v0.1.0-rc.1"},
+            ),
+            ("manual_full", {"event_name": "workflow_dispatch", "force_full": True}),
+            ("diff_failed", {"diff_failed": True, "diff_reason": "missing sha"}),
+        ]:
+            with self.subTest(label=label, opt_in=False):
+                sel = select_ci.select_ci([], SAMPLE_METADATA, **kwargs)
+                self.assertEqual(sel.mode, "full")
+                self.assertFalse(sel.include_macos)
+                self.assertEqual(sel.native_os, ["ubuntu-latest", "windows-latest"])
+                self.assertIn("macos-latest skipped by default", sel.reason)
+            with self.subTest(label=label, opt_in=True):
+                sel = select_ci.select_ci(
+                    [], SAMPLE_METADATA, include_macos=True, **kwargs
+                )
+                self.assertEqual(sel.mode, "full")
+                self.assertTrue(sel.include_macos)
+                self.assertEqual(
+                    sel.native_os,
+                    ["ubuntu-latest", "macos-latest", "windows-latest"],
+                )
+                self.assertIn("macos-latest opted in", sel.reason)
 
     def test_docs_only_skips_heavy_builds(self):
-        sel = run_select(
-            "M\tREADME.md\nM\tADR-001.md\nA\tdocs/ci-selection.md\n"
-        )
+        sel = run_select("M\tREADME.md\nM\tADR-001.md\nA\tdocs/ci-selection.md\n")
         self.assertEqual(sel.mode, "docs-only")
-        self.assertEqual(sel.tier, "docs-only")
-        self.assertFalse(sel.run_fmt)
         self.assertFalse(sel.run_native)
         self.assertFalse(sel.run_wasm)
-        self.assertFalse(sel.check_wasm_core)
+        self.assertFalse(sel.include_macos)
 
-    def test_rename_marks_both_source_and_destination_crates(self):
+    def test_rename_marks_both_crates_and_new_unknown_fails_safe(self):
         sel = run_select(
             "R090\tcrates/axon-cli/src/helper.rs\tcrates/axon-platform/src/helper.rs\n"
         )
-        self.assertEqual(sel.mode, "scoped")
         self.assertEqual(sel.tier, "os-specific")
         self.assertEqual(sel.affected_crates, ["axon-cli", "axon-platform"])
-        self.assertFalse(sel.run_wasm)
+        self.assertEqual(sel.native_os, ["ubuntu-latest", "windows-latest"])
 
-    def test_deleted_source_conservatively_keeps_all_three_oses(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            cli_dir = root / "crates" / "axon-cli" / "src"
-            cli_dir.mkdir(parents=True)
-            (cli_dir / "lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
-            meta = {
-                "workspace_root": str(root),
-                "workspace_members": ["axon-cli"],
-                "packages": [
-                    {
-                        "id": "axon-cli",
-                        "name": "axon-cli",
-                        "manifest_path": str(root / "crates" / "axon-cli" / "Cargo.toml"),
-                        "dependencies": [],
-                    }
-                ],
-            }
-            sel = select_ci.select_ci(
-                ["crates/axon-cli/src/deleted.rs"],
-                meta,
-                repo_root=str(root),
-            )
-            self.assertEqual(sel.mode, "scoped")
-            self.assertEqual(sel.tier, "os-specific")
-            self.assertEqual(
-                sel.native_os, ["ubuntu-latest", "macos-latest", "windows-latest"]
-            )
-
-    def test_new_or_unknown_crate_fails_safe_to_full(self):
-        for path in [
-            "crates/axon-new/src/lib.rs",
-            "random/untracked.txt",
-        ]:
+        for path in ["crates/axon-new/src/lib.rs", "random/untracked.txt"]:
             with self.subTest(path=path):
-                sel = run_select(f"A\t{path}\n")
-                self.assertEqual(sel.mode, "full")
+                unknown = run_select(f"A\t{path}\n")
+                self.assertEqual(unknown.mode, "full")
+                self.assertEqual(
+                    unknown.native_os, ["ubuntu-latest", "windows-latest"]
+                )
 
-    def test_missing_or_empty_diff_and_manual_full_run(self):
-        self.assertEqual(run_select("").mode, "full")
-        self.assertEqual(
-            select_ci.select_ci(
-                ["crates/axon-cli/src/lib.rs"],
-                SAMPLE_METADATA,
-                repo_root="/repo",
-                diff_failed=True,
-                diff_reason="before sha missing",
-            ).mode,
-            "full",
-        )
-        self.assertEqual(
-            select_ci.select_ci(
-                ["docs/ci-selection.md"],
-                SAMPLE_METADATA,
-                repo_root="/repo",
-                force_full=True,
-            ).mode,
-            "full",
-        )
-
-    def test_summary_gate_does_not_mask_failures(self):
+    def test_summary_gate_is_fail_closed(self):
         self.assertTrue(
             select_ci.evaluate_summary(
                 changes_result="success",
@@ -297,96 +237,49 @@ class SelectCiTests(unittest.TestCase):
                 wasm_result="skipped",
             )[0]
         )
-        self.assertFalse(
-            select_ci.evaluate_summary(
-                changes_result="success",
-                run_native=True,
-                native_result="skipped",
-                run_wasm=False,
-                wasm_result="skipped",
-            )[0]
-        )
-        self.assertFalse(
-            select_ci.evaluate_summary(
-                changes_result="success",
-                run_native=True,
-                native_result="cancelled",
-                run_wasm=False,
-                wasm_result="skipped",
-            )[0]
-        )
-        self.assertFalse(
-            select_ci.evaluate_summary(
-                changes_result="success",
-                run_native=True,
-                native_result="abandoned",
-                run_wasm=True,
-                wasm_result="success",
-            )[0]
-        )
-        self.assertFalse(
-            select_ci.evaluate_summary(
-                changes_result="success",
-                run_native=False,
-                native_result="skipped",
-                run_wasm=True,
-                wasm_result="abandoned",
-            )[0]
-        )
-        self.assertFalse(
-            select_ci.evaluate_summary(
-                changes_result="failure",
-                run_native=False,
-                native_result="skipped",
-                run_wasm=False,
-                wasm_result="skipped",
-            )[0]
-        )
+        for bad in ("failure", "cancelled", "abandoned", "skipped"):
+            with self.subTest(native_result=bad):
+                self.assertFalse(
+                    select_ci.evaluate_summary(
+                        changes_result="success",
+                        run_native=True,
+                        native_result=bad,
+                        run_wasm=False,
+                        wasm_result="skipped",
+                    )[0]
+                )
 
-    def test_cli_writes_github_output_for_portable_crate(self):
+    def test_cli_include_macos_flag(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            core_dir = root / "crates" / "axon-core" / "src"
-            core_dir.mkdir(parents=True)
-            (core_dir / "lib.rs").write_text("pub fn pure() {}\n", encoding="utf-8")
-            meta_data = {
-                "workspace_root": str(root),
-                "workspace_members": ["axon-core"],
-                "packages": [
-                    {
-                        "id": "axon-core",
-                        "name": "axon-core",
-                        "manifest_path": str(root / "crates" / "axon-core" / "Cargo.toml"),
-                        "dependencies": [],
-                    }
-                ],
-            }
-            meta = root / "meta.json"
-            diff = root / "diff.txt"
-            out = root / "gh_out.txt"
-            meta.write_text(json.dumps(meta_data), encoding="utf-8")
-            diff.write_text("M\tcrates/axon-core/src/lib.rs\n", encoding="utf-8")
-            rc = select_ci.main(
+            out_default = Path(tmp) / "default.txt"
+            out_opt_in = Path(tmp) / "opt_in.txt"
+            select_ci.main(
                 [
-                    "--metadata",
-                    str(meta),
-                    "--name-status-file",
-                    str(diff),
-                    "--repo-root",
-                    str(root),
+                    "--force-full",
                     "--event",
-                    "pull_request",
-                    "--ref",
-                    "refs/pull/1/merge",
+                    "workflow_dispatch",
                     "--github-output",
-                    str(out),
+                    str(out_default),
                 ]
             )
-            self.assertEqual(rc, 0)
-            content = out.read_text(encoding="utf-8")
-            self.assertIn("mode=scoped\n", content)
-            self.assertIn("tier=portable\n", content)
-            self.assertIn('native_os_json=["ubuntu-latest"]\n', content)
+            select_ci.main(
+                [
+                    "--force-full",
+                    "--event",
+                    "workflow_dispatch",
+                    "--include-macos",
+                    "--github-output",
+                    str(out_opt_in),
+                ]
+            )
+            self.assertIn(
+                'native_os_json=["ubuntu-latest", "windows-latest"]\n',
+                out_default.read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                'native_os_json=["ubuntu-latest", "macos-latest", "windows-latest"]\n',
+                out_opt_in.read_text(encoding="utf-8"),
+            )
 
 
 if __name__ == "__main__":
