@@ -227,6 +227,24 @@ class SelectCiTests(unittest.TestCase):
         )
         self.assertFalse(
             select_ci.evaluate_summary(
+                changes_result="success",
+                run_native=True,
+                native_result="abandoned",
+                run_wasm=True,
+                wasm_result="success",
+            )[0]
+        )
+        self.assertFalse(
+            select_ci.evaluate_summary(
+                changes_result="success",
+                run_native=False,
+                native_result="skipped",
+                run_wasm=True,
+                wasm_result="abandoned",
+            )[0]
+        )
+        self.assertFalse(
+            select_ci.evaluate_summary(
                 changes_result="failure",
                 run_native=False,
                 native_result="skipped",
