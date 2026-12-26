@@ -30,7 +30,8 @@ These are planned commands, not installation instructions. The initial release i
 | [PRD.md](PRD.md) | Product vision, personas, scope, requirements and acceptance criteria |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Design, data model, dependency and license research, WASM gate, benchmark methodology |
 | [AGENTS.md](AGENTS.md) | Coding-agent instructions, engineering constraints and verification |
-| [ROADMAP.md](ROADMAP.md) | Implementation milestones, dependencies, release gates and risks |
+| [GitHub Milestones](https://github.com/uranium89/axon/milestones) | Release sequence and acceptance gates |
+| [GitHub Issues](https://github.com/uranium89/axon/issues) | Work items, dependencies, risks and verification results |
 
 ## Start contributing
 With rustup installed, run `cargo test --workspace --locked`. See [ADR 001](ADR-001.md) for the prototype scope and WASM checks.

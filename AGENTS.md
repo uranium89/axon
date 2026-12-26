@@ -2,10 +2,10 @@
 Scope: entire repository. This is the initial specification; no implementation or toolchain has been validated.
 
 ## Mission and source of truth
-Build an original, fast, terminal-first editor with a single deterministic Rust core. Read [PRD.md](PRD.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [ROADMAP.md](ROADMAP.md) before modifying code. Respect user instructions and scoped AGENTS.md files. If requirements conflict, surface the conflict and obtain a decision rather than inventing behavior. Do not silently change public APIs, scope, benchmark gates or licensing.
+Build an original, fast, terminal-first editor with a single deterministic Rust core. Read [PRD.md](PRD.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [GitHub Milestones](https://github.com/uranium89/axon/milestones) before modifying code. Respect user instructions and scoped AGENTS.md files. If requirements conflict, surface the conflict and obtain a decision rather than inventing behavior. Do not silently change public APIs, scope, benchmark gates or licensing.
 
 ## Working protocol
-1. Inspect repo status, existing code/tests, active milestone and scoped instructions. Preserve unrelated changes.
+1. Use [GitHub Issues](https://github.com/uranium89/axon/issues) and their milestones as the source of truth for progress. Link PRs to relevant issues and record verification there. Inspect repo status, existing code/tests, active milestone and scoped instructions. Preserve unrelated changes.
 2. Define a small vertical slice referencing requirement/milestone IDs, acceptance test and allowed paths. Prefer minimal dependencies and existing patterns.
 3. Add failing tests for bug/behavior where practical; implement the smallest safe change; add tracing only where useful and redact sensitive data.
 4. Run appropriate scoped tests, then workspace checks; document exact commands/exit status and unrun checks. Review diff for accidental changes, leaks, license and portability.
