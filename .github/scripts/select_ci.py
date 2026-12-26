@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""Deterministic two-tier CI impact selector for the Axon Cargo workspace (#28, #31).
+"""Deterministic two-tier CI impact selector for the Axon Cargo workspace (#28, #31, #35).
 
 Uses only the Python 3 standard library. Reads `cargo metadata --no-deps
 --format-version 1 --locked` JSON and `git diff --name-status` output, then
 computes the affected workspace crates via reverse transitive path dependencies.
 
-Two-tier OS selection policy (#31):
-- Pure portable crates/changes (no OS/terminal/filesystem/process/FFI constructs
-  in affected crate sources or dependencies) run required `ubuntu-latest` plus
-  affected `wasm`/`browser.mjs` on PRs without blocking on `macos-latest`.
-- OS-specific crates, OS/target/FFI source constructs, deleted/unreadable source
-  files, shared config/workflow/manifest/lockfile/toolchain edits, unknown or
-  new crates, ambiguous/failed diffs, nightly schedules, release tags, and
-  manual full runs keep the full 3-OS native matrix (including `macos-latest`)
-  plus `wasm`/`browser.mjs`.
+Temporary macOS CI policy (#35):
+- By default (`include_macos=False`), `macos-latest` is **skipped** across ALL
+  automatic CI tiers (portable, OS-specific, full, nightly schedule, release/RC
+  tags, and manual default) because GitHub-hosted macOS runners repeatedly hit
+  15-minute queue timeouts on this private repository. Vinh tests macOS locally
+  after release.
+- Passing `include_macos=True` via explicit `workflow_dispatch` opt-in restores
+  `macos-latest` for manual verification without rewriting workflow logic.
+- Skipped OSes are never mislabeled as passed; `ci-summary` stays fail-closed
+  for every actually selected check.
 """
 
 from __future__ import annotations
@@ -28,7 +29,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
 
-ALL_NATIVE_OS = ("ubuntu-latest", "macos-latest", "windows-latest")
+DEFAULT_FULL_NATIVE_OS = ("ubuntu-latest", "windows-latest")
+FULL_NATIVE_OS_WITH_MACOS = ("ubuntu-latest", "macos-latest", "windows-latest")
 PORTABLE_NATIVE_OS = ("ubuntu-latest",)
 
 # Crates that inherently own OS/terminal/filesystem/host/desktop/FFI surfaces.
@@ -44,7 +46,7 @@ OS_SPECIFIC_CRATES = frozenset(
     }
 )
 
-# Source-level patterns that conservatively require the full 3-OS native matrix.
+# Source-level patterns that conservatively require the full native OS matrix.
 OS_SPECIFIC_PATTERNS = tuple(
     re.compile(p)
     for p in (
@@ -111,6 +113,7 @@ class Selection:
     run_native: bool
     run_wasm: bool
     check_wasm_core: bool
+    include_macos: bool
     native_packages: list[str]
     native_os: list[str]
     affected_crates: list[str]
@@ -125,12 +128,19 @@ class Selection:
             "run_native": "true" if self.run_native else "false",
             "run_wasm": "true" if self.run_wasm else "false",
             "check_wasm_core": "true" if self.check_wasm_core else "false",
+            "include_macos": "true" if self.include_macos else "false",
             "native_packages_args": " ".join(
                 f"-p {pkg}" for pkg in self.native_packages
             ),
             "native_os_json": json.dumps(self.native_os),
             "affected_crates_json": json.dumps(self.affected_crates),
         }
+
+
+def _full_native_os(include_macos: bool) -> list[str]:
+    if include_macos:
+        return list(FULL_NATIVE_OS_WITH_MACOS)
+    return list(DEFAULT_FULL_NATIVE_OS)
 
 
 def parse_name_status(raw: str) -> list[str]:
@@ -229,14 +239,8 @@ def detect_os_sensitivity(
     repo_root: str | None = None,
     source_overrides: dict[str, str] | None = None,
 ) -> tuple[bool, str]:
-    """Return `(needs_all_os, reason)` for the affected crate closure.
-
-    Checks:
-    1. Any affected crate in `OS_SPECIFIC_CRATES` -> all 3 OSes.
-    2. Any deleted/missing/unreadable changed non-doc source file -> all 3 OSes.
-    3. Any changed `.rs` file (or `source_overrides` in unit tests) containing
-       OS/target/process/fs/FFI/`unsafe` constructs -> all 3 OSes.
-    """
+    """Return `(needs_all_os, reason)` for the affected crate closure."""
+    _ = dir_to_name
     affected_set = set(affected_crates)
     for crate in sorted(affected_set):
         if crate in OS_SPECIFIC_CRATES:
@@ -272,17 +276,21 @@ def detect_os_sensitivity(
     return False, "portable changed sources only"
 
 
-def _full_selection(reason: str, changed_paths: Iterable[str]) -> Selection:
+def _full_selection(
+    reason: str, changed_paths: Iterable[str], *, include_macos: bool = False
+) -> Selection:
+    suffix = " (macos-latest opted in)" if include_macos else " (macos-latest skipped by default)"
     return Selection(
         mode="full",
         tier="full",
-        reason=reason,
+        reason=f"{reason}{suffix}",
         run_fmt=True,
         run_native=True,
         run_wasm=True,
         check_wasm_core=True,
+        include_macos=include_macos,
         native_packages=[],
-        native_os=list(ALL_NATIVE_OS),
+        native_os=_full_native_os(include_macos),
         affected_crates=[],
         changed_paths=list(changed_paths),
     )
@@ -298,22 +306,37 @@ def select_ci(
     diff_reason: str = "",
     event_name: str = "",
     git_ref: str = "",
+    include_macos: bool = False,
     source_overrides: dict[str, str] | None = None,
 ) -> Selection:
-    """Compute the deterministic two-tier CI selection plan."""
+    """Compute the deterministic CI selection plan."""
     if force_full:
-        return _full_selection("manual or explicit full run requested", changed_paths)
+        return _full_selection(
+            "manual or explicit full run requested",
+            changed_paths,
+            include_macos=include_macos,
+        )
     if event_name == "schedule":
-        return _full_selection("scheduled nightly full verification", changed_paths)
+        return _full_selection(
+            "scheduled nightly full verification",
+            changed_paths,
+            include_macos=include_macos,
+        )
     if git_ref.startswith("refs/tags/"):
         return _full_selection(
-            f"release tag full verification: {git_ref}", changed_paths
+            f"release tag full verification: {git_ref}",
+            changed_paths,
+            include_macos=include_macos,
         )
     if diff_failed:
         msg = diff_reason or "git diff unavailable or ambiguous"
-        return _full_selection(msg, changed_paths)
+        return _full_selection(msg, changed_paths, include_macos=include_macos)
     if not changed_paths:
-        return _full_selection("empty diff; failing safe to full", changed_paths)
+        return _full_selection(
+            "empty diff; failing safe to full",
+            changed_paths,
+            include_macos=include_macos,
+        )
 
     dir_to_name, rev_deps = load_workspace_graph(metadata, repo_root=repo_root)
     crate_dirs = sorted(dir_to_name.items(), key=lambda kv: len(kv[0]), reverse=True)
@@ -324,7 +347,9 @@ def select_ci(
     for path in changed_paths:
         if path in FULL_TRIGGER_EXACT or path.startswith(FULL_TRIGGER_PREFIXES):
             return _full_selection(
-                f"shared/workflow config changed: {path}", changed_paths
+                f"shared/workflow config changed: {path}",
+                changed_paths,
+                include_macos=include_macos,
             )
         if _is_doc_path(path):
             docs_seen = True
@@ -340,13 +365,17 @@ def select_ci(
 
         if matched_crate is None or matched_dir is None:
             return _full_selection(
-                f"unknown or new crate path: {path}", changed_paths
+                f"unknown or new crate path: {path}",
+                changed_paths,
+                include_macos=include_macos,
             )
 
         rel_in_crate = path[len(matched_dir) + 1 :] if path != matched_dir else ""
         if rel_in_crate == "Cargo.toml":
             return _full_selection(
-                f"crate manifest changed: {path}", changed_paths
+                f"crate manifest changed: {path}",
+                changed_paths,
+                include_macos=include_macos,
             )
 
         direct_crates.add(matched_crate)
@@ -361,13 +390,16 @@ def select_ci(
                 run_native=False,
                 run_wasm=False,
                 check_wasm_core=False,
+                include_macos=False,
                 native_packages=[],
                 native_os=[],
                 affected_crates=[],
                 changed_paths=list(changed_paths),
             )
         return _full_selection(
-            "no classified paths; failing safe to full", changed_paths
+            "no classified paths; failing safe to full",
+            changed_paths,
+            include_macos=include_macos,
         )
 
     affected: set[str] = set(direct_crates)
@@ -392,20 +424,28 @@ def select_ci(
         source_overrides=source_overrides,
     )
     if needs_all_os:
-        native_os = list(ALL_NATIVE_OS)
+        native_os = _full_native_os(include_macos)
         tier = "os-specific"
+        macos_note = (
+            "macos-latest opted in"
+            if include_macos
+            else "macos-latest skipped by default"
+        )
+        reason = f"affected crates: {', '.join(affected_sorted)} ({os_reason}; {macos_note})"
     else:
         native_os = list(PORTABLE_NATIVE_OS)
         tier = "portable"
+        reason = f"affected crates: {', '.join(affected_sorted)} ({os_reason})"
 
     return Selection(
         mode="scoped",
         tier=tier,
-        reason=f"affected crates: {', '.join(affected_sorted)} ({os_reason})",
+        reason=reason,
         run_fmt=True,
         run_native=True,
         run_wasm=run_wasm,
         check_wasm_core=check_wasm_core,
+        include_macos=include_macos if needs_all_os else False,
         native_packages=affected_sorted,
         native_os=native_os,
         affected_crates=affected_sorted,
@@ -432,7 +472,7 @@ def evaluate_summary(
         return False, f"unselected native job failed (result={native_result})"
     if not run_wasm and wasm_result not in ("skipped", "success"):
         return False, f"unselected wasm job failed (result={wasm_result})"
-    return True, "all required CI checks passed"
+    return True, "all selected CI checks passed"
 
 
 def _write_github_output(path: str, outputs: dict[str, str]) -> None:
@@ -452,6 +492,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--event", default="", help="GitHub event name")
     parser.add_argument("--ref", dest="git_ref", default="", help="Git ref")
     parser.add_argument("--force-full", action="store_true")
+    parser.add_argument("--include-macos", action="store_true")
     parser.add_argument("--diff-failed", action="store_true")
     parser.add_argument("--diff-reason", default="")
     parser.add_argument(
@@ -475,6 +516,7 @@ def main(argv: list[str] | None = None) -> int:
             diff_reason=args.diff_reason,
             event_name=args.event,
             git_ref=args.git_ref,
+            include_macos=args.include_macos,
         )
     else:
         if not args.metadata:
@@ -494,9 +536,12 @@ def main(argv: list[str] | None = None) -> int:
                 repo_root=args.repo_root,
                 event_name=args.event,
                 git_ref=args.git_ref,
+                include_macos=args.include_macos,
             )
         except ValueError as exc:
-            selection = _full_selection(f"diff parse error: {exc}", [])
+            selection = _full_selection(
+                f"diff parse error: {exc}", [], include_macos=args.include_macos
+            )
 
     if args.github_output:
         _write_github_output(args.github_output, selection.to_github_outputs())
