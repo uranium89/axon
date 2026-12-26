@@ -1,8 +1,6 @@
-//! RAII terminal-mode guard ensuring raw mode, alternate screen, and cursor
-//! visibility are always restored on normal exit, error return, or panic.
-//!
-//! Abstracted behind [`TerminalSession`] so restoration behavior is tested
-//! deterministically before `ratatui` / `crossterm` are approved and wired in.
+//! RAII terminal-mode guard ensuring raw mode, alternate screen, bracketed
+//! paste, and cursor visibility are always restored on normal exit, error
+//! return, or panic.
 
 use std::io;
 
@@ -12,6 +10,12 @@ pub trait TerminalSession {
     fn leave_raw_mode(&mut self) -> io::Result<()>;
     fn enter_alt_screen(&mut self) -> io::Result<()>;
     fn leave_alt_screen(&mut self) -> io::Result<()>;
+    fn enable_bracketed_paste(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn disable_bracketed_paste(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     fn hide_cursor(&mut self) -> io::Result<()>;
     fn show_cursor(&mut self) -> io::Result<()>;
 }
@@ -22,11 +26,12 @@ pub struct TerminalGuard<S: TerminalSession> {
     session: S,
     raw_mode_active: bool,
     alt_screen_active: bool,
+    bracketed_paste_active: bool,
     cursor_hidden: bool,
 }
 
 impl<S: TerminalSession> TerminalGuard<S> {
-    /// Enter raw mode, alternate screen, and hide the cursor.
+    /// Enter raw mode, alternate screen, bracketed paste, and hide the cursor.
     ///
     /// If any step fails, all previously entered modes are rolled back before
     /// returning the error alongside the session.
@@ -40,7 +45,14 @@ impl<S: TerminalSession> TerminalGuard<S> {
             return Err((err, session));
         }
 
+        if let Err(err) = session.enable_bracketed_paste() {
+            let _ = session.leave_alt_screen();
+            let _ = session.leave_raw_mode();
+            return Err((err, session));
+        }
+
         if let Err(err) = session.hide_cursor() {
+            let _ = session.disable_bracketed_paste();
             let _ = session.leave_alt_screen();
             let _ = session.leave_raw_mode();
             return Err((err, session));
@@ -50,6 +62,7 @@ impl<S: TerminalSession> TerminalGuard<S> {
             session,
             raw_mode_active: true,
             alt_screen_active: true,
+            bracketed_paste_active: true,
             cursor_hidden: true,
         })
     }
@@ -74,6 +87,13 @@ impl<S: TerminalSession> TerminalGuard<S> {
         if self.cursor_hidden {
             self.cursor_hidden = false;
             if let Err(err) = self.session.show_cursor() {
+                errors.push(err);
+            }
+        }
+
+        if self.bracketed_paste_active {
+            self.bracketed_paste_active = false;
+            if let Err(err) = self.session.disable_bracketed_paste() {
                 errors.push(err);
             }
         }
@@ -148,6 +168,12 @@ mod tests {
         fn leave_alt_screen(&mut self) -> io::Result<()> {
             self.record("leave_alt_screen")
         }
+        fn enable_bracketed_paste(&mut self) -> io::Result<()> {
+            self.record("enable_bracketed_paste")
+        }
+        fn disable_bracketed_paste(&mut self) -> io::Result<()> {
+            self.record("disable_bracketed_paste")
+        }
         fn hide_cursor(&mut self) -> io::Result<()> {
             self.record("hide_cursor")
         }
@@ -170,8 +196,10 @@ mod tests {
             vec![
                 "enter_raw_mode",
                 "enter_alt_screen",
+                "enable_bracketed_paste",
                 "hide_cursor",
                 "show_cursor",
+                "disable_bracketed_paste",
                 "leave_alt_screen",
                 "leave_raw_mode",
             ]
@@ -195,7 +223,29 @@ mod tests {
     }
 
     #[test]
-    fn rolls_back_alt_screen_and_raw_mode_if_hide_cursor_fails() {
+    fn rolls_back_on_bracketed_paste_failure() {
+        let trace = Rc::new(RefCell::new(Trace {
+            calls: Vec::new(),
+            fail_on: Some("enable_bracketed_paste"),
+        }));
+        let res = TerminalGuard::enter(FakeSession {
+            trace: Rc::clone(&trace),
+        });
+        assert!(res.is_err());
+        assert_eq!(
+            trace.borrow().calls,
+            vec![
+                "enter_raw_mode",
+                "enter_alt_screen",
+                "enable_bracketed_paste",
+                "leave_alt_screen",
+                "leave_raw_mode",
+            ]
+        );
+    }
+
+    #[test]
+    fn rolls_back_all_if_hide_cursor_fails() {
         let trace = Rc::new(RefCell::new(Trace {
             calls: Vec::new(),
             fail_on: Some("hide_cursor"),
@@ -209,7 +259,9 @@ mod tests {
             vec![
                 "enter_raw_mode",
                 "enter_alt_screen",
+                "enable_bracketed_paste",
                 "hide_cursor",
+                "disable_bracketed_paste",
                 "leave_alt_screen",
                 "leave_raw_mode",
             ]
@@ -231,8 +283,10 @@ mod tests {
             vec![
                 "enter_raw_mode",
                 "enter_alt_screen",
+                "enable_bracketed_paste",
                 "hide_cursor",
                 "show_cursor",
+                "disable_bracketed_paste",
                 "leave_alt_screen",
                 "leave_raw_mode",
             ]
@@ -256,8 +310,10 @@ mod tests {
             vec![
                 "enter_raw_mode",
                 "enter_alt_screen",
+                "enable_bracketed_paste",
                 "hide_cursor",
                 "show_cursor",
+                "disable_bracketed_paste",
                 "leave_alt_screen",
                 "leave_raw_mode",
             ]
@@ -282,8 +338,10 @@ mod tests {
             vec![
                 "enter_raw_mode",
                 "enter_alt_screen",
+                "enable_bracketed_paste",
                 "hide_cursor",
                 "show_cursor",
+                "disable_bracketed_paste",
                 "leave_alt_screen",
                 "leave_raw_mode",
             ]
