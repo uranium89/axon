@@ -1,25 +1,191 @@
 name: Rust checks
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      full:
+        description: Force full verification across all crates, OSes, and WASM
+        required: false
+        type: boolean
+        default: true
+
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.select.outputs.mode }}
+      reason: ${{ steps.select.outputs.reason }}
+      run_fmt: ${{ steps.select.outputs.run_fmt }}
+      run_native: ${{ steps.select.outputs.run_native }}
+      run_wasm: ${{ steps.select.outputs.run_wasm }}
+      check_wasm_core: ${{ steps.select.outputs.check_wasm_core }}
+      native_packages_args: ${{ steps.select.outputs.native_packages_args }}
+      native_os_json: ${{ steps.select.outputs.native_os_json }}
+      affected_crates_json: ${{ steps.select.outputs.affected_crates_json }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      - name: Select affected crates and targets
+        id: select
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_FULL: ${{ inputs.full }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          META="$RUNNER_TEMP/cargo-metadata.json"
+          DIFF="$RUNNER_TEMP/name-status.txt"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${FORCE_FULL:-true}" != "false" ]; then
+            python3 .github/scripts/select_ci.py --force-full --github-output "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! cargo metadata --no-deps --format-version 1 --locked > "$META"; then
+            python3 .github/scripts/select_ci.py \
+              --diff-failed \
+              --diff-reason "cargo metadata failed" \
+              --github-output "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          DIFF_OK=0
+          DIFF_REASON=""
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -n "$PR_BASE_SHA" ] && [ -n "$PR_HEAD_SHA" ] && \
+               git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null && \
+               git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              BASE="$(git merge-base "$PR_BASE_SHA" "$PR_HEAD_SHA" || true)"
+              if [ -n "$BASE" ] && git diff --name-status -M "$BASE" "$PR_HEAD_SHA" > "$DIFF"; then
+                DIFF_OK=1
+              else
+                DIFF_REASON="PR merge-base diff failed"
+              fi
+            else
+              DIFF_REASON="PR base or head SHA unavailable"
+            fi
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -z "$PUSH_BEFORE_SHA" ] || [ "$PUSH_BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+              DIFF_REASON="new branch or empty push before SHA"
+            elif git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null && \
+                 git cat-file -e "${PUSH_AFTER_SHA}^{commit}" 2>/dev/null && \
+                 git merge-base --is-ancestor "$PUSH_BEFORE_SHA" "$PUSH_AFTER_SHA" 2>/dev/null && \
+                 git diff --name-status -M "$PUSH_BEFORE_SHA" "$PUSH_AFTER_SHA" > "$DIFF"; then
+              DIFF_OK=1
+            else
+              DIFF_REASON="push before/after diff unavailable or non-fast-forward"
+            fi
+          else
+            DIFF_REASON="unhandled event: $EVENT_NAME"
+          fi
+
+          if [ "$DIFF_OK" -eq 1 ]; then
+            python3 .github/scripts/select_ci.py \
+              --metadata "$META" \
+              --name-status-file "$DIFF" \
+              --github-output "$GITHUB_OUTPUT"
+          else
+            python3 .github/scripts/select_ci.py \
+              --diff-failed \
+              --diff-reason "$DIFF_REASON" \
+              --github-output "$GITHUB_OUTPUT"
+          fi
+
   native:
+    needs: changes
+    if: needs.changes.outputs.run_native == 'true'
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.native_os_json) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - run: cargo fmt --all -- --check
-      - run: cargo check --workspace --locked
-      - run: cargo test --workspace --locked
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - if: needs.changes.outputs.run_fmt == 'true'
+        run: cargo fmt --all -- --check
+      - name: Check, test, and clippy affected crates
+        shell: bash
+        env:
+          MODE: ${{ needs.changes.outputs.mode }}
+          PKG_ARGS: ${{ needs.changes.outputs.native_packages_args }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "full" ] || [ -z "$PKG_ARGS" ]; then
+            TARGET_ARGS=(--workspace)
+          else
+            read -r -a TARGET_ARGS <<< "$PKG_ARGS"
+          fi
+          cargo check "${TARGET_ARGS[@]}" --locked
+          cargo test "${TARGET_ARGS[@]}" --locked
+          cargo clippy "${TARGET_ARGS[@]}" --all-targets --locked -- -D warnings
+
   wasm:
+    needs: changes
+    if: needs.changes.outputs.run_wasm == 'true' || needs.changes.outputs.check_wasm_core == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - run: cargo check -p axon-core --target wasm32-unknown-unknown --locked
-      - run: cargo build -p axon-web --release --target wasm32-unknown-unknown --locked
-      - run: node crates/axon-web/smoke.mjs
-      - run: google-chrome --version
-      - run: node crates/axon-web/browser.mjs
+      - if: needs.changes.outputs.check_wasm_core == 'true'
+        run: cargo check -p axon-core --target wasm32-unknown-unknown --locked
+      - if: needs.changes.outputs.run_wasm == 'true'
+        run: cargo build -p axon-web --release --target wasm32-unknown-unknown --locked
+      - if: needs.changes.outputs.run_wasm == 'true'
+        run: node crates/axon-web/smoke.mjs
+      - if: needs.changes.outputs.run_wasm == 'true'
+        run: google-chrome --version
+      - if: needs.changes.outputs.run_wasm == 'true'
+        run: node crates/axon-web/browser.mjs
+
+  ci-summary:
+    if: always()
+    needs: [changes, native, wasm]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Verify all selected checks succeeded
+        shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_NATIVE: ${{ needs.changes.outputs.run_native }}
+          NATIVE_RESULT: ${{ needs.native.result }}
+          RUN_WASM: ${{ needs.changes.outputs.run_wasm }}
+          CHECK_WASM_CORE: ${{ needs.changes.outputs.check_wasm_core }}
+          WASM_RESULT: ${{ needs.wasm.result }}
+          MODE: ${{ needs.changes.outputs.mode }}
+          REASON: ${{ needs.changes.outputs.reason }}
+        run: |
+          set -euo pipefail
+          echo "mode=${MODE:-unknown} reason=${REASON:-unknown}"
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, ".github/scripts")
+          from select_ci import evaluate_summary
+          ok, msg = evaluate_summary(
+              changes_result=os.environ.get("CHANGES_RESULT", ""),
+              run_native=os.environ.get("RUN_NATIVE") == "true",
+              native_result=os.environ.get("NATIVE_RESULT", ""),
+              run_wasm=(
+                  os.environ.get("RUN_WASM") == "true"
+                  or os.environ.get("CHECK_WASM_CORE") == "true"
+              ),
+              wasm_result=os.environ.get("WASM_RESULT", ""),
+          )
+          print(msg)
+          raise SystemExit(0 if ok else 1)
+          PY
