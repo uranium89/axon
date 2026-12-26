@@ -625,7 +625,7 @@ fn chunked_search_handles_long_queries_and_exact_chunk_edges() {
     text.push_str("\r\n");
     text.push_str(&"b".repeat(2_048));
     text.push_str(&long_needle.to_ascii_lowercase());
-    text.push_str("\n");
+    text.push('\n');
 
     let doc = Document::new(text.clone());
     let first_chunk_len = doc.buffer().rope().chunks().next().unwrap().len();
