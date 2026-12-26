@@ -47,13 +47,17 @@ impl std::error::Error for CliError {}
 pub const USAGE: &str = "\
 Usage: axon [OPTIONS] <PATH>
 
-M2.1 opens documents in read-only viewer mode (q or Ctrl+Q to quit).
+Shortcuts:
+  Ctrl+S              Save document
+  Ctrl+Q              Quit (prompts Save / Keep editing / Discard when dirty)
+  Ctrl+Z / Ctrl+Y     Undo / Redo
+  q                   Quit (read-only mode only)
 
 Arguments:
   <PATH>              UTF-8 document path to open
 
 Options:
-  -r, --readonly      Open document in read-only mode (default in M2.1)
+  -r, --readonly      Open document in read-only mode
   -h, --help          Print help information
   -V, --version       Print version information
   --                  Treat remaining arguments as positional paths

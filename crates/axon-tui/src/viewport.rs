@@ -1,22 +1,65 @@
-//! Headless viewport, status formatting, input events, and frame composition
-//! backed directly by `axon_core::Editor` / `axon_core::ViewSnapshot`.
+//! Headless viewport, editor action dispatch, safe save, dirty-quit state
+//! machine, and frame composition backed directly by `axon_core::Editor`.
 //!
-//! Holds **no** duplicate authoritative document buffer. Produces plain
-//! structured [`ViewportFrame`] data (no ANSI escape sequences) ready to feed
-//! into Ratatui `Buffer` / `Paragraph` once `ratatui` and `crossterm` are
-//! approved and pinned.
+//! Holds **no** duplicate authoritative document buffer. Follows
+//! `docs/ux-guidelines.md` (TasteKit):
+//! - Dirty edits survive failed or conflicting saves (`shopify-polaris`).
+//! - External changes are never silently overwritten (`atlassian-design`).
+//! - Reversible edits apply immediately with Undo/Redo; quitting with unsaved
+//!   changes opens an explicit `Save / Keep editing / Discard` choice
+//!   (`material-design`).
+//! - Topmost active surface owns `Escape`; single-letter `q` quit is scoped
+//!   strictly to read-only mode (`accessibility-focus`).
+//! - Caret, scroll, and focus are preserved across resize (`linear-design`).
 
 use axon_buffer::LineEnding;
 use axon_core::{
-    BaseVersion, DocumentId, Editor, EditorError, HistoryLimits, PersistenceError, SavedState,
-    ViewId, ViewSnapshot, DEFAULT_TAB_WIDTH,
+    save_to_fs, BaseVersion, Command, DocumentId, Editor, EditorError, HistoryLimits, Movement,
+    PersistenceError, SavedState, Selection, ViewId, ViewSnapshot, DEFAULT_TAB_WIDTH,
 };
-use axon_platform::FileSystem;
+use axon_platform::{Durability, FileSystem, SaveError, SymlinkPolicy};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-/// Minimal input events consumed by the M2.1 viewport scaffold.
+/// Active modal/surface focus for keyboard layering (`Escape` owns topmost).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiMode {
+    /// Normal editor/viewer surface.
+    #[default]
+    Normal,
+    /// Explicit confirmation prompt when quitting with unsaved edits.
+    ConfirmQuit { selected: QuitChoice },
+}
+
+/// Action highlighted inside [`UiMode::ConfirmQuit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuitChoice {
+    Save,
+    #[default]
+    KeepEditing,
+    Discard,
+}
+
+impl QuitChoice {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Save => Self::KeepEditing,
+            Self::KeepEditing => Self::Discard,
+            Self::Discard => Self::Save,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Save => Self::Discard,
+            Self::KeepEditing => Self::Save,
+            Self::Discard => Self::KeepEditing,
+        }
+    }
+}
+
+/// Minimal input events consumed by the headless viewport helpers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputEvent {
     Quit,
@@ -24,6 +67,40 @@ pub enum InputEvent {
     ScrollUp(usize),
     ScrollDown(usize),
     None,
+}
+
+/// High-level editor/viewer actions translated from frontend events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorAction {
+    Insert(String),
+    Paste(String),
+    Newline,
+    Backspace,
+    Delete,
+    Move(Movement),
+    SelectMove(Movement),
+    Undo,
+    Redo,
+    Save,
+    Quit,
+    Escape,
+    Resize { width: u16, height: u16 },
+    ScrollUp(usize),
+    ScrollDown(usize),
+    PromptPrev,
+    PromptNext,
+    PromptConfirm,
+    PromptSave,
+    PromptKeepEditing,
+    PromptDiscard,
+    None,
+}
+
+/// Zero-based caret position in document lines and visual display columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CaretPosition {
+    pub line: usize,
+    pub col: usize,
 }
 
 /// View-only viewport state kept strictly separate from authoritative buffer text.
@@ -78,6 +155,28 @@ impl Viewport {
         }
     }
 
+    /// Adjust `top_line` and `left_col` minimally so the caret stays visible.
+    pub fn ensure_caret_visible(&mut self, caret: CaretPosition, total_lines: usize) {
+        let rows = self.text_rows();
+        if rows > 0 {
+            if caret.line < self.top_line {
+                self.top_line = caret.line;
+            } else if caret.line >= self.top_line.saturating_add(rows) {
+                self.top_line = caret.line.saturating_sub(rows - 1);
+            }
+        }
+        self.clamp_scroll(total_lines);
+
+        let cols = usize::from(self.width);
+        if cols > 0 {
+            if caret.col < self.left_col {
+                self.left_col = caret.col;
+            } else if caret.col >= self.left_col.saturating_add(cols) {
+                self.left_col = caret.col.saturating_sub(cols - 1);
+            }
+        }
+    }
+
     /// Scroll vertically by `delta` lines (negative scrolls up, positive down).
     pub fn scroll_lines(&mut self, delta: isize, total_lines: usize) {
         if delta < 0 {
@@ -122,23 +221,32 @@ pub struct ViewportFrame {
     pub width: u16,
     pub height: u16,
     pub rows: Vec<VisualLine>,
-    /// Status row text (`None` when `height == 0`).
+    /// Caret screen coordinates `(x, y)` relative to the document area when visible.
+    pub caret_screen: Option<(u16, u16)>,
+    /// Status row or modal prompt text (`None` when `height == 0`).
     pub status: Option<String>,
+    /// Current modal/surface focus for styling and keyboard layering.
+    pub ui_mode: UiMode,
 }
 
 /// Session tying together the authoritative [`Editor`], its active view ID,
-/// persisted metadata, and view-only [`Viewport`] state.
+/// persisted metadata, view-only [`Viewport`] state, and modal UI state.
 pub struct DocumentSession {
     pub editor: Editor,
     pub document: DocumentId,
     pub view: ViewId,
     pub saved: SavedState,
     pub viewport: Viewport,
+    pub ui_mode: UiMode,
+    pub status_message: Option<String>,
 }
 
 impl DocumentSession {
     /// Open a document directly through a [`FileSystem`] port into [`Editor`]
     /// without cloning the loaded buffer text.
+    ///
+    /// If the storage metadata marks the file read-only, the session enforces
+    /// read-only mode even when `requested_readonly` is `false`.
     pub fn open_from_fs(
         fs: &dyn FileSystem,
         path: &str,
@@ -146,9 +254,10 @@ impl DocumentSession {
         limits: HistoryLimits,
         width: u16,
         height: u16,
-        readonly: bool,
+        requested_readonly: bool,
     ) -> Result<Self, PersistenceError> {
         let loaded = fs.load(path, max_bytes)?;
+        let effective_readonly = requested_readonly || loaded.version.readonly;
         let mut editor = Editor::new();
         let document = editor.open_document(loaded.decoded.text, limits);
         let view = match editor.open_view(document) {
@@ -170,8 +279,258 @@ impl DocumentSession {
             document,
             view,
             saved,
-            viewport: Viewport::new(width, height, readonly),
+            viewport: Viewport::new(width, height, effective_readonly),
+            ui_mode: UiMode::Normal,
+            status_message: None,
         })
+    }
+
+    /// Return `true` when the document has unsaved edits relative to `saved`.
+    pub fn is_dirty(&self) -> bool {
+        self.editor
+            .document(self.document)
+            .map(|doc| self.saved.is_dirty(doc))
+            .unwrap_or(false)
+    }
+
+    /// Return the authoritative caret line and visual display column.
+    pub fn caret_position(&self) -> CaretPosition {
+        let (Ok(doc), Ok(view)) = (
+            self.editor.document(self.document),
+            self.editor.view(self.view),
+        ) else {
+            return CaretPosition::default();
+        };
+        let head = view.selections.primary().head;
+        let buf = doc.buffer();
+        let line = buf.byte_to_line(head).unwrap_or(0);
+        let col = buf
+            .byte_to_display_col(head, self.viewport.tab_width)
+            .unwrap_or(0);
+        CaretPosition { line, col }
+    }
+
+    /// Adjust scroll offsets so the current caret stays inside the viewport.
+    pub fn sync_caret_viewport(&mut self) {
+        let caret = self.caret_position();
+        let total = self
+            .editor
+            .document(self.document)
+            .map(|d| d.buffer().len_lines())
+            .unwrap_or(0);
+        self.viewport.ensure_caret_visible(caret, total);
+    }
+
+    /// Attempt to save the document via [`save_to_fs`], preserving BOM/EOL and
+    /// keeping dirty edits intact on conflict or any failure.
+    pub fn save(&mut self, fs: &mut dyn FileSystem) -> Result<u64, String> {
+        if self.viewport.readonly {
+            let msg = "Read-only: save disabled".to_string();
+            self.status_message = Some(msg.clone());
+            return Err(msg);
+        }
+        let doc = match self.editor.document(self.document) {
+            Ok(doc) => doc,
+            Err(err) => {
+                let msg = sanitize_control_chars(&format!("Save failed: {err:?}"));
+                self.status_message = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+        match save_to_fs(
+            fs,
+            doc,
+            &mut self.saved,
+            SymlinkPolicy::Reject,
+            Durability::SyncFile,
+        ) {
+            Ok(outcome) => {
+                self.status_message = Some(format!("Saved {} bytes", outcome.bytes_written));
+                Ok(outcome.bytes_written)
+            }
+            Err(err) => {
+                let msg = format_save_error(&err);
+                self.status_message = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    /// Dispatch a high-level [`EditorAction`] respecting modal layering,
+    /// read-only protection, caret-following scroll, and safe dirty-quit flows.
+    pub fn apply_action(&mut self, action: EditorAction, fs: &mut dyn FileSystem) {
+        if let UiMode::ConfirmQuit { selected } = self.ui_mode {
+            match action {
+                EditorAction::Resize { width, height } => {
+                    let total = self.total_lines();
+                    self.viewport.resize(width, height, total);
+                    self.sync_caret_viewport();
+                }
+                EditorAction::PromptPrev => {
+                    self.ui_mode = UiMode::ConfirmQuit {
+                        selected: selected.prev(),
+                    };
+                }
+                EditorAction::PromptNext => {
+                    self.ui_mode = UiMode::ConfirmQuit {
+                        selected: selected.next(),
+                    };
+                }
+                EditorAction::PromptKeepEditing | EditorAction::Escape => {
+                    self.ui_mode = UiMode::Normal;
+                    self.status_message = Some("Quit cancelled — edits kept".to_string());
+                }
+                EditorAction::PromptSave => {
+                    self.save_and_maybe_quit(fs);
+                }
+                EditorAction::PromptDiscard => {
+                    self.ui_mode = UiMode::Normal;
+                    self.viewport.should_quit = true;
+                }
+                EditorAction::PromptConfirm => match selected {
+                    QuitChoice::Save => self.save_and_maybe_quit(fs),
+                    QuitChoice::KeepEditing => {
+                        self.ui_mode = UiMode::Normal;
+                        self.status_message = Some("Quit cancelled — edits kept".to_string());
+                    }
+                    QuitChoice::Discard => {
+                        self.ui_mode = UiMode::Normal;
+                        self.viewport.should_quit = true;
+                    }
+                },
+                // Ignore unrelated typing/navigation while confirmation modal is topmost.
+                _ => {}
+            }
+            return;
+        }
+
+        match action {
+            EditorAction::Insert(text) | EditorAction::Paste(text) => {
+                self.dispatch_mutating(Command::Insert(text));
+            }
+            EditorAction::Newline => {
+                let eol = self
+                    .editor
+                    .document(self.document)
+                    .map(|d| match d.line_ending() {
+                        LineEnding::Crlf => "\r\n",
+                        _ => "\n",
+                    })
+                    .unwrap_or("\n");
+                self.dispatch_mutating(Command::Insert(eol.to_string()));
+            }
+            EditorAction::Backspace => self.dispatch_mutating(Command::DeleteBackward),
+            EditorAction::Delete => self.dispatch_mutating(Command::DeleteForward),
+            EditorAction::Undo => self.dispatch_mutating(Command::Undo),
+            EditorAction::Redo => self.dispatch_mutating(Command::Redo),
+            EditorAction::Move(movement) => {
+                let _ = self.editor.dispatch(self.view, Command::Move(movement));
+                self.status_message = None;
+                self.sync_caret_viewport();
+            }
+            EditorAction::SelectMove(movement) => {
+                self.extend_selection(movement);
+                self.status_message = None;
+                self.sync_caret_viewport();
+            }
+            EditorAction::ScrollUp(n) => {
+                self.viewport.top_line = self.viewport.top_line.saturating_sub(n);
+            }
+            EditorAction::ScrollDown(n) => {
+                let total = self.total_lines();
+                self.viewport.top_line = self.viewport.top_line.saturating_add(n);
+                self.viewport.clamp_scroll(total);
+            }
+            EditorAction::Resize { width, height } => {
+                let total = self.total_lines();
+                self.viewport.resize(width, height, total);
+                self.sync_caret_viewport();
+            }
+            EditorAction::Save => {
+                let _ = self.save(fs);
+            }
+            EditorAction::Quit => {
+                if self.is_dirty() {
+                    self.ui_mode = UiMode::ConfirmQuit {
+                        selected: QuitChoice::KeepEditing,
+                    };
+                } else {
+                    self.viewport.should_quit = true;
+                }
+            }
+            EditorAction::Escape
+            | EditorAction::PromptPrev
+            | EditorAction::PromptNext
+            | EditorAction::PromptConfirm
+            | EditorAction::PromptSave
+            | EditorAction::PromptKeepEditing
+            | EditorAction::PromptDiscard
+            | EditorAction::None => {}
+        }
+    }
+
+    fn save_and_maybe_quit(&mut self, fs: &mut dyn FileSystem) {
+        if self.save(fs).is_ok() && !self.is_dirty() {
+            self.ui_mode = UiMode::Normal;
+            self.viewport.should_quit = true;
+        } else {
+            // Keep editing surface active with dirty buffer intact and error visible.
+            self.ui_mode = UiMode::Normal;
+        }
+    }
+
+    fn dispatch_mutating(&mut self, command: Command) {
+        if self.viewport.readonly {
+            self.status_message = Some("Read-only: edits disabled".to_string());
+            return;
+        }
+        match self.editor.dispatch(self.view, command) {
+            Ok(_) => {
+                self.status_message = None;
+                self.sync_caret_viewport();
+            }
+            Err(EditorError::Edit(axon_core::EditError::NothingToUndo)) => {
+                self.status_message = Some("Nothing to undo".to_string());
+            }
+            Err(EditorError::Edit(axon_core::EditError::NothingToRedo)) => {
+                self.status_message = Some("Nothing to redo".to_string());
+            }
+            Err(err) => {
+                self.status_message =
+                    Some(sanitize_control_chars(&format!("Edit failed: {err:?}")));
+            }
+        }
+    }
+
+    fn extend_selection(&mut self, movement: Movement) {
+        let (anchor, new_head) = {
+            let (Ok(doc), Ok(view)) = (
+                self.editor.document(self.document),
+                self.editor.view(self.view),
+            ) else {
+                return;
+            };
+            let primary = view.selections.primary();
+            let (next_head, _pref) = axon_core::move_offset(
+                doc.buffer(),
+                primary.head,
+                movement,
+                view.preferred_col,
+                self.viewport.tab_width,
+            );
+            (primary.anchor, next_head)
+        };
+        let _ = self.editor.dispatch(
+            self.view,
+            Command::SetSelection(Selection::new(anchor, new_head)),
+        );
+    }
+
+    fn total_lines(&self) -> usize {
+        self.editor
+            .document(self.document)
+            .map(|d| d.buffer().len_lines())
+            .unwrap_or(0)
     }
 
     /// Build a [`ViewportFrame`] from a fresh [`ViewSnapshot`] of the editor.
@@ -179,18 +538,111 @@ impl DocumentSession {
         let snapshot = self
             .editor
             .view_snapshot(self.view, self.viewport.visible_line_range())?;
-        let is_dirty = self
-            .editor
-            .document(self.document)
-            .map(|doc| self.saved.is_dirty(doc))
-            .unwrap_or(false);
-        Ok(compose_frame(
-            &snapshot,
-            &self.viewport,
-            &self.saved.path,
-            is_dirty,
-        ))
+        let is_dirty = self.is_dirty();
+        let caret = self.caret_position();
+        let mut frame = compose_frame(&snapshot, &self.viewport, &self.saved.path, is_dirty);
+        frame.ui_mode = self.ui_mode;
+
+        if self.viewport.height >= 1 {
+            match self.ui_mode {
+                UiMode::ConfirmQuit { selected } => {
+                    frame.status = Some(format_quit_prompt(
+                        selected,
+                        usize::from(self.viewport.width),
+                    ));
+                }
+                UiMode::Normal => {
+                    if let Some(msg) = &self.status_message {
+                        let safe = sanitize_control_chars(msg);
+                        let (clipped, _, _) = expand_and_clip_line(
+                            &safe,
+                            0,
+                            usize::from(self.viewport.width),
+                            self.viewport.tab_width,
+                        );
+                        frame.status = Some(clipped);
+                    }
+                }
+            }
+        }
+
+        if self.ui_mode == UiMode::Normal {
+            let text_rows = self.viewport.text_rows();
+            let cols = usize::from(self.viewport.width);
+            if caret.line >= self.viewport.top_line
+                && caret.line < self.viewport.top_line.saturating_add(text_rows)
+                && caret.col >= self.viewport.left_col
+                && caret.col < self.viewport.left_col.saturating_add(cols)
+            {
+                let x = (caret.col - self.viewport.left_col) as u16;
+                let y = (caret.line - self.viewport.top_line) as u16;
+                frame.caret_screen = Some((x, y));
+            }
+        }
+
+        Ok(frame)
     }
+}
+
+/// Format an explicit, actionable save error with control bytes neutralized.
+pub fn format_save_error(err: &PersistenceError) -> String {
+    let raw = match err {
+        PersistenceError::Save(SaveError::Conflict(_)) => {
+            "Save conflict: file changed on disk — edits kept".to_string()
+        }
+        PersistenceError::Save(SaveError::PermissionDenied(msg)) => {
+            format!("Save failed (permission denied): {msg} — edits kept")
+        }
+        PersistenceError::Save(SaveError::SymlinkRejected) => {
+            "Save blocked (symlink target) — edits kept".to_string()
+        }
+        PersistenceError::Save(SaveError::ParentNotFound) => {
+            "Save failed (directory missing) — edits kept".to_string()
+        }
+        PersistenceError::Save(SaveError::IsDirectory) => {
+            "Save failed (path is a directory) — edits kept".to_string()
+        }
+        PersistenceError::Save(SaveError::TempWriteFailed(msg)) => {
+            format!("Save failed (temp write): {msg} — edits kept")
+        }
+        PersistenceError::Save(SaveError::RenameFailed(msg)) => {
+            format!("Save failed (replace): {msg} — edits kept")
+        }
+        PersistenceError::Save(SaveError::Io(msg)) => {
+            format!("Save failed (I/O): {msg} — edits kept")
+        }
+        other => format!("Save failed: {other:?} — edits kept"),
+    };
+    sanitize_control_chars(&raw)
+}
+
+/// Format the dirty-quit confirmation prompt with explicit text markers for
+/// the selected action (never relying on color alone).
+pub fn format_quit_prompt(selected: QuitChoice, max_cols: usize) -> String {
+    let s = if selected == QuitChoice::Save {
+        "[>Save<]"
+    } else {
+        "[S]ave"
+    };
+    let k = if selected == QuitChoice::KeepEditing {
+        "[>Keep editing<]"
+    } else {
+        "[K]eep editing"
+    };
+    let d = if selected == QuitChoice::Discard {
+        "[>Discard<]"
+    } else {
+        "[D]iscard"
+    };
+    let full = format!("Unsaved: {s} {k} {d} (Esc cancel)");
+    let compact = format!("{s} {k} {d}");
+    let candidate = if full.width() <= max_cols {
+        full
+    } else {
+        compact
+    };
+    let (clipped, _, _) = expand_and_clip_line(&candidate, 0, max_cols, DEFAULT_TAB_WIDTH);
+    clipped
 }
 
 /// Compose a structured [`ViewportFrame`] from a core [`ViewSnapshot`].
@@ -236,7 +688,9 @@ pub fn compose_frame(
         width: viewport.width,
         height: viewport.height,
         rows,
+        caret_screen: None,
         status,
+        ui_mode: UiMode::Normal,
     }
 }
 
@@ -258,7 +712,7 @@ pub fn format_status(
     let dirty = if is_dirty { "*" } else { "" };
     let hint = quit_hint(viewport.readonly);
     let line_1 = snapshot.line_range.start.saturating_add(1);
-    let safe_label = sanitize_grapheme(label);
+    let safe_label = sanitize_control_chars(label);
     format!(
         "{safe_label}{dirty}{ro} | r{} | L{line_1} | {eol}{bom} | {hint}",
         snapshot.revision.get()
@@ -266,7 +720,7 @@ pub fn format_status(
 }
 
 /// Format the status bar to fit within `max_cols` display cells, prioritizing
-/// explicit state (`*`, `[RO]`) and the visible quit shortcut over secondary
+/// explicit state (`*`, `[RO]`) and the visible shortcuts over secondary
 /// metadata and long leading directory segments.
 ///
 /// Raw C0/DEL control bytes in `label` are neutralized to `\u{fffd}`.
@@ -281,7 +735,7 @@ pub fn format_status_for_width(
         return String::new();
     }
 
-    let safe_label = sanitize_grapheme(label);
+    let safe_label = sanitize_control_chars(label);
     let eol = match snapshot.line_ending {
         LineEnding::None => "NONE",
         LineEnding::Lf => "LF",
@@ -302,7 +756,6 @@ pub fn format_status_for_width(
         format!("{dirty}{ro} | {hint}"),
     ];
 
-    // Prefer keeping at least the basename/tail of the filename when a suffix fits with room.
     let label_width = safe_label.width();
     for suffix in &suffixes {
         let suffix_width = suffix.width();
@@ -322,7 +775,6 @@ pub fn format_status_for_width(
         }
     }
 
-    // Narrow fallback: prioritize mode + quit hint before clipping safely.
     let minimal = suffixes.last().map(String::as_str).unwrap_or(hint);
     let trimmed = minimal.trim_start();
     let (clipped, _, _) = expand_and_clip_line(trimmed, 0, max_cols, viewport.tab_width);
@@ -333,7 +785,7 @@ fn quit_hint(readonly: bool) -> &'static str {
     if readonly {
         "q/Ctrl+Q quit"
     } else {
-        "Ctrl+Q quit"
+        "Ctrl+S save | Ctrl+Q quit"
     }
 }
 
@@ -348,7 +800,7 @@ fn truncate_left_graphemes(text: &str, max_cols: usize) -> String {
         return "\u{2026}".to_string();
     }
 
-    let budget = max_cols - 1; // Reserve 1 column for leading ellipsis.
+    let budget = max_cols - 1;
     let mut kept = Vec::new();
     let mut used = 0usize;
     for g in text.graphemes(true).rev() {
@@ -408,7 +860,7 @@ pub fn expand_and_clip_line(
             continue;
         }
 
-        let sanitized = sanitize_grapheme(grapheme);
+        let sanitized = sanitize_control_chars(grapheme);
         let w = sanitized.width();
         let next_col = col.saturating_add(w);
 
@@ -422,8 +874,6 @@ pub fn expand_and_clip_line(
         if next_col <= start_col {
             truncated_left = true;
         } else if col < start_col && next_col > start_col {
-            // Wide grapheme straddles the left viewport edge; pad with spaces
-            // instead of splitting the cell.
             truncated_left = true;
             let visible_end = next_col.min(end_col);
             for _ in start_col..visible_end {
@@ -432,11 +882,7 @@ pub fn expand_and_clip_line(
             if next_col > end_col {
                 truncated_right = true;
             }
-        } else if col >= end_col {
-            truncated_right = true;
-            break;
-        } else if next_col > end_col {
-            // Wide grapheme does not fit before the right edge.
+        } else if col >= end_col || next_col > end_col {
             truncated_right = true;
             break;
         } else {
@@ -449,19 +895,22 @@ pub fn expand_and_clip_line(
     (out, truncated_left, truncated_right)
 }
 
-fn sanitize_grapheme(grapheme: &str) -> String {
+/// Replace all C0/DEL/C1 control characters (except `\t`) with `\u{fffd}` so
+/// untrusted paths, file contents, or OS error messages cannot inject terminal
+/// escape sequences.
+pub fn sanitize_control_chars(text: &str) -> String {
     let mut needs_replace = false;
-    for ch in grapheme.chars() {
+    for ch in text.chars() {
         if ch.is_control() && ch != '\t' {
             needs_replace = true;
             break;
         }
     }
     if !needs_replace {
-        return grapheme.to_string();
+        return text.to_string();
     }
-    let mut out = String::with_capacity(grapheme.len());
-    for ch in grapheme.chars() {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
         if ch.is_control() && ch != '\t' {
             out.push('\u{fffd}');
         } else {
@@ -474,7 +923,6 @@ fn sanitize_grapheme(grapheme: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axon_core::Command;
     use axon_platform::memory::MemoryFileSystem;
 
     #[test]
@@ -504,14 +952,12 @@ mod tests {
         assert!(!left);
         assert!(!right);
 
-        // Zero tab width does not panic.
         let (zero_tab, _, _) = expand_and_clip_line("a\tb", 0, 10, 0);
         assert_eq!(zero_tab, "ab");
     }
 
     #[test]
     fn wide_glyph_never_splits_across_left_or_right_edge() {
-        // "界" occupies columns [1, 3).
         let (right_clip, left, right) = expand_and_clip_line("a界b", 0, 2, 4);
         assert_eq!(right_clip, "a");
         assert!(!left);
@@ -534,7 +980,6 @@ mod tests {
     fn resize_and_scroll_clamp_cleanly() {
         let mut vp = Viewport::new(40, 5, true);
         vp.apply_input(InputEvent::ScrollDown(100), 10);
-        // 5 rows -> 4 text rows -> max top_line is 6.
         assert_eq!(vp.top_line, 6);
         vp.apply_input(
             InputEvent::Resize {
@@ -549,34 +994,152 @@ mod tests {
     }
 
     #[test]
-    fn frame_reads_authoritative_editor_without_duplicate_buffer() {
+    fn edit_undo_redo_readonly_save_conflict_and_dirty_quit() {
         let mut fs = MemoryFileSystem::new();
-        fs.seed_file("demo.txt", b"\xef\xbb\xbfline1\r\nline2\r\n".to_vec());
+        fs.seed_file("note.txt", "\u{feff}ab\r\ncd\r\n".as_bytes().to_vec());
+
+        // Read-only rejects mutations and save without changing buffer.
+        let mut ro = DocumentSession::open_from_fs(
+            &fs,
+            "note.txt",
+            None,
+            HistoryLimits::default(),
+            80,
+            5,
+            true,
+        )
+        .expect("open ro");
+        ro.apply_action(EditorAction::Insert("X".to_string()), &mut fs);
+        assert!(!ro.is_dirty());
+        assert!(ro
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Read-only"));
+        ro.apply_action(EditorAction::Save, &mut fs);
+        assert!(ro
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Read-only"));
+
+        // Editable session: insert, undo, redo, dirty quit cancel/discard/save.
+        let mut ed = DocumentSession::open_from_fs(
+            &fs,
+            "note.txt",
+            None,
+            HistoryLimits::default(),
+            80,
+            5,
+            false,
+        )
+        .expect("open rw");
+        ed.apply_action(EditorAction::Move(Movement::LineEnd), &mut fs);
+        ed.apply_action(EditorAction::Insert("!".to_string()), &mut fs);
+        assert!(ed.is_dirty());
+        assert_eq!(
+            ed.editor.document(ed.document).expect("doc").text(),
+            "\u{feff}ab!\r\ncd\r\n"
+        );
+        ed.apply_action(EditorAction::Undo, &mut fs);
+        assert_eq!(
+            ed.editor.document(ed.document).expect("doc").text(),
+            "\u{feff}ab\r\ncd\r\n"
+        );
+        ed.apply_action(EditorAction::Redo, &mut fs);
+        assert_eq!(
+            ed.editor.document(ed.document).expect("doc").text(),
+            "\u{feff}ab!\r\ncd\r\n"
+        );
+
+        // Dirty quit enters ConfirmQuit defaulting safely to KeepEditing.
+        ed.apply_action(EditorAction::Quit, &mut fs);
+        assert_eq!(
+            ed.ui_mode,
+            UiMode::ConfirmQuit {
+                selected: QuitChoice::KeepEditing
+            }
+        );
+        // Typing while modal is open does NOT mutate buffer.
+        ed.apply_action(EditorAction::Insert("Z".to_string()), &mut fs);
+        assert_eq!(
+            ed.editor.document(ed.document).expect("doc").text(),
+            "\u{feff}ab!\r\ncd\r\n"
+        );
+        // Escape cancels back to Normal keeping edits intact.
+        ed.apply_action(EditorAction::Escape, &mut fs);
+        assert_eq!(ed.ui_mode, UiMode::Normal);
+        assert!(!ed.viewport.should_quit);
+        assert!(ed.is_dirty());
+
+        // Simulate external change on disk: save fails with Conflict, keeping edits!
+        fs.seed_file("note.txt", b"external edit\r\n".to_vec());
+        ed.apply_action(EditorAction::Quit, &mut fs);
+        ed.apply_action(EditorAction::PromptSave, &mut fs);
+        assert!(!ed.viewport.should_quit);
+        assert!(ed.is_dirty());
+        assert_eq!(
+            ed.editor.document(ed.document).expect("doc").text(),
+            "\u{feff}ab!\r\ncd\r\n"
+        );
+        assert!(ed
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("conflict"));
+
+        // Restore matching disk content: save succeeds preserving BOM + CRLF!
+        fs.seed_file("note.txt", "\u{feff}ab\r\ncd\r\n".as_bytes().to_vec());
+        ed.apply_action(EditorAction::Quit, &mut fs);
+        ed.apply_action(EditorAction::PromptSave, &mut fs);
+        assert!(ed.viewport.should_quit);
+        assert!(!ed.is_dirty());
+        assert_eq!(
+            fs.load("note.txt", None).expect("reload").decoded.text,
+            "\u{feff}ab!\r\ncd\r\n"
+        );
+    }
+
+    #[test]
+    fn caret_viewport_follows_navigation_and_resize() {
+        let mut fs = MemoryFileSystem::new();
+        let content = (0..30)
+            .map(|i| format!("line-{i:02}-abcdefghijkl\n"))
+            .collect::<String>();
+        fs.seed_file("tall.txt", content.into_bytes());
 
         let mut session = DocumentSession::open_from_fs(
             &fs,
-            "demo.txt",
+            "tall.txt",
             None,
             HistoryLimits::default(),
-            60,
-            4,
+            12,
+            5, // 4 text rows
             false,
         )
-        .expect("open from fs");
+        .expect("open");
 
-        let f1 = session.frame().expect("frame 1");
-        assert_eq!(f1.rows.len(), 3);
-        assert!(f1.rows[0].text.contains("line1"));
-        assert!(f1.status.as_deref().unwrap_or("").contains("CRLF BOM"));
-        assert!(!f1.status.as_deref().unwrap_or("").contains('*'));
+        session.apply_action(EditorAction::Move(Movement::DocEnd), &mut fs);
+        let caret = session.caret_position();
+        assert_eq!(caret.line, 30);
+        assert!(session.viewport.top_line <= caret.line);
+        assert!(caret.line < session.viewport.top_line + session.viewport.text_rows());
 
-        session
-            .editor
-            .dispatch(session.view, Command::Insert("!".to_string()))
-            .expect("insert");
-        let f2 = session.frame().expect("frame 2");
-        assert_eq!(f2.rows[0].text, "!\u{feff}line1");
-        assert!(f2.status.as_deref().unwrap_or("").contains('*'));
+        session.apply_action(EditorAction::Move(Movement::DocStart), &mut fs);
+        assert_eq!(session.viewport.top_line, 0);
+        assert_eq!(session.viewport.left_col, 0);
+
+        session.apply_action(EditorAction::Move(Movement::LineEnd), &mut fs);
+        assert!(session.viewport.left_col > 0);
+        session.apply_action(
+            EditorAction::Resize {
+                width: 80,
+                height: 40,
+            },
+            &mut fs,
+        );
+        let f = session.frame().expect("frame");
+        assert!(f.caret_screen.is_some());
     }
 
     #[test]
@@ -604,7 +1167,6 @@ mod tests {
             );
         }
 
-        // Extremely narrow terminal still never overflows or leaks controls.
         let vp_tiny = Viewport::new(10, 2, true);
         let tiny = format_status_for_width(long_path, &snap, &vp_tiny, false, 10);
         assert!(tiny.width() <= 10, "tiny={tiny:?}");

@@ -1,26 +1,25 @@
 //! Real Ratatui viewport rendering, Crossterm terminal session guard, and
-//! minimal M2.1 read-only event loop (issue #7).
+//! M2.1 interactive editor/viewer event loop (issue #8).
 //!
 //! Renders structured [`ViewportFrame`] data composed directly from
 //! `axon_core::Editor` / `axon_core::ViewSnapshot` with no duplicate
-//! authoritative buffer. Follows `docs/ux-guidelines.md` (TasteKit):
-//! - Minimal hierarchy: document viewport + single status bar, no clutter.
-//! - Semantic style roles rather than hardcoded ornamental styling.
-//! - Explicit state labels (`*`, `[RO]`, EOL, `BOM`) and visible `Ctrl+Q quit`.
-//! - Topmost surface owns `Escape`; single-letter `q` quit is scoped strictly
-//!   to read-only mode so typing is never accidentally intercepted.
+//! authoritative buffer. Follows `docs/ux-guidelines.md` (TasteKit).
 
 use crate::guard::{TerminalGuard, TerminalSession};
-use crate::viewport::{DocumentSession, InputEvent, ViewportFrame};
+use crate::viewport::{DocumentSession, EditorAction, UiMode, ViewportFrame};
+use axon_core::Movement;
+use axon_platform::FileSystem;
 use crossterm::cursor::{Hide, Show};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, size as terminal_size, EnterAlternateScreen,
     LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
@@ -28,13 +27,14 @@ use ratatui::{Frame, Terminal};
 use std::io::{self, Write};
 use std::time::Duration;
 
-/// Semantic style roles for the minimal M2.1 terminal viewport.
+/// Semantic style roles for the M2.1 terminal editor/viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     pub surface: Style,
     pub text: Style,
     pub empty_hint: Style,
     pub status_bar: Style,
+    pub prompt_bar: Style,
 }
 
 impl Default for Theme {
@@ -47,14 +47,19 @@ impl Default for Theme {
                 .fg(Color::Black)
                 .bg(Color::Gray)
                 .add_modifier(Modifier::BOLD),
+            prompt_bar: Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
         }
     }
 }
 
 /// Render a composed [`ViewportFrame`] into a real Ratatui [`Frame`].
 ///
-/// Handles `0×0`, `1×1`, `80×1`, and larger terminals cleanly without panic or
-/// underflow.
+/// Positions the hardware cursor at `view.caret_screen` when on the normal
+/// editor surface, and switches the bottom bar to the semantic prompt style
+/// while [`UiMode::ConfirmQuit`] is topmost.
 pub fn render_frame(frame: &mut Frame<'_>, view: &ViewportFrame, theme: &Theme) {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
@@ -82,10 +87,20 @@ pub fn render_frame(frame: &mut Frame<'_>, view: &ViewportFrame, theme: &Theme) 
             })
             .collect();
         frame.render_widget(Paragraph::new(lines).style(theme.surface), area);
+
+        if let Some((cx, cy)) = view.caret_screen {
+            if cx < area.width && cy < area.height {
+                frame.set_cursor_position(Position::new(area.x + cx, area.y + cy));
+            }
+        }
     }
 
     if let (Some(area), Some(status)) = (status_area, view.status.as_deref()) {
-        render_status_bar(frame, area, status, theme.status_bar);
+        let style = match view.ui_mode {
+            UiMode::ConfirmQuit { .. } => theme.prompt_bar,
+            UiMode::Normal => theme.status_bar,
+        };
+        render_status_bar(frame, area, status, style);
     }
 }
 
@@ -94,29 +109,75 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, text: &str, style: Style
     frame.render_widget(widget, area);
 }
 
-/// Translate a Crossterm [`Event`] into a minimal M2.1 [`InputEvent`].
-///
-/// Single-letter `q` only triggers quit when `readonly` is `true`, keeping
-/// editable surfaces free from accidental shortcut interception. `Escape` is a
-/// no-op on the bare viewport (topmost active surface owns `Escape`).
-pub fn map_crossterm_event(ev: Event, readonly: bool, page_rows: usize) -> InputEvent {
+/// Translate a Crossterm [`Event`] into a semantic [`EditorAction`], honoring
+/// modal focus (`ConfirmQuit` topmost) and read-only single-letter scoping.
+pub fn map_crossterm_event(
+    ev: Event,
+    ui_mode: UiMode,
+    readonly: bool,
+    page_rows: usize,
+) -> EditorAction {
     match ev {
-        Event::Resize(width, height) => InputEvent::Resize { width, height },
-        Event::Key(key) if key.kind != KeyEventKind::Release => {
-            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-            match key.code {
-                KeyCode::Char('q') if ctrl => InputEvent::Quit,
-                KeyCode::Char('c') if ctrl => InputEvent::Quit,
-                KeyCode::Char('q') if readonly && key.modifiers.is_empty() => InputEvent::Quit,
-                KeyCode::Up => InputEvent::ScrollUp(1),
-                KeyCode::Down => InputEvent::ScrollDown(1),
-                KeyCode::PageUp => InputEvent::ScrollUp(page_rows.max(1)),
-                KeyCode::PageDown => InputEvent::ScrollDown(page_rows.max(1)),
-                KeyCode::Esc => InputEvent::None,
-                _ => InputEvent::None,
+        Event::Resize(width, height) => EditorAction::Resize { width, height },
+        Event::Paste(text) => {
+            if matches!(ui_mode, UiMode::ConfirmQuit { .. }) {
+                EditorAction::None
+            } else {
+                EditorAction::Paste(text)
             }
         }
-        _ => InputEvent::None,
+        Event::Key(key) if key.kind != KeyEventKind::Release => {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            let alt = key.modifiers.contains(KeyModifiers::ALT);
+            let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+            if matches!(ui_mode, UiMode::ConfirmQuit { .. }) {
+                return match key.code {
+                    KeyCode::Esc => EditorAction::PromptKeepEditing,
+                    KeyCode::Char('c') if ctrl => EditorAction::PromptKeepEditing,
+                    KeyCode::Left | KeyCode::BackTab => EditorAction::PromptPrev,
+                    KeyCode::Right | KeyCode::Tab => EditorAction::PromptNext,
+                    KeyCode::Enter => EditorAction::PromptConfirm,
+                    KeyCode::Char('s' | 'S') if !ctrl && !alt => EditorAction::PromptSave,
+                    KeyCode::Char('k' | 'K') if !ctrl && !alt => EditorAction::PromptKeepEditing,
+                    KeyCode::Char('d' | 'D') if !ctrl && !alt => EditorAction::PromptDiscard,
+                    _ => EditorAction::None,
+                };
+            }
+
+            match key.code {
+                KeyCode::Char('s') if ctrl && !alt => EditorAction::Save,
+                KeyCode::Char('q') if ctrl && !alt => EditorAction::Quit,
+                KeyCode::Char('c') if ctrl && !alt => EditorAction::Quit,
+                KeyCode::Char('z') if ctrl && !alt => EditorAction::Undo,
+                KeyCode::Char('y') if ctrl && !alt => EditorAction::Redo,
+                KeyCode::Char('q') if readonly && key.modifiers.is_empty() => EditorAction::Quit,
+                KeyCode::Char(ch) if !ctrl && !alt => EditorAction::Insert(ch.to_string()),
+                KeyCode::Enter => EditorAction::Newline,
+                KeyCode::Tab => EditorAction::Insert("\t".to_string()),
+                KeyCode::Backspace => EditorAction::Backspace,
+                KeyCode::Delete => EditorAction::Delete,
+                KeyCode::Left => move_or_select(Movement::Left, shift),
+                KeyCode::Right => move_or_select(Movement::Right, shift),
+                KeyCode::Up => move_or_select(Movement::Up, shift),
+                KeyCode::Down => move_or_select(Movement::Down, shift),
+                KeyCode::Home => move_or_select(Movement::LineStart, shift),
+                KeyCode::End => move_or_select(Movement::LineEnd, shift),
+                KeyCode::PageUp => EditorAction::ScrollUp(page_rows.max(1)),
+                KeyCode::PageDown => EditorAction::ScrollDown(page_rows.max(1)),
+                KeyCode::Esc => EditorAction::Escape,
+                _ => EditorAction::None,
+            }
+        }
+        _ => EditorAction::None,
+    }
+}
+
+fn move_or_select(movement: Movement, shift: bool) -> EditorAction {
+    if shift {
+        EditorAction::SelectMove(movement)
+    } else {
+        EditorAction::Move(movement)
     }
 }
 
@@ -152,6 +213,14 @@ impl<W: Write> TerminalSession for CrosstermSession<W> {
         execute!(self.out, LeaveAlternateScreen)
     }
 
+    fn enable_bracketed_paste(&mut self) -> io::Result<()> {
+        execute!(self.out, EnableBracketedPaste)
+    }
+
+    fn disable_bracketed_paste(&mut self) -> io::Result<()> {
+        execute!(self.out, DisableBracketedPaste)
+    }
+
     fn hide_cursor(&mut self) -> io::Result<()> {
         execute!(self.out, Hide)
     }
@@ -161,12 +230,10 @@ impl<W: Write> TerminalSession for CrosstermSession<W> {
     }
 }
 
-/// Enter the alternate screen + raw mode via [`TerminalGuard`], render the
-/// document in a real Ratatui [`Terminal`], and loop until quit.
-///
-/// Always restores raw mode, alternate screen, and cursor visibility on exit,
-/// I/O error, or panic unwind.
-pub fn run_viewer(session: &mut DocumentSession) -> io::Result<()> {
+/// Enter raw mode, alternate screen, and bracketed paste via [`TerminalGuard`],
+/// run the Ratatui [`Terminal`] loop against `session` and `fs`, and always
+/// restore terminal modes on normal exit, I/O error, or panic unwind.
+pub fn run_viewer(session: &mut DocumentSession, fs: &mut dyn FileSystem) -> io::Result<()> {
     let (width, height) = terminal_size()?;
     let total_lines = session
         .editor
@@ -174,16 +241,18 @@ pub fn run_viewer(session: &mut DocumentSession) -> io::Result<()> {
         .map(|d| d.buffer().len_lines())
         .unwrap_or(0);
     session.viewport.resize(width, height, total_lines);
+    session.sync_caret_viewport();
 
     let guard =
         TerminalGuard::enter(CrosstermSession::new(io::stdout())).map_err(|(err, _session)| err)?;
     let theme = Theme::default();
 
-    run_loop(session, guard, &theme)
+    run_loop(session, fs, guard, &theme)
 }
 
 fn run_loop(
     session: &mut DocumentSession,
+    fs: &mut dyn FileSystem,
     mut guard: TerminalGuard<CrosstermSession<io::Stdout>>,
     theme: &Theme,
 ) -> io::Result<()> {
@@ -197,18 +266,16 @@ fn run_loop(
 
         if event::poll(Duration::from_millis(250))? {
             let ev = event::read()?;
-            let total_lines = session
-                .editor
-                .document(session.document)
-                .map(|d| d.buffer().len_lines())
-                .unwrap_or(0);
-            let mapped =
-                map_crossterm_event(ev, session.viewport.readonly, session.viewport.text_rows());
-            session.viewport.apply_input(mapped, total_lines);
+            let action = map_crossterm_event(
+                ev,
+                session.ui_mode,
+                session.viewport.readonly,
+                session.viewport.text_rows(),
+            );
+            session.apply_action(action, fs);
         }
     }
 
-    // Explicitly restore terminal modes and report any restoration error.
     drop(terminal);
     if let Err(errs) = guard.restore() {
         if let Some(first) = errs.into_iter().next() {
@@ -221,7 +288,8 @@ fn run_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axon_core::{Command, HistoryLimits};
+    use crate::viewport::QuitChoice;
+    use axon_core::HistoryLimits;
     use axon_platform::memory::MemoryFileSystem;
     use crossterm::event::KeyEvent;
     use ratatui::backend::TestBackend;
@@ -235,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn test_backend_renders_document_and_status_with_labels() {
+    fn test_backend_renders_document_caret_and_status_labels() {
         let mut fs = MemoryFileSystem::new();
         fs.seed_file(
             "notes.txt",
@@ -243,7 +311,7 @@ mod tests {
                 .as_bytes()
                 .to_vec(),
         );
-        let mut session = DocumentSession::open_from_fs(
+        let session = DocumentSession::open_from_fs(
             &fs,
             "notes.txt",
             None,
@@ -278,18 +346,113 @@ mod tests {
         assert!(status.contains("[RO]"), "status={status:?}");
         assert!(status.contains("CRLF BOM"), "status={status:?}");
         assert!(status.contains("q/Ctrl+Q quit"), "status={status:?}");
+    }
 
-        // Dirty indicator updates immediately from authoritative Editor state.
-        session
-            .editor
-            .dispatch(session.view, Command::Insert("!".to_string()))
-            .expect("insert");
-        let frame_data2 = session.frame().expect("frame2");
-        terminal
-            .draw(|f| render_frame(f, &frame_data2, &theme))
-            .expect("draw2");
-        let status2 = buffer_row_text(terminal.backend().buffer(), 4);
-        assert!(status2.contains("notes.txt*"), "status2={status2:?}");
+    #[test]
+    fn test_backend_renders_dirty_quit_prompt_and_editable_hints() {
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file("edit.txt", b"hi\n".to_vec());
+        let mut session = DocumentSession::open_from_fs(
+            &fs,
+            "edit.txt",
+            None,
+            HistoryLimits::default(),
+            60,
+            4,
+            false,
+        )
+        .expect("open");
+
+        let backend = TestBackend::new(60, 4);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let theme = Theme::default();
+
+        // Typing 'q' in edit mode inserts 'q', never quits!
+        let act = map_crossterm_event(
+            Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+            session.ui_mode,
+            session.viewport.readonly,
+            session.viewport.text_rows(),
+        );
+        session.apply_action(act, &mut fs);
+        assert!(!session.viewport.should_quit);
+        assert!(session.is_dirty());
+
+        let f1 = session.frame().expect("f1");
+        terminal.draw(|f| render_frame(f, &f1, &theme)).expect("d1");
+        let status = buffer_row_text(terminal.backend().buffer(), 3);
+        assert!(status.contains("edit.txt*"), "status={status:?}");
+        assert!(
+            status.contains("Ctrl+S save | Ctrl+Q quit"),
+            "status={status:?}"
+        );
+
+        // Request quit while dirty -> ConfirmQuit modal bar rendered.
+        session.apply_action(EditorAction::Quit, &mut fs);
+        let f2 = session.frame().expect("f2");
+        terminal.draw(|f| render_frame(f, &f2, &theme)).expect("d2");
+        let prompt = buffer_row_text(terminal.backend().buffer(), 3);
+        assert!(prompt.contains("[>Keep editing<]"), "prompt={prompt:?}");
+        assert!(prompt.contains("[S]ave"), "prompt={prompt:?}");
+        assert!(prompt.contains("[D]iscard"), "prompt={prompt:?}");
+    }
+
+    #[test]
+    fn key_mapping_respects_modal_layering_and_readonly_scoping() {
+        // Read-only single-letter 'q' quits; editable 'q' inserts 'q'.
+        let q_plain = Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert_eq!(
+            map_crossterm_event(q_plain.clone(), UiMode::Normal, true, 10),
+            EditorAction::Quit
+        );
+        assert_eq!(
+            map_crossterm_event(q_plain, UiMode::Normal, false, 10),
+            EditorAction::Insert("q".to_string())
+        );
+
+        // Ctrl+S / Ctrl+Z / Ctrl+Y / Ctrl+Q / Paste.
+        assert_eq!(
+            map_crossterm_event(
+                Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+                UiMode::Normal,
+                false,
+                10
+            ),
+            EditorAction::Save
+        );
+        assert_eq!(
+            map_crossterm_event(Event::Paste("abc".to_string()), UiMode::Normal, false, 10),
+            EditorAction::Paste("abc".to_string())
+        );
+
+        // Topmost ConfirmQuit intercepts Escape/S/D and ignores Paste.
+        let modal = UiMode::ConfirmQuit {
+            selected: QuitChoice::KeepEditing,
+        };
+        assert_eq!(
+            map_crossterm_event(
+                Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                modal,
+                false,
+                10
+            ),
+            EditorAction::PromptKeepEditing
+        );
+        assert_eq!(
+            map_crossterm_event(Event::Paste("ignored".to_string()), modal, false, 10),
+            EditorAction::None
+        );
+
+        // Release events are ignored.
+        let release_q = Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('q'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Release,
+        ));
+        assert_eq!(
+            map_crossterm_event(release_q, UiMode::Normal, true, 10),
+            EditorAction::None
+        );
     }
 
     #[test]
@@ -318,36 +481,5 @@ mod tests {
             assert_eq!(terminal.backend().buffer().area.width, w);
             assert_eq!(terminal.backend().buffer().area.height, h);
         }
-    }
-
-    #[test]
-    fn key_mapping_scopes_single_letter_quit_to_readonly() {
-        let q_plain = Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
-        assert_eq!(
-            map_crossterm_event(q_plain.clone(), true, 10),
-            InputEvent::Quit
-        );
-        assert_eq!(map_crossterm_event(q_plain, false, 10), InputEvent::None);
-
-        let ctrl_q = Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
-        assert_eq!(map_crossterm_event(ctrl_q, false, 10), InputEvent::Quit);
-
-        let release_q = Event::Key(KeyEvent::new_with_kind(
-            KeyCode::Char('q'),
-            KeyModifiers::CONTROL,
-            KeyEventKind::Release,
-        ));
-        assert_eq!(map_crossterm_event(release_q, true, 10), InputEvent::None);
-
-        let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert_eq!(map_crossterm_event(esc, true, 10), InputEvent::None);
-
-        assert_eq!(
-            map_crossterm_event(Event::Resize(120, 40), true, 10),
-            InputEvent::Resize {
-                width: 120,
-                height: 40,
-            }
-        );
     }
 }

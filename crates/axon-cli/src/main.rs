@@ -1,22 +1,22 @@
-//! Minimal `axon` CLI entrypoint opening a document in a read-only Ratatui
-//! viewport (issue #7 / M2.1).
+//! `axon` CLI entrypoint opening a document in the Ratatui editor/viewer
+//! (issue #8 / M2.1).
 //!
 //! Argument parsing and document loading happen strictly before entering raw
-//! mode or alternate screen so open errors print actionable diagnostics without
-//! corrupting the user's terminal.
+//! mode or alternate screen so open errors print actionable, control-sanitized
+//! diagnostics without corrupting the user's terminal.
 
 use axon_cli::args::{parse_args, CliAction, USAGE};
 use axon_core::{HistoryLimits, PersistenceError};
 use axon_platform::native::NativeFileSystem;
 use axon_platform::LoadError;
-use axon_tui::{run_viewer, DocumentSession};
+use axon_tui::{run_viewer, sanitize_control_chars, DocumentSession};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let action = match parse_args(std::env::args_os().skip(1)) {
         Ok(action) => action,
         Err(err) => {
-            eprintln!("axon: {err}");
+            eprintln!("axon: {}", sanitize_control_chars(&err.to_string()));
             return ExitCode::from(2);
         }
     };
@@ -34,12 +34,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn open_and_run(path: &str, _requested_readonly: bool) -> ExitCode {
-    let fs = NativeFileSystem::new();
-    // M2.1 (#7) is a read-only viewer (no editing/save yet), so always display
-    // explicit `[RO]` mode and allow `q`/`Ctrl+Q` quit. `_requested_readonly`
-    // is preserved in `axon_cli::args` for M2.2 (#8) editing mode.
-    let effective_readonly = true;
+fn open_and_run(path: &str, requested_readonly: bool) -> ExitCode {
+    let mut fs = NativeFileSystem::new();
     let mut session = match DocumentSession::open_from_fs(
         &fs,
         path,
@@ -47,17 +43,22 @@ fn open_and_run(path: &str, _requested_readonly: bool) -> ExitCode {
         HistoryLimits::default(),
         80,
         24,
-        effective_readonly,
+        requested_readonly,
     ) {
         Ok(session) => session,
         Err(err) => {
-            eprintln!("axon: failed to open '{path}': {}", format_open_error(&err));
+            let safe_path = sanitize_control_chars(path);
+            let safe_err = sanitize_control_chars(&format_open_error(&err));
+            eprintln!("axon: failed to open '{safe_path}': {safe_err}");
             return ExitCode::FAILURE;
         }
     };
 
-    if let Err(err) = run_viewer(&mut session) {
-        eprintln!("axon: terminal error: {err}");
+    if let Err(err) = run_viewer(&mut session, &mut fs) {
+        eprintln!(
+            "axon: terminal error: {}",
+            sanitize_control_chars(&err.to_string())
+        );
         return ExitCode::FAILURE;
     }
 
