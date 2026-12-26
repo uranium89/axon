@@ -609,8 +609,8 @@ fn history_budget_enforces_byte_and_group_limits() {
 #[test]
 fn chunked_search_handles_long_queries_and_exact_chunk_edges() {
     // 1) Build a multi-chunk rope (> 8 KiB) with an embedded query longer than a single chunk (> 1,500 bytes).
-    let mut long_needle = String::with_capacity(1_800);
-    for i in 0..100 {
+    let mut long_needle = String::with_capacity(2_000);
+    for i in 0..140 {
         if i % 2 == 0 {
             long_needle.push_str("AxOn_🦀_LONG_");
         } else {
