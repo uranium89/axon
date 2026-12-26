@@ -258,10 +258,13 @@ fn randomized_edits_undo_redo_match_string_oracle() {
                 Ok(()) => {
                     expected_rev += 1;
                     assert_eq!(res, Ok(Revision::new(expected_rev)));
+                    let is_noop = range.start == range.end && insert.is_empty();
                     oracle.replace_range(range, insert);
-                    history.truncate(cursor + 1);
-                    history.push(oracle.clone());
-                    cursor += 1;
+                    if !is_noop {
+                        history.truncate(cursor + 1);
+                        history.push(oracle.clone());
+                        cursor += 1;
+                    }
                 }
                 Err(e) => {
                     assert_eq!(res, Err(EditError::InvalidRange(e)));
