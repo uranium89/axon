@@ -39,6 +39,6 @@ Recorded on **2026-12-26** from branch `antigravity/15-startup-shaping-baseline`
 ## Follow-up gaps for #15 / later milestones
 
 1. Measure disk-cold startup separately. See the [Linux PTY first-frame results](m0-tui-startup.md) for fresh processes with uncontrolled page cache.
-2. Replace the spike's scalar-level width table with audited `unicode-segmentation` + `unicode-width` (or equivalent) once dependency approvals allow pinning crates.
+2. Preserve the scalar estimate as a historical comparison. The production buffer and TUI now use `unicode-segmentation` 1.14.0 and `unicode-width` 0.2.3 for graphemes and terminal cells.
 3. Measure real **glyph shaping** (HarfBuzz / CoreText / DirectWrite) on a GPU-capable host when GPUI desktop (#2 / M3) is evaluated.
-4. Re-run on pinned `rustc 1.85.1`, macOS, and Windows in CI or dedicated benchmark hardware.
+4. Use the repository toolchain pin (`1.101.0` after #46) for future runs. Record macOS and Windows results separately when suitable hosts and harnesses are available.
