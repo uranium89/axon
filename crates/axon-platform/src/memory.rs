@@ -441,6 +441,7 @@ mod tests {
             doc_key: "doc-1".into(),
             target_path: "/work/a.rs".into(),
             base_hash: Some(ContentHash::compute(b"base")),
+            base_len: Some(4),
             bytes: b"\xef\xbb\xbfdraft\r\n".to_vec(),
             created_at_ms: 42,
         };

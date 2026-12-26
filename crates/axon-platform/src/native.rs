@@ -24,6 +24,7 @@ use crate::{
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const JOURNAL_MAGIC: &[u8; 8] = b"AXONREC1";
+const JOURNAL_MAGIC_V2: &[u8; 8] = b"AXONREC2";
 
 /// Native system clock returning milliseconds since the Unix epoch.
 #[derive(Debug, Default, Clone, Copy)]
@@ -281,9 +282,20 @@ fn encode_recovery_entry(entry: &RecoveryEntry) -> Result<Vec<u8>, RecoveryError
 
     let payload_hash = ContentHash::compute(&entry.bytes);
     let mut out = Vec::with_capacity(
-        8 + 8 + 1 + 32 + 4 + 4 + 8 + key_bytes.len() + path_bytes.len() + entry.bytes.len() + 32,
+        8 + 8
+            + 1
+            + 32
+            + 1
+            + 8
+            + 4
+            + 4
+            + 8
+            + key_bytes.len()
+            + path_bytes.len()
+            + entry.bytes.len()
+            + 32,
     );
-    out.extend_from_slice(JOURNAL_MAGIC);
+    out.extend_from_slice(JOURNAL_MAGIC_V2);
     out.extend_from_slice(&entry.created_at_ms.to_le_bytes());
     match entry.base_hash {
         Some(h) => {
@@ -293,6 +305,16 @@ fn encode_recovery_entry(entry: &RecoveryEntry) -> Result<Vec<u8>, RecoveryError
         None => {
             out.push(0);
             out.extend_from_slice(&[0u8; 32]);
+        }
+    }
+    match entry.base_len {
+        Some(len) => {
+            out.push(1);
+            out.extend_from_slice(&len.to_le_bytes());
+        }
+        None => {
+            out.push(0);
+            out.extend_from_slice(&0u64.to_le_bytes());
         }
     }
     out.extend_from_slice(&key_len.to_le_bytes());
@@ -306,13 +328,20 @@ fn encode_recovery_entry(entry: &RecoveryEntry) -> Result<Vec<u8>, RecoveryError
 }
 
 fn decode_recovery_entry(bytes: &[u8]) -> Result<RecoveryEntry, RecoveryError> {
-    const HEADER_LEN: usize = 8 + 8 + 1 + 32 + 4 + 4 + 8;
+    const V1_HEADER_LEN: usize = 8 + 8 + 1 + 32 + 4 + 4 + 8;
+    const V2_HEADER_LEN: usize = 8 + 8 + 1 + 32 + 1 + 8 + 4 + 4 + 8;
     const TRAILER_LEN: usize = 32;
-    if bytes.len() < HEADER_LEN + TRAILER_LEN {
+    if bytes.len() < V1_HEADER_LEN + TRAILER_LEN {
         return Err(RecoveryError::Corrupt("truncated recovery record".into()));
     }
-    if &bytes[..8] != JOURNAL_MAGIC {
-        return Err(RecoveryError::Corrupt("invalid recovery magic".into()));
+    let is_v2 = match &bytes[..8] {
+        m if m == JOURNAL_MAGIC_V2 => true,
+        m if m == JOURNAL_MAGIC => false,
+        _ => return Err(RecoveryError::Corrupt("invalid recovery magic".into())),
+    };
+    let header_len = if is_v2 { V2_HEADER_LEN } else { V1_HEADER_LEN };
+    if bytes.len() < header_len + TRAILER_LEN {
+        return Err(RecoveryError::Corrupt("truncated recovery record".into()));
     }
     let created_at_ms = u64::from_le_bytes(
         bytes[8..16]
@@ -330,24 +359,39 @@ fn decode_recovery_entry(bytes: &[u8]) -> Result<RecoveryEntry, RecoveryError> {
         }
         _ => return Err(RecoveryError::Corrupt("bad base hash tag".into())),
     };
+    let (base_len, lengths_offset) = if is_v2 {
+        let has_len = bytes[49];
+        let parsed = match has_len {
+            0 => None,
+            1 => {
+                Some(u64::from_le_bytes(bytes[50..58].try_into().map_err(
+                    |_| RecoveryError::Corrupt("bad base length".into()),
+                )?))
+            }
+            _ => return Err(RecoveryError::Corrupt("bad base length tag".into())),
+        };
+        (parsed, 58)
+    } else {
+        (None, 49)
+    };
     let key_len = u32::from_le_bytes(
-        bytes[49..53]
+        bytes[lengths_offset..lengths_offset + 4]
             .try_into()
             .map_err(|_| RecoveryError::Corrupt("bad key length".into()))?,
     ) as usize;
     let path_len = u32::from_le_bytes(
-        bytes[53..57]
+        bytes[lengths_offset + 4..lengths_offset + 8]
             .try_into()
             .map_err(|_| RecoveryError::Corrupt("bad path length".into()))?,
     ) as usize;
     let data_len = usize::try_from(u64::from_le_bytes(
-        bytes[57..65]
+        bytes[lengths_offset + 8..lengths_offset + 16]
             .try_into()
             .map_err(|_| RecoveryError::Corrupt("bad payload length".into()))?,
     ))
     .map_err(|_| RecoveryError::Corrupt("payload length overflow".into()))?;
 
-    let expected_total = HEADER_LEN
+    let expected_total = header_len
         .checked_add(key_len)
         .and_then(|n| n.checked_add(path_len))
         .and_then(|n| n.checked_add(data_len))
@@ -359,11 +403,11 @@ fn decode_recovery_entry(bytes: &[u8]) -> Result<RecoveryEntry, RecoveryError> {
         ));
     }
 
-    let key_end = HEADER_LEN + key_len;
+    let key_end = header_len + key_len;
     let path_end = key_end + path_len;
     let data_end = path_end + data_len;
 
-    let doc_key = std::str::from_utf8(&bytes[HEADER_LEN..key_end])
+    let doc_key = std::str::from_utf8(&bytes[header_len..key_end])
         .map_err(|_| RecoveryError::Corrupt("invalid UTF-8 in key".into()))?
         .to_owned();
     validate_recovery_key(&doc_key)?;
@@ -382,6 +426,7 @@ fn decode_recovery_entry(bytes: &[u8]) -> Result<RecoveryEntry, RecoveryError> {
         doc_key,
         target_path,
         base_hash,
+        base_len,
         bytes: payload,
         created_at_ms,
     })
@@ -837,6 +882,7 @@ mod tests {
             doc_key: "main.rs-01".into(),
             target_path: "/repo/src/main.rs".into(),
             base_hash: Some(ContentHash::compute(b"fn main() {}")),
+            base_len: Some(12),
             bytes: b"\xef\xbb\xbffn main() {}\r\n".to_vec(),
             created_at_ms: 1_700_000_000_000,
         };
@@ -881,5 +927,62 @@ mod tests {
 
         journal.clear("main.rs-01").unwrap();
         assert_eq!(journal.load("main.rs-01").unwrap(), None);
+    }
+
+    #[test]
+    fn native_recovery_v1_legacy_decode_and_v2_bounds_checks() {
+        // Real AXONREC1 v1 serialized fixture (no base_len field).
+        let doc_key = "legacy-v1";
+        let target_path = "/repo/src/old.rs";
+        let payload = b"recovered v1 bytes";
+        let base_hash = ContentHash::compute(b"orig");
+        let payload_hash = ContentHash::compute(payload);
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(JOURNAL_MAGIC);
+        v1.extend_from_slice(&123_456u64.to_le_bytes());
+        v1.push(1);
+        v1.extend_from_slice(base_hash.as_bytes());
+        v1.extend_from_slice(&(doc_key.len() as u32).to_le_bytes());
+        v1.extend_from_slice(&(target_path.len() as u32).to_le_bytes());
+        v1.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        v1.extend_from_slice(doc_key.as_bytes());
+        v1.extend_from_slice(target_path.as_bytes());
+        v1.extend_from_slice(payload);
+        v1.extend_from_slice(payload_hash.as_bytes());
+
+        let decoded = decode_recovery_entry(&v1).unwrap();
+        assert_eq!(decoded.doc_key, doc_key);
+        assert_eq!(decoded.target_path, target_path);
+        assert_eq!(decoded.base_hash, Some(base_hash));
+        assert_eq!(decoded.base_len, None);
+        assert_eq!(decoded.bytes, payload);
+        assert_eq!(decoded.created_at_ms, 123_456);
+
+        // AXONREC2 bad base_len tag rejected.
+        let v2_entry = RecoveryEntry {
+            doc_key: "v2-check".into(),
+            target_path: "/repo/a.rs".into(),
+            base_hash: Some(base_hash),
+            base_len: Some(4),
+            bytes: b"new".to_vec(),
+            created_at_ms: 9,
+        };
+        let mut bad_tag = encode_recovery_entry(&v2_entry).unwrap();
+        bad_tag[49] = 2;
+        assert!(matches!(
+            decode_recovery_entry(&bad_tag),
+            Err(RecoveryError::Corrupt(_))
+        ));
+
+        // AXONREC2 truncated header / record length rejected.
+        let valid_v2 = encode_recovery_entry(&v2_entry).unwrap();
+        assert!(matches!(
+            decode_recovery_entry(&valid_v2[..70]),
+            Err(RecoveryError::Corrupt(_))
+        ));
+        assert!(matches!(
+            decode_recovery_entry(&valid_v2[..valid_v2.len() - 1]),
+            Err(RecoveryError::Corrupt(_))
+        ));
     }
 }
