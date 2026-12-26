@@ -18,19 +18,25 @@ pub mod viewport;
 pub use guard::{TerminalGuard, TerminalSession};
 pub use keymap::{BoundCommand, KeyChord, ShortcutConfig};
 pub use overlay::{OverlayController, OverlayKind, OverlayView};
-pub use palette::{filter_palette, PaletteCommand, PaletteEntry, PALETTE_ENTRIES};
+pub use palette::{
+    filter_palette, filter_palette_with_config, PaletteCommand, PaletteEntry, PALETTE_ENTRIES,
+};
 pub use picker::{
-    filter_picker_entries, scan_workspace_bounded, PickerEntry, PickerPolicy, PickerScanState,
+    filter_picker_entries, scan_workspace_bounded, validate_picker_open_path, PickerEntry,
+    PickerPolicy, PickerScanState,
 };
 pub use ratatui_view::{
-    map_crossterm_event, render_frame, render_overlay, run_viewer, CrosstermSession, Theme,
+    map_crossterm_event, map_crossterm_event_with_keymap, render_frame, render_overlay, run_viewer,
+    CrosstermSession, Theme,
 };
 pub use search_ui::{
-    apply_replace_all_single_tx, SearchState, SearchStatus, DEFAULT_MAX_SEARCH_MATCHES,
-    REPLACE_CONFIRM_THRESHOLD,
+    apply_frozen_replace_plan, apply_replace_all_single_tx, plan_replace_bounded,
+    FrozenReplacePlan, SearchState, SearchStatus, DEFAULT_MAX_REPLACE_MATCHES,
+    DEFAULT_MAX_SEARCH_MATCHES, REPLACE_CONFIRM_THRESHOLD,
 };
 pub use viewport::{
-    compose_frame, expand_and_clip_line, format_quit_prompt, format_save_error, format_status,
-    format_status_for_width, sanitize_control_chars, CaretPosition, DocumentSession, EditorAction,
-    InputEvent, QuitChoice, UiMode, Viewport, ViewportFrame, VisualLine, MIN_VISIBLE_DISCARD_COLS,
+    compose_frame, compose_frame_with_hint, expand_and_clip_line, format_quit_prompt,
+    format_save_error, format_status, format_status_for_width, format_status_for_width_with_hint,
+    sanitize_control_chars, CaretPosition, DocumentSession, EditorAction, InputEvent, QuitChoice,
+    UiMode, Viewport, ViewportFrame, VisualLine, MIN_VISIBLE_DISCARD_COLS,
 };

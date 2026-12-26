@@ -549,12 +549,19 @@ impl DocumentSession {
 
     /// Build a [`ViewportFrame`] from a fresh [`ViewSnapshot`] of the editor.
     pub fn frame(&self) -> Result<ViewportFrame, EditorError> {
+        self.frame_with_hint(quit_hint(self.viewport.readonly))
+    }
+
+    /// Build a [`ViewportFrame`] using an explicit status-bar shortcut hint
+    /// derived from the active keymap configuration.
+    pub fn frame_with_hint(&self, hint: &str) -> Result<ViewportFrame, EditorError> {
         let snapshot = self
             .editor
             .view_snapshot(self.view, self.viewport.visible_line_range())?;
         let is_dirty = self.is_dirty();
         let caret = self.caret_position();
-        let mut frame = compose_frame(&snapshot, &self.viewport, &self.saved.path, is_dirty);
+        let mut frame =
+            compose_frame_with_hint(&snapshot, &self.viewport, &self.saved.path, is_dirty, hint);
         frame.ui_mode = self.ui_mode;
 
         if let Ok(doc) = self.editor.document(self.document) {
@@ -739,6 +746,23 @@ pub fn compose_frame(
     label: &str,
     is_dirty: bool,
 ) -> ViewportFrame {
+    compose_frame_with_hint(
+        snapshot,
+        viewport,
+        label,
+        is_dirty,
+        quit_hint(viewport.readonly),
+    )
+}
+
+/// Compose a structured [`ViewportFrame`] with an explicit status-bar shortcut hint.
+pub fn compose_frame_with_hint(
+    snapshot: &ViewSnapshot,
+    viewport: &Viewport,
+    label: &str,
+    is_dirty: bool,
+    hint: &str,
+) -> ViewportFrame {
     let text_rows = viewport.text_rows();
     let max_cols = usize::from(viewport.width);
     let mut rows = Vec::with_capacity(text_rows);
@@ -766,8 +790,8 @@ pub fn compose_frame(
     }
 
     let status = if viewport.height >= 1 {
-        Some(format_status_for_width(
-            label, snapshot, viewport, is_dirty, max_cols,
+        Some(format_status_for_width_with_hint(
+            label, snapshot, viewport, is_dirty, max_cols, hint,
         ))
     } else {
         None
@@ -820,6 +844,26 @@ pub fn format_status_for_width(
     is_dirty: bool,
     max_cols: usize,
 ) -> String {
+    format_status_for_width_with_hint(
+        label,
+        snapshot,
+        viewport,
+        is_dirty,
+        max_cols,
+        quit_hint(viewport.readonly),
+    )
+}
+
+/// Same as [`format_status_for_width`], using an explicit shortcut hint string
+/// derived from the active keymap configuration.
+pub fn format_status_for_width_with_hint(
+    label: &str,
+    snapshot: &ViewSnapshot,
+    viewport: &Viewport,
+    is_dirty: bool,
+    max_cols: usize,
+    hint: &str,
+) -> String {
     if max_cols == 0 {
         return String::new();
     }
@@ -834,7 +878,6 @@ pub fn format_status_for_width(
     let bom = if snapshot.has_bom { " BOM" } else { "" };
     let ro = if viewport.readonly { " [RO]" } else { "" };
     let dirty = if is_dirty { "*" } else { "" };
-    let hint = quit_hint(viewport.readonly);
     let line_1 = snapshot.line_range.start.saturating_add(1);
     let rev = snapshot.revision.get();
 

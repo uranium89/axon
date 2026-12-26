@@ -1,12 +1,16 @@
 //! Cancellable search and single-transaction replace-all UI state (issue #9).
 
 use axon_core::{
-    find_matches, plan_replace_all, user_transaction, CancelToken, DocumentId, EditError, Editor,
-    EditorError, ReplaceAllError, Revision, SearchError, SearchMatch, SearchOptions, TextBuffer,
+    find_matches, plan_replace_all, user_transaction, CancelToken, DocumentId, Edit, EditError,
+    Editor, EditorError, ReplaceAllError, Revision, SearchError, SearchMatch, SearchOptions,
+    TextBuffer, UndoGroupId,
 };
 
 /// Default match cap for interactive search scans.
 pub const DEFAULT_MAX_SEARCH_MATCHES: usize = 500;
+
+/// Safe upper bound for interactive replace-all plans (no silent partial replace).
+pub const DEFAULT_MAX_REPLACE_MATCHES: usize = 500;
 
 /// Replacing at least this many matches requires explicit user confirmation.
 pub const REPLACE_CONFIRM_THRESHOLD: usize = 5;
@@ -16,6 +20,7 @@ pub const REPLACE_CONFIRM_THRESHOLD: usize = 5;
 pub enum SearchStatus {
     #[default]
     Idle,
+    Searching,
     EmptyQuery,
     Matches {
         count: usize,
@@ -24,6 +29,24 @@ pub enum SearchStatus {
     NoMatches,
     Cancelled,
     Error(String),
+}
+
+/// Immutable, bounded replace-all plan computed off the event loop and frozen
+/// against the exact document, revision, query, and replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrozenReplacePlan {
+    pub doc_id: DocumentId,
+    pub expected_revision: Revision,
+    pub query: String,
+    pub replacement: String,
+    pub case_sensitive: bool,
+    pub edits: Vec<Edit>,
+}
+
+impl FrozenReplacePlan {
+    pub fn count(&self) -> usize {
+        self.edits.len()
+    }
 }
 
 /// Interactive search & replace state linked to a specific document [`Revision`].
@@ -91,6 +114,8 @@ impl SearchState {
                 self.status = SearchStatus::EmptyQuery;
             }
             Err(SearchError::Cancelled) => {
+                self.matches.clear();
+                self.selected = 0;
                 self.status = SearchStatus::Cancelled;
             }
         }
@@ -107,7 +132,87 @@ impl SearchState {
     }
 }
 
+/// Build a bounded, cancellable [`FrozenReplacePlan`] off the event loop.
+///
+/// Refuses explicitly when matches exceed `max_matches` instead of silently
+/// performing a partial replacement.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_replace_bounded(
+    doc_id: DocumentId,
+    buffer: &TextBuffer,
+    expected_revision: Revision,
+    query: &str,
+    replacement: &str,
+    case_sensitive: bool,
+    max_matches: usize,
+    cancel: &CancelToken,
+) -> Result<FrozenReplacePlan, String> {
+    let probe_cap = max_matches.saturating_add(1);
+    let edits = plan_replace_all(
+        buffer,
+        query,
+        replacement,
+        SearchOptions {
+            case_sensitive,
+            max_matches: Some(probe_cap),
+        },
+        Some(cancel),
+    )
+    .map_err(|err| match err {
+        SearchError::EmptyQuery => "Replace: empty query".to_string(),
+        SearchError::Cancelled => "Replace cancelled".to_string(),
+    })?;
+
+    if edits.len() > max_matches {
+        return Err(format!(
+            "Replace refused: more than {max_matches} matches — narrow query (no edits made)"
+        ));
+    }
+
+    Ok(FrozenReplacePlan {
+        doc_id,
+        expected_revision,
+        query: query.to_string(),
+        replacement: replacement.to_string(),
+        case_sensitive,
+        edits,
+    })
+}
+
+/// Apply a previously prepared [`FrozenReplacePlan`] as **one revision-checked
+/// transaction** only if the authoritative document and revision still match.
+pub fn apply_frozen_replace_plan(
+    editor: &mut Editor,
+    plan: &FrozenReplacePlan,
+) -> Result<usize, ReplaceAllError> {
+    let doc = editor
+        .document(plan.doc_id)
+        .map_err(|_| ReplaceAllError::Edit(EditError::Stale))?;
+    if doc.revision() != plan.expected_revision {
+        return Err(ReplaceAllError::Edit(EditError::Stale));
+    }
+    if plan.edits.is_empty() {
+        return Ok(0);
+    }
+    let count = plan.edits.len();
+    let undo_group = UndoGroupId(u64::MAX.wrapping_sub(plan.expected_revision.get()));
+    let tx = user_transaction(
+        plan.doc_id,
+        plan.expected_revision,
+        undo_group,
+        plan.edits.clone(),
+    );
+    editor.apply(tx).map_err(|err| match err {
+        EditorError::Edit(e) => ReplaceAllError::Edit(e),
+        _ => ReplaceAllError::Edit(EditError::Stale),
+    })?;
+    Ok(count)
+}
+
 /// Execute replace-all as **one revision-checked transaction** (one undo group).
+///
+/// Enforces [`DEFAULT_MAX_REPLACE_MATCHES`] so callers cannot perform unbounded
+/// replacements silently.
 pub fn apply_replace_all_single_tx(
     editor: &mut Editor,
     doc_id: DocumentId,
@@ -117,7 +222,7 @@ pub fn apply_replace_all_single_tx(
     case_sensitive: bool,
     cancel: &CancelToken,
 ) -> Result<usize, ReplaceAllError> {
-    let (current_rev, edits, undo_group) = {
+    let plan = {
         let doc = editor
             .document(doc_id)
             .map_err(|_| ReplaceAllError::Edit(EditError::Stale))?;
@@ -131,24 +236,25 @@ pub fn apply_replace_all_single_tx(
             replacement,
             SearchOptions {
                 case_sensitive,
-                max_matches: None,
+                max_matches: Some(DEFAULT_MAX_REPLACE_MATCHES.saturating_add(1)),
             },
             Some(cancel),
         )?;
-        let undo_group = axon_core::UndoGroupId(u64::MAX.wrapping_sub(current_rev.get()));
-        (current_rev, edits, undo_group)
+        if edits.len() > DEFAULT_MAX_REPLACE_MATCHES {
+            return Err(ReplaceAllError::Edit(EditError::InvalidRange(
+                axon_buffer::RangeError::OutOfBounds,
+            )));
+        }
+        FrozenReplacePlan {
+            doc_id,
+            expected_revision: current_rev,
+            query: query.to_string(),
+            replacement: replacement.to_string(),
+            case_sensitive,
+            edits,
+        }
     };
-
-    if edits.is_empty() {
-        return Ok(0);
-    }
-    let count = edits.len();
-    let tx = user_transaction(doc_id, current_rev, undo_group, edits);
-    editor.apply(tx).map_err(|err| match err {
-        EditorError::Edit(e) => ReplaceAllError::Edit(e),
-        _ => ReplaceAllError::Edit(EditError::Stale),
-    })?;
-    Ok(count)
+    apply_frozen_replace_plan(editor, &plan)
 }
 
 #[cfg(test)]
@@ -183,6 +289,72 @@ mod tests {
         cancel.cancel();
         st.run_on_buffer(&buf, rev, 10, &cancel);
         assert_eq!(st.status, SearchStatus::Cancelled);
+        assert!(st.matches.is_empty());
+    }
+
+    #[test]
+    fn bounded_replace_plan_refuses_above_limit_and_rejects_stale_or_cancelled() {
+        let mut editor = Editor::new();
+        let text = "a ".repeat(DEFAULT_MAX_REPLACE_MATCHES + 5);
+        let doc = editor.open_document(text.clone(), HistoryLimits::default());
+        let view = editor.open_view(doc).expect("view");
+        let rev0 = editor.document(doc).expect("doc").revision();
+
+        // > 500 matches refused explicitly rather than silently partial-replacing.
+        let over = plan_replace_bounded(
+            doc,
+            editor.document(doc).expect("doc").buffer(),
+            rev0,
+            "a",
+            "Z",
+            true,
+            DEFAULT_MAX_REPLACE_MATCHES,
+            &CancelToken::new(),
+        );
+        assert!(
+            over.is_err() && over.unwrap_err().contains("more than 500"),
+            "expected explicit refusal above limit"
+        );
+
+        // Cancelled token aborts without producing a plan.
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let cancelled = plan_replace_bounded(
+            doc,
+            editor.document(doc).expect("doc").buffer(),
+            rev0,
+            "a",
+            "Z",
+            true,
+            DEFAULT_MAX_REPLACE_MATCHES,
+            &cancel,
+        );
+        assert_eq!(cancelled, Err("Replace cancelled".to_string()));
+
+        // Valid frozen plan fails closed if revision advances before apply.
+        let small = editor.open_document("k k k\n".to_string(), HistoryLimits::default());
+        let small_view = editor.open_view(small).expect("view");
+        let srev0 = editor.document(small).expect("doc").revision();
+        let plan = plan_replace_bounded(
+            small,
+            editor.document(small).expect("doc").buffer(),
+            srev0,
+            "k",
+            "M",
+            true,
+            DEFAULT_MAX_REPLACE_MATCHES,
+            &CancelToken::new(),
+        )
+        .expect("plan");
+        editor
+            .dispatch(small_view, Command::Insert("!".to_string()))
+            .expect("edit");
+        assert_eq!(
+            apply_frozen_replace_plan(&mut editor, &plan),
+            Err(ReplaceAllError::Edit(EditError::Stale))
+        );
+        assert_eq!(editor.document(small).expect("doc").text(), "!k k k\n");
+        let _ = (view, text);
     }
 
     #[test]
