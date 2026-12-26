@@ -6,6 +6,10 @@
 //! authoritative buffer. Follows `docs/ux-guidelines.md` (TasteKit).
 
 use crate::guard::{TerminalGuard, TerminalSession};
+use crate::keymap::{BoundCommand, ShortcutConfig};
+use crate::overlay::{OverlayController, OverlayKind, OverlayView};
+use crate::palette::filter_palette_with_config;
+use crate::picker::{filter_picker_entries, PickerScanState};
 use crate::viewport::{DocumentSession, EditorAction, UiMode, ViewportFrame};
 use axon_core::Movement;
 use axon_platform::FileSystem;
@@ -25,6 +29,7 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use ratatui::{Frame, Terminal};
 use std::io::{self, Write};
+use std::path::Path;
 use std::time::Duration;
 
 /// Semantic style roles for the M2.1 terminal editor/viewer.
@@ -138,6 +143,18 @@ pub fn map_crossterm_event(
     readonly: bool,
     page_rows: usize,
 ) -> EditorAction {
+    map_crossterm_event_with_keymap(ev, ui_mode, readonly, page_rows, &ShortcutConfig::default())
+}
+
+/// Same as [`map_crossterm_event`], dispatching Save/Quit/Undo/Redo through the
+/// active [`ShortcutConfig`].
+pub fn map_crossterm_event_with_keymap(
+    ev: Event,
+    ui_mode: UiMode,
+    readonly: bool,
+    page_rows: usize,
+    shortcuts: &ShortcutConfig,
+) -> EditorAction {
     match ev {
         Event::Resize(width, height) => EditorAction::Resize { width, height },
         Event::Paste(text) => {
@@ -166,12 +183,18 @@ pub fn map_crossterm_event(
                 };
             }
 
+            if let Some(cmd) = shortcuts.lookup(&key) {
+                match cmd {
+                    BoundCommand::Save => return EditorAction::Save,
+                    BoundCommand::Quit => return EditorAction::Quit,
+                    BoundCommand::Undo => return EditorAction::Undo,
+                    BoundCommand::Redo => return EditorAction::Redo,
+                    _ => {}
+                }
+            }
+
             match key.code {
-                KeyCode::Char('s') if ctrl && !alt => EditorAction::Save,
-                KeyCode::Char('q') if ctrl && !alt => EditorAction::Quit,
                 KeyCode::Char('c') if ctrl && !alt => EditorAction::Quit,
-                KeyCode::Char('z') if ctrl && !alt => EditorAction::Undo,
-                KeyCode::Char('y') if ctrl && !alt => EditorAction::Redo,
                 KeyCode::Char('q') if readonly && key.modifiers.is_empty() => EditorAction::Quit,
                 KeyCode::Char(ch) if !ctrl && !alt => EditorAction::Insert(ch.to_string()),
                 KeyCode::Enter => EditorAction::Newline,
@@ -268,35 +291,323 @@ pub fn run_viewer(session: &mut DocumentSession, fs: &mut dyn FileSystem) -> io:
         TerminalGuard::enter(CrosstermSession::new(io::stdout())).map_err(|(err, _session)| err)?;
     let theme = Theme::default();
 
-    run_loop(session, fs, guard, &theme)
+    let root = Path::new(&session.saved.path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| Path::new(".").to_path_buf());
+    let mut overlays = OverlayController::new(root);
+    overlays.shortcuts = ShortcutConfig::from_env();
+
+    run_loop(session, fs, &mut overlays, guard, &theme)
+}
+
+/// Render an active M2.2 overlay panel above the bottom status bar.
+///
+/// Degrades gracefully on short/narrow terminals (`0×0`, `1×1`, `30×3`) without
+/// panic or underflow.
+pub fn render_overlay(frame: &mut Frame<'_>, overlay: &OverlayView, theme: &Theme) {
+    let area = frame.area();
+    if area.width == 0 || area.height < 2 {
+        return;
+    }
+    let available = usize::from(area.height.saturating_sub(1));
+    let needed = overlay.rows.len().saturating_add(1); // title + rows
+    let panel_h = needed.min(available) as u16;
+    if panel_h == 0 {
+        return;
+    }
+    let start_y = area.y + area.height - 1 - panel_h;
+    let panel = Rect::new(area.x, start_y, area.width, panel_h);
+
+    let mut lines = Vec::with_capacity(usize::from(panel_h));
+    lines.push(Line::styled(overlay.title.as_str(), theme.prompt_bar));
+    for (idx, row) in overlay
+        .rows
+        .iter()
+        .take(usize::from(panel_h.saturating_sub(1)))
+        .enumerate()
+    {
+        let style = if overlay.selected_row == Some(idx) {
+            theme.selection
+        } else {
+            theme.status_bar
+        };
+        lines.push(Line::styled(row.as_str(), style));
+    }
+    frame.render_widget(ratatui::widgets::Clear, panel);
+    frame.render_widget(Paragraph::new(lines).style(theme.status_bar), panel);
+}
+
+fn handle_overlay_event(
+    ev: &Event,
+    overlays: &mut OverlayController,
+    session: &mut DocumentSession,
+    fs: &mut dyn FileSystem,
+) -> bool {
+    if !overlays.is_active() {
+        if session.ui_mode == UiMode::Normal {
+            if let Event::Key(key) = ev {
+                if key.kind != KeyEventKind::Release {
+                    match overlays.shortcuts.lookup(key) {
+                        Some(BoundCommand::OpenFilePicker) => {
+                            overlays.open_file_picker();
+                            return true;
+                        }
+                        Some(BoundCommand::OpenCommandPalette) => {
+                            overlays.open_palette();
+                            return true;
+                        }
+                        Some(BoundCommand::OpenSearch) => {
+                            overlays.open_search();
+                            overlays.spawn_search(session);
+                            return true;
+                        }
+                        Some(BoundCommand::OpenReplace) => {
+                            overlays.open_replace();
+                            overlays.spawn_search(session);
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    match ev {
+        Event::Resize(w, h) => {
+            session.apply_action(
+                EditorAction::Resize {
+                    width: *w,
+                    height: *h,
+                },
+                fs,
+            );
+            true
+        }
+        Event::Key(key) if key.kind != KeyEventKind::Release => {
+            if key.code == KeyCode::Esc {
+                overlays.close();
+                return true;
+            }
+            match overlays.kind {
+                OverlayKind::FilePicker => match key.code {
+                    KeyCode::Enter => {
+                        let w = usize::from(session.viewport.width);
+                        let h = usize::from(session.viewport.height.saturating_sub(1));
+                        if overlays.can_confirm_overlay(w, h) {
+                            overlays.open_selected_picker_entry(session, fs);
+                        } else {
+                            session.status_message =
+                                Some("Resize terminal to select file".to_string());
+                        }
+                    }
+                    KeyCode::Up => {
+                        overlays.picker_selected = overlays.picker_selected.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        if let PickerScanState::Entries { items, .. } = &overlays.picker_state {
+                            let len = filter_picker_entries(items, &overlays.picker_query).len();
+                            if overlays.picker_selected + 1 < len {
+                                overlays.picker_selected += 1;
+                            }
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        overlays.picker_query.pop();
+                        overlays.picker_selected = 0;
+                    }
+                    KeyCode::Char(ch)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        overlays.picker_query.push(ch);
+                        overlays.picker_selected = 0;
+                    }
+                    _ => {}
+                },
+                OverlayKind::CommandPalette => match key.code {
+                    KeyCode::Enter => {
+                        let w = usize::from(session.viewport.width);
+                        let h = usize::from(session.viewport.height.saturating_sub(1));
+                        if overlays.can_confirm_overlay(w, h) {
+                            overlays.run_selected_palette_command(session, fs);
+                        } else {
+                            session.status_message =
+                                Some("Resize terminal to run command".to_string());
+                        }
+                    }
+                    KeyCode::Up => {
+                        overlays.palette_selected = overlays.palette_selected.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        let len = filter_palette_with_config(
+                            &overlays.palette_query,
+                            &overlays.shortcuts,
+                        )
+                        .len();
+                        if overlays.palette_selected + 1 < len {
+                            overlays.palette_selected += 1;
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        overlays.palette_query.pop();
+                        overlays.palette_selected = 0;
+                    }
+                    KeyCode::Char(ch)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        overlays.palette_query.push(ch);
+                        overlays.palette_selected = 0;
+                    }
+                    _ => {}
+                },
+                OverlayKind::Search => match key.code {
+                    KeyCode::Enter => {
+                        overlays.jump_to_selected_match(session);
+                    }
+                    KeyCode::Backspace => {
+                        overlays.search.query.pop();
+                        overlays.search.selected = 0;
+                        overlays.spawn_search(session);
+                    }
+                    KeyCode::Char(ch)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        overlays.search.query.push(ch);
+                        overlays.search.selected = 0;
+                        overlays.spawn_search(session);
+                    }
+                    _ => {}
+                },
+                OverlayKind::ReplaceQuery => match key.code {
+                    KeyCode::Tab => overlays.kind = OverlayKind::ReplaceWith,
+                    KeyCode::Enter => {
+                        let w = usize::from(session.viewport.width);
+                        let h = usize::from(session.viewport.height.saturating_sub(1));
+                        if overlays.can_confirm_overlay(w, h) {
+                            overlays.spawn_replace_plan(session);
+                        } else {
+                            session.status_message = Some(
+                                "Resize terminal to run replace — document unchanged".to_string(),
+                            );
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        overlays.search.query.pop();
+                        overlays.search.selected = 0;
+                        overlays.spawn_search(session);
+                    }
+                    KeyCode::Char(ch)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        overlays.search.query.push(ch);
+                        overlays.search.selected = 0;
+                        overlays.spawn_search(session);
+                    }
+                    _ => {}
+                },
+                OverlayKind::ReplaceWith => match key.code {
+                    KeyCode::Tab | KeyCode::BackTab => overlays.kind = OverlayKind::ReplaceQuery,
+                    KeyCode::Enter => {
+                        let w = usize::from(session.viewport.width);
+                        let h = usize::from(session.viewport.height.saturating_sub(1));
+                        if overlays.can_confirm_overlay(w, h) {
+                            overlays.spawn_replace_plan(session);
+                        } else {
+                            session.status_message = Some(
+                                "Resize terminal to run replace — document unchanged".to_string(),
+                            );
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        overlays.search.replacement.pop();
+                    }
+                    KeyCode::Char(ch)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        overlays.search.replacement.push(ch);
+                    }
+                    _ => {}
+                },
+                OverlayKind::PlanningReplace => {}
+                OverlayKind::ConfirmReplaceAll { .. } => {
+                    // Ignore key repeat so a held Enter/Y cannot auto-confirm bulk replace.
+                    if key.kind == KeyEventKind::Press {
+                        match key.code {
+                            KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
+                                let w = usize::from(session.viewport.width);
+                                let h = usize::from(session.viewport.height.saturating_sub(1));
+                                if overlays.can_confirm_overlay(w, h) {
+                                    overlays.confirm_pending_replace(session);
+                                } else {
+                                    session.status_message = Some(
+                                        "Resize terminal to confirm replace — document unchanged"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            KeyCode::Char('n' | 'N') => overlays.close(),
+                            _ => {}
+                        }
+                    }
+                }
+                OverlayKind::None => {}
+            }
+            true
+        }
+        _ => true,
+    }
 }
 
 fn run_loop(
     session: &mut DocumentSession,
     fs: &mut dyn FileSystem,
+    overlays: &mut OverlayController,
     mut guard: TerminalGuard<CrosstermSession<io::Stdout>>,
     theme: &Theme,
 ) -> io::Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(guard.session_mut().writer_mut()))?;
 
     while !session.viewport.should_quit {
+        overlays.poll_background(session);
+        let hint = overlays.shortcuts.status_hint(session.viewport.readonly);
         let frame_data = session
-            .frame()
+            .frame_with_hint(&hint)
             .map_err(|err| io::Error::other(format!("editor snapshot error: {err:?}")))?;
-        terminal.draw(|f| render_frame(f, &frame_data, theme))?;
+        let overlay_view = overlays.build_view_for_size(
+            usize::from(frame_data.width),
+            usize::from(frame_data.height.saturating_sub(1)),
+        );
+        terminal.draw(|f| {
+            render_frame(f, &frame_data, theme);
+            if let Some(ov) = &overlay_view {
+                render_overlay(f, ov, theme);
+            }
+        })?;
 
-        if event::poll(Duration::from_millis(250))? {
+        if event::poll(Duration::from_millis(50))? {
             let ev = event::read()?;
-            let action = map_crossterm_event(
-                ev,
-                session.ui_mode,
-                session.viewport.readonly,
-                session.viewport.text_rows(),
-            );
-            session.apply_action(action, fs);
+            if !handle_overlay_event(&ev, overlays, session, fs) {
+                let action = map_crossterm_event_with_keymap(
+                    ev,
+                    session.ui_mode,
+                    session.viewport.readonly,
+                    session.viewport.text_rows(),
+                    &overlays.shortcuts,
+                );
+                session.apply_action(action, fs);
+            }
         }
     }
 
+    overlays.close();
     drop(terminal);
     if let Err(errs) = guard.restore() {
         if let Some(first) = errs.into_iter().next() {
@@ -574,5 +885,155 @@ mod tests {
                 .text(),
             original
         );
+    }
+
+    #[test]
+    fn test_backend_renders_overlays_and_short_terminals() {
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file("doc.txt", b"hello world hello\n".to_vec());
+        let mut session = DocumentSession::open_from_fs(
+            &fs,
+            "doc.txt",
+            None,
+            HistoryLimits::default(),
+            60,
+            10,
+            false,
+        )
+        .expect("open");
+        let mut overlays = OverlayController::new(std::path::PathBuf::from("."));
+        let theme = Theme::default();
+
+        // Command palette overlay renders cleanly.
+        overlays.open_palette();
+        let backend = TestBackend::new(60, 10);
+        let mut terminal = Terminal::new(backend).expect("term");
+        let f = session.frame().expect("frame");
+        let ov = overlays.build_view(60).expect("ov");
+        terminal
+            .draw(|fr| {
+                render_frame(fr, &f, &theme);
+                render_overlay(fr, &ov, &theme);
+            })
+            .expect("draw");
+        let mut saw_palette = false;
+        for y in 0..10 {
+            if buffer_row_text(terminal.backend().buffer(), y).contains("Command palette") {
+                saw_palette = true;
+            }
+        }
+        assert!(saw_palette);
+
+        // Short/zero terminals render Search overlay without panicking.
+        overlays.open_search();
+        overlays.search.query = "hello".to_string();
+        for (w, h) in [(0, 0), (1, 1), (30, 3)] {
+            session.viewport.resize(w, h, 1);
+            let b = TestBackend::new(w, h);
+            let mut t = Terminal::new(b).expect("term");
+            let fd = session.frame().expect("frame");
+            let ov2 = overlays.build_view(usize::from(w));
+            t.draw(|fr| {
+                render_frame(fr, &fd, &theme);
+                if let Some(o) = &ov2 {
+                    render_overlay(fr, o, &theme);
+                }
+            })
+            .expect("draw");
+        }
+    }
+
+    #[test]
+    fn tiny_replace_and_repeat_key_confirm_are_blocked() {
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file("r.txt", b"a a a a a a\n".to_vec());
+        let mut session = DocumentSession::open_from_fs(
+            &fs,
+            "r.txt",
+            None,
+            HistoryLimits::default(),
+            3,
+            2,
+            false,
+        )
+        .expect("open");
+        let mut overlays = OverlayController::new(std::path::PathBuf::from("."));
+        overlays.open_replace();
+        overlays.search.query = "a".to_string();
+        overlays.search.replacement = "Z".to_string();
+
+        // Tiny terminal blocks Enter on ReplaceQuery (does not enter PlanningReplace).
+        let enter_press = Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+        ));
+        handle_overlay_event(&enter_press, &mut overlays, &mut session, &mut fs);
+        assert_eq!(overlays.kind, OverlayKind::ReplaceQuery);
+        assert!(session
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Resize terminal"));
+
+        // Height 3 (max_rows = 2: title + single field) hides the other input row,
+        // so even 1-4 match replace must be blocked and leave document unchanged.
+        session.viewport.resize(40, 3, 1);
+        for kind in [OverlayKind::ReplaceQuery, OverlayKind::ReplaceWith] {
+            overlays.kind = kind;
+            overlays.search.query = "a".to_string();
+            overlays.search.replacement = "Z".to_string();
+            handle_overlay_event(&enter_press, &mut overlays, &mut session, &mut fs);
+            assert_eq!(overlays.kind, kind);
+            assert_eq!(
+                session
+                    .editor
+                    .document(session.document)
+                    .expect("doc")
+                    .text(),
+                "a a a a a a\n"
+            );
+        }
+
+        // Narrow terminal with height 3 also blocks 2-match replace without mutation.
+        let mut small_fs = MemoryFileSystem::new();
+        small_fs.seed_file("s.txt", b"a a\n".to_vec());
+        let mut small_session = DocumentSession::open_from_fs(
+            &small_fs,
+            "s.txt",
+            None,
+            HistoryLimits::default(),
+            40,
+            3,
+            false,
+        )
+        .expect("open small");
+        overlays.kind = OverlayKind::ReplaceWith;
+        handle_overlay_event(
+            &enter_press,
+            &mut overlays,
+            &mut small_session,
+            &mut small_fs,
+        );
+        assert_eq!(overlays.kind, OverlayKind::ReplaceWith);
+        assert_eq!(
+            small_session
+                .editor
+                .document(small_session.document)
+                .expect("doc")
+                .text(),
+            "a a\n"
+        );
+
+        // Repeat Enter must NOT auto-confirm ConfirmReplaceAll even on a full-size terminal.
+        session.viewport.resize(80, 24, 1);
+        overlays.kind = OverlayKind::ConfirmReplaceAll { count: 6 };
+        let enter_repeat = Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+        handle_overlay_event(&enter_repeat, &mut overlays, &mut session, &mut fs);
+        assert_eq!(overlays.kind, OverlayKind::ConfirmReplaceAll { count: 6 });
     }
 }
