@@ -89,4 +89,4 @@ Core commands must behave identically across clients on identical event traces, 
 - Risk register and release gates maintained in [ROADMAP.md](ROADMAP.md).
 
 ## 8. Open decisions
-Product license (recommend MIT OR Apache-2.0, subject to owner); distribution naming/CLI conflicts; target operating systems and browsers; terminal clipboard policy; GPU/IME access requirements; agent sandbox technology and remote authentication. No repository creation or implementation is implied by this specification.
+Distribution naming/CLI conflicts; target operating systems and browsers; terminal clipboard policy; GPU/IME access requirements; agent sandbox technology and remote authentication. No repository creation or implementation is implied by this specification.

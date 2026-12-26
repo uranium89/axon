@@ -15,7 +15,7 @@ Release order: feasibility -> core -> terminal MVP -> desktop preview -> remote/
 Total sequential estimate 21–36 person-weeks; uncertainty high, particularly text rendering/IME and sandboxing. Ship 0.1 after M2 gates rather than waiting for all platforms.
 
 ## M0 — feasibility and setup
-- Choose original product license with owner, check brand/CLI and repository availability; audit exact dependencies and bundled assets.
+- Apache-2.0 selected. Check brand/CLI and repository availability; audit exact dependencies and bundled assets.
 - Scaffold Cargo workspace with core/buffer/platform/TUI/CLI, pinned toolchain/lock, formatting/lint/tests, CI skeleton, ADRs.
 - Spike GPUI native viewport and upstream web gallery (pinned revision) using official instructions in architecture; capture browser/renderer, accessibility/IME and build results.
 - Build portable core minimal edit on wasm target plus browser harness. Investigate Tree-sitter grammar pipeline; choose server syntax for initial browser integration.

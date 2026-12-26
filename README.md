@@ -3,7 +3,7 @@
 
 Axon is a proposed terminal-first, GPU-accelerated, AI-native code editor built in Rust. It is designed for developers who work locally, through SSH, on a desktop or in a browser. The editor remains useful with AI completely disabled.
 
-**Status:** project specification v0.1 (2026-12-26). No executable, release, measured benchmark or published repository is included.
+**Status:** M0 feasibility prototype. The Rust workspace tests UTF-8 edits on native and WebAssembly targets. CLI, TUI and platform crates are placeholders.
 
 ## Design
 - Rust headless editor core and shared commands
@@ -33,7 +33,7 @@ These are planned commands, not installation instructions. The initial release i
 | [ROADMAP.md](ROADMAP.md) | Implementation milestones, dependencies, release gates and risks |
 
 ## Start contributing
-Read the documents in the order above. Begin with M0 in the roadmap; establish a Cargo workspace and verify actual pinned dependencies before writing production integrations. Build an original editor, not a clone of any commercial editor. Until the workspace exists the Cargo commands in AGENTS.md are proposed validation commands, not runnable setup.
+With rustup installed, run `cargo test --workspace --locked`. See [ADR 001](ADR-001.md) for the prototype scope and WASM checks.
 
 ## License and brand
-Project license is not yet selected; proposed MIT OR Apache-2.0. Dependency licenses are separately reviewed in ARCHITECTURE.md. Axon is a working name; check trademarks, repository, binary and package conflicts before distribution. The initial tagline avoids adopting the existing Zed tagline. No affiliation with Zed, Helix, Ratatui or OpenCode is implied.
+Axon is licensed under the [Apache License 2.0](LICENSE). Dependency licenses are separately reviewed in ARCHITECTURE.md. Axon is a working name; check trademarks, repository, binary and package conflicts before distribution. The initial tagline avoids adopting the existing Zed tagline. No affiliation with Zed, Helix, Ratatui or OpenCode is implied.

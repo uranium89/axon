@@ -137,7 +137,7 @@ Primary references:
 - [ACP v1 session setup](https://agentclientprotocol.com/protocol/v1/session-setup)
 - [OpenCode ACP documentation](https://opencode.ai/docs/cli/acp/)
 
-Decision: proposed permissive Axon license MIT OR Apache-2.0 requires owner approval. Record SPDX for every dependency and asset/grammar/font, review notices, use cargo-deny and cargo-about (or equivalent), locked builds, vulnerability scans and SBOM. Deny unknown/copyleft imports pending decision; protocol interoperability is preferred over copying editor engines. Source page license labels do not verify all transitive dependencies.
+Decision: Axon uses Apache-2.0. Record SPDX for every dependency and asset/grammar/font, review notices, use cargo-deny and cargo-about (or equivalent), locked builds, vulnerability scans and SBOM. Deny unknown/copyleft imports pending decision; protocol interoperability is preferred over copying editor engines. Source page license labels do not verify all transitive dependencies.
 
 ## 10. Benchmark protocol
 Use release builds; reference proposed machine: 4+ physical CPU cores, 16 GiB RAM, SSD, integrated GPU, 60 Hz and optional 120 Hz display. Record exact model, OS, power mode, GPU/driver, terminal emulator, compiler, commit, feature flags. Use fixed generated fixture seeds and hashes: 1 MiB source, 10 MiB UTF-8 mixed-width text, 100 MiB text, 1 MiB single line, 10k-file repo; include CRLF/emoji. Benchmark baseline from M1; no extrapolation.
