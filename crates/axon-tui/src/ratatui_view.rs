@@ -486,7 +486,17 @@ fn handle_overlay_event(
                 },
                 OverlayKind::ReplaceQuery => match key.code {
                     KeyCode::Tab => overlays.kind = OverlayKind::ReplaceWith,
-                    KeyCode::Enter => overlays.spawn_replace_plan(session),
+                    KeyCode::Enter => {
+                        let w = usize::from(session.viewport.width);
+                        let h = usize::from(session.viewport.height.saturating_sub(1));
+                        if overlays.can_confirm_overlay(w, h) {
+                            overlays.spawn_replace_plan(session);
+                        } else {
+                            session.status_message = Some(
+                                "Resize terminal to run replace — document unchanged".to_string(),
+                            );
+                        }
+                    }
                     KeyCode::Backspace => {
                         overlays.search.query.pop();
                         overlays.search.selected = 0;
@@ -504,7 +514,17 @@ fn handle_overlay_event(
                 },
                 OverlayKind::ReplaceWith => match key.code {
                     KeyCode::Tab | KeyCode::BackTab => overlays.kind = OverlayKind::ReplaceQuery,
-                    KeyCode::Enter => overlays.spawn_replace_plan(session),
+                    KeyCode::Enter => {
+                        let w = usize::from(session.viewport.width);
+                        let h = usize::from(session.viewport.height.saturating_sub(1));
+                        if overlays.can_confirm_overlay(w, h) {
+                            overlays.spawn_replace_plan(session);
+                        } else {
+                            session.status_message = Some(
+                                "Resize terminal to run replace — document unchanged".to_string(),
+                            );
+                        }
+                    }
                     KeyCode::Backspace => {
                         overlays.search.replacement.pop();
                     }
@@ -517,22 +537,27 @@ fn handle_overlay_event(
                     _ => {}
                 },
                 OverlayKind::PlanningReplace => {}
-                OverlayKind::ConfirmReplaceAll { .. } => match key.code {
-                    KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
-                        let w = usize::from(session.viewport.width);
-                        let h = usize::from(session.viewport.height.saturating_sub(1));
-                        if overlays.can_confirm_overlay(w, h) {
-                            overlays.confirm_pending_replace(session);
-                        } else {
-                            session.status_message = Some(
-                                "Resize terminal to confirm replace — document unchanged"
-                                    .to_string(),
-                            );
+                OverlayKind::ConfirmReplaceAll { .. } => {
+                    // Ignore key repeat so a held Enter/Y cannot auto-confirm bulk replace.
+                    if key.kind == KeyEventKind::Press {
+                        match key.code {
+                            KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
+                                let w = usize::from(session.viewport.width);
+                                let h = usize::from(session.viewport.height.saturating_sub(1));
+                                if overlays.can_confirm_overlay(w, h) {
+                                    overlays.confirm_pending_replace(session);
+                                } else {
+                                    session.status_message = Some(
+                                        "Resize terminal to confirm replace — document unchanged"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            KeyCode::Char('n' | 'N') => overlays.close(),
+                            _ => {}
                         }
                     }
-                    KeyCode::Char('n' | 'N') => overlays.close(),
-                    _ => {}
-                },
+                }
                 OverlayKind::None => {}
             }
             true
@@ -916,5 +941,50 @@ mod tests {
             })
             .expect("draw");
         }
+    }
+
+    #[test]
+    fn tiny_replace_and_repeat_key_confirm_are_blocked() {
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file("r.txt", b"a a a a a a\n".to_vec());
+        let mut session = DocumentSession::open_from_fs(
+            &fs,
+            "r.txt",
+            None,
+            HistoryLimits::default(),
+            3,
+            2,
+            false,
+        )
+        .expect("open");
+        let mut overlays = OverlayController::new(std::path::PathBuf::from("."));
+        overlays.open_replace();
+        overlays.search.query = "a".to_string();
+        overlays.search.replacement = "Z".to_string();
+
+        // Tiny terminal blocks Enter on ReplaceQuery (does not enter PlanningReplace).
+        let enter_press = Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+        ));
+        handle_overlay_event(&enter_press, &mut overlays, &mut session, &mut fs);
+        assert_eq!(overlays.kind, OverlayKind::ReplaceQuery);
+        assert!(session
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Resize terminal"));
+
+        // Repeat Enter must NOT auto-confirm ConfirmReplaceAll even on a full-size terminal.
+        session.viewport.resize(80, 24, 1);
+        overlays.kind = OverlayKind::ConfirmReplaceAll { count: 6 };
+        let enter_repeat = Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+        handle_overlay_event(&enter_repeat, &mut overlays, &mut session, &mut fs);
+        assert_eq!(overlays.kind, OverlayKind::ConfirmReplaceAll { count: 6 });
     }
 }

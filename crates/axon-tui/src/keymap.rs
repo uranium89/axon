@@ -31,6 +31,16 @@ impl KeyChord {
         key.code == self.code && key.modifiers == self.modifiers
     }
 
+    /// Return `true` for reserved/ambiguous terminal control chords that would
+    /// collide with Enter, Tab, Backspace, or SIGINT/quit handling.
+    pub fn is_reserved(&self) -> bool {
+        if self.modifiers == KeyModifiers::CONTROL {
+            matches!(self.code, KeyCode::Char('c' | 'h' | 'i' | 'j' | 'm' | '['))
+        } else {
+            false
+        }
+    }
+
     /// Human-readable label for status bars, help text, and the command palette.
     pub fn display(&self) -> String {
         let mut parts = Vec::new();
@@ -56,6 +66,11 @@ impl KeyChord {
     }
 
     /// Parse a simple chord string such as `"Ctrl+O"`, `"Alt+F"`, or `"F1"`.
+    ///
+    /// Rejects bare printable characters (including `"f"`/`"F"`), Shift-only
+    /// printable bindings (which would hijack uppercase typing), and reserved
+    /// terminal control chords (`Ctrl+C`, `Ctrl+H`, `Ctrl+I`, `Ctrl+J`,
+    /// `Ctrl+M`, `Ctrl+[`).
     pub fn parse(spec: &str) -> Option<Self> {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
@@ -74,28 +89,37 @@ impl KeyChord {
         }
         let k = key_part.to_ascii_lowercase();
         let code = if let Some(rest) = k.strip_prefix('f') {
-            if let Ok(n) = rest.parse::<u8>() {
+            if rest.is_empty() {
+                // Single letter 'f'/'F' — never bypass bare/Shift-only protection.
+                if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+                    return None;
+                }
+                KeyCode::Char('f')
+            } else if let Ok(n) = rest.parse::<u8>() {
                 if (1..=12).contains(&n) {
                     KeyCode::F(n)
                 } else {
                     return None;
                 }
-            } else if k.len() == 1 {
-                KeyCode::Char('f')
             } else {
                 return None;
             }
         } else if k.chars().count() == 1 {
             let ch = k.chars().next()?;
-            // Avoid accidentally binding bare printable typing characters to commands.
-            if modifiers.is_empty() {
+            // Require Ctrl or Alt so bare and Shift-only printable keys always type.
+            if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
                 return None;
             }
             KeyCode::Char(ch)
         } else {
             return None;
         };
-        Some(Self::new(code, modifiers))
+
+        let chord = Self::new(code, modifiers);
+        if chord.is_reserved() {
+            return None;
+        }
+        Some(chord)
     }
 }
 
@@ -130,17 +154,68 @@ impl Default for ShortcutConfig {
 
 impl ShortcutConfig {
     /// Load optional user overrides from `AXON_KEY_*` environment variables,
-    /// falling back safely to defaults on unset or invalid values.
+    /// falling back safely to defaults on unset, invalid, reserved, or
+    /// duplicate chords.
     pub fn from_env() -> Self {
+        let env_pairs = [
+            ("AXON_KEY_SAVE", std::env::var("AXON_KEY_SAVE").ok()),
+            ("AXON_KEY_QUIT", std::env::var("AXON_KEY_QUIT").ok()),
+            ("AXON_KEY_UNDO", std::env::var("AXON_KEY_UNDO").ok()),
+            ("AXON_KEY_REDO", std::env::var("AXON_KEY_REDO").ok()),
+            ("AXON_KEY_PICKER", std::env::var("AXON_KEY_PICKER").ok()),
+            ("AXON_KEY_PALETTE", std::env::var("AXON_KEY_PALETTE").ok()),
+            ("AXON_KEY_SEARCH", std::env::var("AXON_KEY_SEARCH").ok()),
+            ("AXON_KEY_REPLACE", std::env::var("AXON_KEY_REPLACE").ok()),
+        ];
+        Self::from_overrides(
+            env_pairs
+                .iter()
+                .map(|(k, v)| (*k, v.as_deref()))
+                .collect::<Vec<_>>()
+                .as_slice(),
+        )
+    }
+
+    /// Apply `(env_name, value)` overrides while rejecting invalid, reserved,
+    /// or duplicate chords so every command keeps a unique safe binding.
+    pub fn from_overrides(overrides: &[(&str, Option<&str>)]) -> Self {
         let mut cfg = Self::default();
-        apply_env(&mut cfg.save, "AXON_KEY_SAVE");
-        apply_env(&mut cfg.quit, "AXON_KEY_QUIT");
-        apply_env(&mut cfg.undo, "AXON_KEY_UNDO");
-        apply_env(&mut cfg.redo, "AXON_KEY_REDO");
-        apply_env(&mut cfg.file_picker, "AXON_KEY_PICKER");
-        apply_env(&mut cfg.command_palette, "AXON_KEY_PALETTE");
-        apply_env(&mut cfg.search, "AXON_KEY_SEARCH");
-        apply_env(&mut cfg.replace, "AXON_KEY_REPLACE");
+        for &(name, value) in overrides {
+            let Some(raw) = value else {
+                continue;
+            };
+            let Some(parsed) = KeyChord::parse(raw) else {
+                continue;
+            };
+            let all = [
+                cfg.save,
+                cfg.quit,
+                cfg.undo,
+                cfg.redo,
+                cfg.file_picker,
+                cfg.command_palette,
+                cfg.search,
+                cfg.replace,
+            ];
+            let slot = match name {
+                "AXON_KEY_SAVE" => &mut cfg.save,
+                "AXON_KEY_QUIT" => &mut cfg.quit,
+                "AXON_KEY_UNDO" => &mut cfg.undo,
+                "AXON_KEY_REDO" => &mut cfg.redo,
+                "AXON_KEY_PICKER" => &mut cfg.file_picker,
+                "AXON_KEY_PALETTE" => &mut cfg.command_palette,
+                "AXON_KEY_SEARCH" => &mut cfg.search,
+                "AXON_KEY_REPLACE" => &mut cfg.replace,
+                _ => continue,
+            };
+            if *slot == parsed {
+                continue;
+            }
+            // Reject duplicate chords so two actions never silently shadow each other.
+            if !all.contains(&parsed) {
+                *slot = parsed;
+            }
+        }
         cfg
     }
 
@@ -195,14 +270,6 @@ impl ShortcutConfig {
     }
 }
 
-fn apply_env(target: &mut KeyChord, name: &str) {
-    if let Ok(val) = std::env::var(name) {
-        if let Some(parsed) = KeyChord::parse(&val) {
-            *target = parsed;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,8 +311,12 @@ mod tests {
         assert_eq!(cfg.status_hint(false), "Ctrl+W save | Ctrl+E quit");
         assert_eq!(cfg.label_for(BoundCommand::OpenFilePicker), "Ctrl+O");
 
-        // Bare single letter rejected so typing is never hijacked.
-        assert_eq!(KeyChord::parse("q"), None);
+        // Reject bare keys (including 'f'/'F'), Shift-only printable keys, and reserved chords.
+        for rejected in [
+            "q", "f", "F", "Shift+A", "Shift+F", "Ctrl+C", "Ctrl+H", "Ctrl+I", "Ctrl+J", "Ctrl+M",
+        ] {
+            assert_eq!(KeyChord::parse(rejected), None, "should reject {rejected}");
+        }
         assert_eq!(
             KeyChord::parse("F1"),
             Some(KeyChord::new(KeyCode::F(1), KeyModifiers::NONE))
@@ -253,6 +324,29 @@ mod tests {
         assert_eq!(
             KeyChord::parse("Ctrl+F"),
             Some(KeyChord::new(KeyCode::Char('f'), KeyModifiers::CONTROL))
+        );
+        assert_eq!(
+            KeyChord::parse("Alt+F"),
+            Some(KeyChord::new(KeyCode::Char('f'), KeyModifiers::ALT))
+        );
+    }
+
+    #[test]
+    fn duplicate_and_reserved_overrides_fall_back_safely() {
+        let cfg = ShortcutConfig::from_overrides(&[
+            ("AXON_KEY_SAVE", Some("Ctrl+Q")),     // duplicates default Quit!
+            ("AXON_KEY_QUIT", Some("Ctrl+C")),     // reserved!
+            ("AXON_KEY_SEARCH", Some("f")),        // bare printable!
+            ("AXON_KEY_REPLACE", Some("Shift+R")), // Shift-only printable!
+            ("AXON_KEY_PICKER", Some("Ctrl+O")),   // valid unique override!
+        ]);
+        assert_eq!(cfg.save, ShortcutConfig::default().save);
+        assert_eq!(cfg.quit, ShortcutConfig::default().quit);
+        assert_eq!(cfg.search, ShortcutConfig::default().search);
+        assert_eq!(cfg.replace, ShortcutConfig::default().replace);
+        assert_eq!(
+            cfg.file_picker,
+            KeyChord::new(KeyCode::Char('o'), KeyModifiers::CONTROL)
         );
     }
 }

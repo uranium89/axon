@@ -133,7 +133,7 @@ pub fn scan_workspace_bounded(
             }
 
             if meta.is_dir() {
-                if depth < policy.max_depth {
+                if depth < policy.max_depth && is_contained_canonical(&canonical_root, &path) {
                     subdirs.push(path);
                 }
                 continue;
@@ -197,7 +197,9 @@ pub fn validate_picker_open_path(
         .map_err(|err| sanitize_control_chars(&format!("Workspace unavailable: {err}")))?;
     let sym_meta = fs::symlink_metadata(candidate)
         .map_err(|err| sanitize_control_chars(&format!("Cannot access file: {err}")))?;
-    if !policy.follow_symlinks && sym_meta.file_type().is_symlink() {
+    if !policy.follow_symlinks
+        && (sym_meta.file_type().is_symlink() || has_symlink_ancestor(&canonical_root, candidate))
+    {
         return Err("Refused symlink target".to_string());
     }
     let canonical_candidate = fs::canonicalize(candidate)
@@ -214,6 +216,22 @@ pub fn validate_picker_open_path(
         .to_str()
         .ok_or_else(|| "Refused non-UTF-8 file path".to_string())?;
     Ok(utf8.to_string())
+}
+
+fn has_symlink_ancestor(canonical_root: &Path, candidate: &Path) -> bool {
+    let Ok(rel) = candidate.strip_prefix(canonical_root) else {
+        return false;
+    };
+    let mut current = canonical_root.to_path_buf();
+    for component in rel.components() {
+        current.push(component);
+        if let Ok(meta) = fs::symlink_metadata(&current) {
+            if meta.file_type().is_symlink() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Filter entries using ASCII case-insensitive substring matching.
@@ -333,6 +351,26 @@ mod tests {
         fs::remove_file(&real).expect("rm");
         std::os::unix::fs::symlink(outside.join("secret.txt"), &real).expect("symlink replace");
         assert!(validate_picker_open_path(&root, &real, &policy).is_err());
+
+        // External symlink directory must never be traversed even when follow_symlinks=true.
+        let ext_dir_link = root.join("ext_dir");
+        std::os::unix::fs::symlink(&outside, &ext_dir_link).expect("ext dir symlink");
+        let follow = PickerPolicy {
+            follow_symlinks: true,
+            ..PickerPolicy::default()
+        };
+        let scan_follow = scan_workspace_bounded(&root, &follow, &CancelToken::new());
+        if let PickerScanState::Entries { items, .. } = scan_follow {
+            assert!(items.iter().all(|e| !e.display_path.contains("secret")));
+        }
+
+        // Internal symlink ancestor rejected when follow_symlinks=false.
+        let inner = root.join("inner");
+        fs::create_dir_all(&inner).expect("mkdir inner");
+        fs::write(inner.join("safe.txt"), "safe\n").expect("write safe");
+        let inner_link = root.join("inner_link");
+        std::os::unix::fs::symlink(&inner, &inner_link).expect("inner dir symlink");
+        assert!(validate_picker_open_path(&root, &inner_link.join("safe.txt"), &policy).is_err());
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
