@@ -1,0 +1,18 @@
+import unittest
+
+import tui_startup as bench
+
+
+class StartupTests(unittest.TestCase):
+    def test_nearest_rank(self):
+        result = bench.summary(list(range(30, 0, -1)))
+        self.assertEqual([result[k] for k in ("p50", "p95", "p99")], [15, 29, 30])
+
+    def test_first_frame_only(self):
+        row = bench.LINE.rstrip().replace(b" ", b"")
+        frame = row * 23 + b"\x1b[24;1Hfixture.txt | r0 | L1" + bench.END
+        bench.validate(frame)
+        for bad in (bench.END, frame[:-1], frame.replace(row, b"", 1),
+                    frame.replace(b"fixture.txt", b""), bench.END + frame):
+            with self.subTest(length=len(bad)), self.assertRaises(ValueError):
+                bench.validate(bad)
