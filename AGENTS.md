@@ -2,7 +2,7 @@
 Scope: entire repository. Axon uses Apache-2.0. Check the current workspace and CI configuration before planning changes.
 
 ## Mission and source of truth
-Build an original, fast, terminal-first editor with a single deterministic Rust core. Read [PRD.md](PRD.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [GitHub Milestones](https://github.com/uranium89/axon/milestones) before modifying code. Respect user instructions and scoped AGENTS.md files. If requirements conflict, surface the conflict and obtain a decision rather than inventing behavior. Do not silently change public APIs, scope, benchmark gates or licensing.
+Build an original, fast, terminal-first editor with a single deterministic Rust core. Read [PRD.md](PRD.md), [ARCHITECTURE.md](ARCHITECTURE.md), [docs/ux-guidelines.md](docs/ux-guidelines.md) (for UI/UX changes), and [GitHub Milestones](https://github.com/uranium89/axon/milestones) before modifying code. Respect user instructions and scoped AGENTS.md files. If requirements conflict, surface the conflict and obtain a decision rather than inventing behavior. Do not silently change public APIs, scope, benchmark gates or licensing.
 
 ## GitHub workflow for every agent
 Track live work in [Issues](https://github.com/uranium89/axon/issues) and [Milestones](https://github.com/uranium89/axon/milestones). Keep requirements, engineering rules and design decisions in the repository. Do not maintain a second Markdown backlog.
