@@ -124,6 +124,9 @@ impl Client {
             if stale() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
+            if start.elapsed() >= self.timeout {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             if msg.get("error").is_some() {
                 return Err(io::Error::other("LSP request failed"));
             }

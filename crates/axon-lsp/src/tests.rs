@@ -165,3 +165,20 @@ fn pull_diagnostics_and_late_cancellation() {
     client.poll().unwrap();
     assert_eq!(client.diagnostics(100).unwrap().len(), 1);
 }
+
+#[test]
+fn deadline_crossed_during_response_validation() {
+    let (mut client, server) = session();
+    client.timeout = Duration::from_millis(10);
+    server.reply(2, json!([]));
+    let mut checks = 0;
+    let result = client.completion(100, 0, || {
+        checks += 1;
+        if checks == 2 {
+            // The queued reply was received. Simulate a scheduler pause before delivery.
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        false
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+}
