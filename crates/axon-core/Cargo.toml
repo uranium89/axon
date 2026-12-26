@@ -10,3 +10,4 @@ workspace = true
 
 [dependencies]
 axon-buffer = { path = "../axon-buffer" }
+axon-platform = { path = "../axon-platform" }

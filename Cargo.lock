@@ -20,6 +20,7 @@ name = "axon-core"
 version = "0.0.0"
 dependencies = [
  "axon-buffer",
+ "axon-platform",
 ]
 
 [[package]]

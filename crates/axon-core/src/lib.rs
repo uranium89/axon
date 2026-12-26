@@ -5,6 +5,8 @@
 
 mod document;
 mod editor;
+mod persistence;
+mod search;
 mod selection;
 
 pub use axon_buffer::{
@@ -16,6 +18,14 @@ pub use document::{
 };
 pub use editor::{
     user_transaction, Command, Editor, EditorError, ViewSnapshot, ViewState, DEFAULT_TAB_WIDTH,
+};
+pub use persistence::{
+    checkpoint_recovery, clear_recovery, open_from_fs, reload_from_fs, restore_recovery,
+    save_to_fs, PersistenceError, ReloadOutcome, SavedState,
+};
+pub use search::{
+    find_matches, plan_replace_all, replace_all_in_document, CancelToken, ReplaceAllError,
+    SearchError, SearchMatch, SearchOptions,
 };
 pub use selection::{byte_to_utf16_position, move_offset, Movement, Selection, SelectionSet};
 
