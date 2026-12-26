@@ -211,6 +211,8 @@ pub struct VisualLine {
     pub line_index: Option<usize>,
     /// Tab-expanded, control-sanitized UTF-8 text fitting within `width` cells.
     pub text: String,
+    /// Viewport-relative half-open display column ranges selected on this row.
+    pub selected_cols: Vec<Range<usize>>,
     pub truncated_left: bool,
     pub truncated_right: bool,
 }
@@ -384,8 +386,7 @@ impl DocumentSession {
                     self.save_and_maybe_quit(fs);
                 }
                 EditorAction::PromptDiscard => {
-                    self.ui_mode = UiMode::Normal;
-                    self.viewport.should_quit = true;
+                    self.try_discard_and_quit();
                 }
                 EditorAction::PromptConfirm => match selected {
                     QuitChoice::Save => self.save_and_maybe_quit(fs),
@@ -394,8 +395,7 @@ impl DocumentSession {
                         self.status_message = Some("Quit cancelled — edits kept".to_string());
                     }
                     QuitChoice::Discard => {
-                        self.ui_mode = UiMode::Normal;
-                        self.viewport.should_quit = true;
+                        self.try_discard_and_quit();
                     }
                 },
                 // Ignore unrelated typing/navigation while confirmation modal is topmost.
@@ -405,6 +405,8 @@ impl DocumentSession {
         }
 
         match action {
+            // Paste inserts UTF-8 text verbatim via `Command::Insert` without
+            // silently normalizing existing file EOLs or BOM.
             EditorAction::Insert(text) | EditorAction::Paste(text) => {
                 self.dispatch_mutating(Command::Insert(text));
             }
@@ -479,6 +481,18 @@ impl DocumentSession {
         }
     }
 
+    fn try_discard_and_quit(&mut self) {
+        if usize::from(self.viewport.width) < MIN_VISIBLE_DISCARD_COLS || self.viewport.height == 0
+        {
+            self.ui_mode = UiMode::Normal;
+            self.status_message =
+                Some("Narrow view: resize to confirm discard — edits kept".to_string());
+        } else {
+            self.ui_mode = UiMode::Normal;
+            self.viewport.should_quit = true;
+        }
+    }
+
     fn dispatch_mutating(&mut self, command: Command) {
         if self.viewport.readonly {
             self.status_message = Some("Read-only: edits disabled".to_string());
@@ -543,6 +557,65 @@ impl DocumentSession {
         let mut frame = compose_frame(&snapshot, &self.viewport, &self.saved.path, is_dirty);
         frame.ui_mode = self.ui_mode;
 
+        if let Ok(doc) = self.editor.document(self.document) {
+            let buf = doc.buffer();
+            let left = self.viewport.left_col;
+            let width = usize::from(self.viewport.width);
+            let right = left.saturating_add(width);
+            for row in &mut frame.rows {
+                let Some(line_idx) = row.line_index else {
+                    continue;
+                };
+                let Ok(line_range) = buf.line_byte_range(line_idx) else {
+                    continue;
+                };
+                let line_content_len = buf
+                    .line_without_eol(line_idx)
+                    .map(|s| s.len_bytes())
+                    .unwrap_or(0);
+                let line_content_end = line_range.start.saturating_add(line_content_len);
+                let line_end_col = buf
+                    .byte_to_display_col(line_content_end, self.viewport.tab_width)
+                    .unwrap_or(0);
+
+                for sel in snapshot.selections.as_slice() {
+                    let sr = sel.range();
+                    if sr.start >= sr.end {
+                        continue;
+                    }
+                    // Skip selections that end at or before this line starts,
+                    // or start after this line ends.
+                    if sr.end <= line_range.start || sr.start >= line_range.end {
+                        continue;
+                    }
+                    let start_col = if sr.start <= line_range.start {
+                        0
+                    } else {
+                        buf.byte_to_display_col(
+                            sr.start.min(line_content_end),
+                            self.viewport.tab_width,
+                        )
+                        .unwrap_or(0)
+                    };
+                    let end_col = if sr.end >= line_range.end {
+                        // Indicate newline inclusion with 1 extra column when visible.
+                        line_end_col.saturating_add(1)
+                    } else {
+                        buf.byte_to_display_col(
+                            sr.end.min(line_content_end),
+                            self.viewport.tab_width,
+                        )
+                        .unwrap_or(line_end_col)
+                    };
+                    let vis_start = start_col.max(left);
+                    let vis_end = end_col.min(right);
+                    if vis_start < vis_end {
+                        row.selected_cols.push((vis_start - left)..(vis_end - left));
+                    }
+                }
+            }
+        }
+
         if self.viewport.height >= 1 {
             match self.ui_mode {
                 UiMode::ConfirmQuit { selected } => {
@@ -553,7 +626,14 @@ impl DocumentSession {
                 }
                 UiMode::Normal => {
                     if let Some(msg) = &self.status_message {
-                        let safe = sanitize_control_chars(msg);
+                        let prefix = if self.viewport.readonly && !msg.starts_with("[RO]") {
+                            "[RO] "
+                        } else if is_dirty && !msg.starts_with('*') {
+                            "* "
+                        } else {
+                            ""
+                        };
+                        let safe = sanitize_control_chars(&format!("{prefix}{msg}"));
                         let (clipped, _, _) = expand_and_clip_line(
                             &safe,
                             0,
@@ -616,30 +696,37 @@ pub fn format_save_error(err: &PersistenceError) -> String {
     sanitize_control_chars(&raw)
 }
 
+/// Minimum viewport width required before allowing destructive dirty discard.
+pub const MIN_VISIBLE_DISCARD_COLS: usize = 11;
+
 /// Format the dirty-quit confirmation prompt with explicit text markers for
 /// the selected action (never relying on color alone).
+///
+/// The currently selected action is rendered **first** on narrow terminals so
+/// pressing `Enter` can never silently execute a hidden destructive choice.
 pub fn format_quit_prompt(selected: QuitChoice, max_cols: usize) -> String {
-    let s = if selected == QuitChoice::Save {
-        "[>Save<]"
-    } else {
-        "[S]ave"
+    if max_cols == 0 {
+        return String::new();
+    }
+    let (active_full, active_short, others) = match selected {
+        QuitChoice::Save => ("[>Save<]", "[>S<]", "[K]eep [D]iscard"),
+        QuitChoice::KeepEditing => ("[>Keep editing<]", "[>K<]", "[S]ave [D]iscard"),
+        QuitChoice::Discard => ("[>Discard<]", "[>D<]", "[S]ave [K]eep"),
     };
-    let k = if selected == QuitChoice::KeepEditing {
-        "[>Keep editing<]"
-    } else {
-        "[K]eep editing"
-    };
-    let d = if selected == QuitChoice::Discard {
-        "[>Discard<]"
-    } else {
-        "[D]iscard"
-    };
-    let full = format!("Unsaved: {s} {k} {d} (Esc cancel)");
-    let compact = format!("{s} {k} {d}");
+    let full = format!("Unsaved: {active_full} {others} (Esc cancel)");
+    let medium = format!("{active_full} {others}");
+    let narrow = format!("{active_full} S/K/D/Esc");
+    let tiny = format!("{active_short} S/K/D");
     let candidate = if full.width() <= max_cols {
         full
+    } else if medium.width() <= max_cols {
+        medium
+    } else if narrow.width() <= max_cols {
+        narrow
+    } else if active_full.width() <= max_cols {
+        active_full.to_string()
     } else {
-        compact
+        tiny
     };
     let (clipped, _, _) = expand_and_clip_line(&candidate, 0, max_cols, DEFAULT_TAB_WIDTH);
     clipped
@@ -663,6 +750,7 @@ pub fn compose_frame(
             rows.push(VisualLine {
                 line_index: Some(snapshot.line_range.start.saturating_add(i)),
                 text,
+                selected_cols: Vec::new(),
                 truncated_left,
                 truncated_right,
             });
@@ -670,6 +758,7 @@ pub fn compose_frame(
             rows.push(VisualLine {
                 line_index: None,
                 text: String::new(),
+                selected_cols: Vec::new(),
                 truncated_left: false,
                 truncated_right: false,
             });
@@ -1171,5 +1260,68 @@ mod tests {
         let tiny = format_status_for_width(long_path, &snap, &vp_tiny, false, 10);
         assert!(tiny.width() <= 10, "tiny={tiny:?}");
         assert!(!tiny.contains('\x1b'));
+    }
+
+    #[test]
+    fn narrow_quit_prompt_keeps_selected_first_and_blocks_invisible_discard() {
+        for width in [0usize, 1, 10, 11, 20, 40] {
+            let p = format_quit_prompt(QuitChoice::Discard, width);
+            assert!(p.width() <= width, "width={width} prompt={p:?}");
+            if width >= MIN_VISIBLE_DISCARD_COLS {
+                assert!(
+                    p.starts_with("[>Discard<]") || p.contains("[>Discard<]"),
+                    "width={width} prompt={p:?}"
+                );
+            }
+        }
+
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file("guard.txt", b"base\n".to_vec());
+        let mut session = DocumentSession::open_from_fs(
+            &fs,
+            "guard.txt",
+            None,
+            HistoryLimits::default(),
+            8, // narrower than MIN_VISIBLE_DISCARD_COLS (10)
+            3,
+            false,
+        )
+        .expect("open");
+        session.apply_action(EditorAction::Insert("!".to_string()), &mut fs);
+        assert!(session.is_dirty());
+
+        // Even selecting Discard and pressing Enter or 'd' refuses to discard invisibly.
+        session.apply_action(EditorAction::Quit, &mut fs);
+        session.apply_action(EditorAction::PromptNext, &mut fs); // Discard
+        assert_eq!(
+            session.ui_mode,
+            UiMode::ConfirmQuit {
+                selected: QuitChoice::Discard
+            }
+        );
+        session.apply_action(EditorAction::PromptConfirm, &mut fs);
+        assert!(!session.viewport.should_quit);
+        assert!(session.is_dirty());
+        assert_eq!(session.ui_mode, UiMode::Normal);
+
+        // Transient error/status message keeps explicit dirty '*' prefix.
+        let f = session.frame().expect("frame");
+        assert!(
+            f.status.as_deref().unwrap_or("").starts_with("* "),
+            "status={:?}",
+            f.status
+        );
+
+        // At width >= 10, explicit Discard proceeds.
+        session.apply_action(
+            EditorAction::Resize {
+                width: 40,
+                height: 5,
+            },
+            &mut fs,
+        );
+        session.apply_action(EditorAction::Quit, &mut fs);
+        session.apply_action(EditorAction::PromptDiscard, &mut fs);
+        assert!(session.viewport.should_quit);
     }
 }

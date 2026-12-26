@@ -32,6 +32,7 @@ use std::time::Duration;
 pub struct Theme {
     pub surface: Style,
     pub text: Style,
+    pub selection: Style,
     pub empty_hint: Style,
     pub status_bar: Style,
     pub prompt_bar: Style,
@@ -42,6 +43,8 @@ impl Default for Theme {
         Self {
             surface: Style::default(),
             text: Style::default(),
+            // Non-color-only indicator so selection remains legible on monochrome terminals.
+            selection: Style::default().add_modifier(Modifier::REVERSED | Modifier::UNDERLINED),
             empty_hint: Style::default().add_modifier(Modifier::DIM),
             status_bar: Style::default()
                 .fg(Color::Black)
@@ -91,6 +94,24 @@ pub fn render_frame(frame: &mut Frame<'_>, view: &ViewportFrame, theme: &Theme) 
         if let Some((cx, cy)) = view.caret_screen {
             if cx < area.width && cy < area.height {
                 frame.set_cursor_position(Position::new(area.x + cx, area.y + cy));
+            }
+        }
+
+        // Apply semantic selection modifiers directly on rendered cells so wide
+        // glyphs, combining marks, tabs, and trailing newline indicators align
+        // accurately with display columns.
+        let buf = frame.buffer_mut();
+        for (y_off, row) in view.rows.iter().take(usize::from(area.height)).enumerate() {
+            if row.selected_cols.is_empty() {
+                continue;
+            }
+            let y = area.y + y_off as u16;
+            for range in &row.selected_cols {
+                let start_x = range.start.min(usize::from(area.width)) as u16;
+                let end_x = range.end.min(usize::from(area.width)) as u16;
+                for x in start_x..end_x {
+                    buf[(area.x + x, y)].set_style(theme.selection);
+                }
             }
         }
     }
@@ -481,5 +502,77 @@ mod tests {
             assert_eq!(terminal.backend().buffer().area.width, w);
             assert_eq!(terminal.backend().buffer().area.height, h);
         }
+    }
+
+    #[test]
+    fn test_backend_renders_selection_modifiers_and_replace_undo() {
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file("sel.txt", "a\t界\nxyz\n".as_bytes().to_vec());
+        let mut session = DocumentSession::open_from_fs(
+            &fs,
+            "sel.txt",
+            None,
+            HistoryLimits::default(),
+            20,
+            4,
+            false,
+        )
+        .expect("open");
+
+        // Reversed multi-line selection spanning from "x" on line 1 back to tab after "a" on line 0.
+        let original = "a\t界\nxyz\n";
+        let start = 1; // byte offset of '\t'
+        let end = "a\t界\nx".len();
+        session
+            .editor
+            .dispatch(
+                session.view,
+                axon_core::Command::SetSelection(axon_core::Selection::new(end, start)),
+            )
+            .expect("set reversed multiline selection");
+
+        let backend = TestBackend::new(20, 4);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let theme = Theme::default();
+        let f = session.frame().expect("frame");
+        terminal
+            .draw(|fr| render_frame(fr, &f, &theme))
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+
+        let sel_mod = Modifier::REVERSED | Modifier::UNDERLINED;
+        // 'a' at (0,0) is NOT selected; tab cols 1..4 and wide '界' lead cell 4 ARE selected.
+        assert!(!buf[(0, 0)].modifier.contains(sel_mod));
+        for x in 1..5 {
+            assert!(
+                buf[(x, 0)].modifier.contains(sel_mod),
+                "expected selected modifier at ({x}, 0), got {:?}",
+                buf[(x, 0)]
+            );
+        }
+        assert_eq!(buf[(4, 0)].symbol(), "界");
+        // 'x' at (0,1) IS selected; 'y' at (1,1) is NOT selected.
+        assert!(buf[(0, 1)].modifier.contains(sel_mod));
+        assert!(!buf[(1, 1)].modifier.contains(sel_mod));
+
+        // Replace selection and Undo back to exact original text.
+        session.apply_action(EditorAction::Insert("Q".to_string()), &mut fs);
+        assert_eq!(
+            session
+                .editor
+                .document(session.document)
+                .expect("doc")
+                .text(),
+            "aQyz\n"
+        );
+        session.apply_action(EditorAction::Undo, &mut fs);
+        assert_eq!(
+            session
+                .editor
+                .document(session.document)
+                .expect("doc")
+                .text(),
+            original
+        );
     }
 }

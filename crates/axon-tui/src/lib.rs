@@ -14,5 +14,5 @@ pub use ratatui_view::{map_crossterm_event, render_frame, run_viewer, CrosstermS
 pub use viewport::{
     compose_frame, expand_and_clip_line, format_quit_prompt, format_save_error, format_status,
     format_status_for_width, sanitize_control_chars, CaretPosition, DocumentSession, EditorAction,
-    InputEvent, QuitChoice, UiMode, Viewport, ViewportFrame, VisualLine,
+    InputEvent, QuitChoice, UiMode, Viewport, ViewportFrame, VisualLine, MIN_VISIBLE_DISCARD_COLS,
 };
