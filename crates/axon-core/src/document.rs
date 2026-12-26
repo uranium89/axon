@@ -434,7 +434,7 @@ impl Document {
         let mut changes = Vec::with_capacity(sorted.len());
         let mut byte_cost = 0usize;
 
-        for (edit, original) in sorted.iter().zip(originals.into_iter()) {
+        for (edit, original) in sorted.iter().zip(originals) {
             let new_start = (edit.start_byte as isize + delta) as usize;
             let new_end = new_start + edit.replacement.len();
             let old_len = edit.end_byte - edit.start_byte;

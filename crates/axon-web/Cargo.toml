@@ -11,3 +11,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 axon-core = { path = "../axon-core" }
+
+# The WASM smoke export uses #[no_mangle], which workspace unsafe_code forbids.
+[lints]
