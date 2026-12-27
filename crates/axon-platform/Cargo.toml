@@ -8,3 +8,8 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+# Reuse the already locked/audited rustix; Unix descriptor-relative journal
+# I/O only. No new external package or WASM dependency.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.7", default-features = false, features = ["std", "fs", "process"] }
