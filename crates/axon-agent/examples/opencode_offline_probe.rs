@@ -59,9 +59,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The Python host supervisor independently bounds the wall clock and
     // terminates the exact fixture container on any failure. This adapter
     // never logs raw peer text, auth descriptors, stderr or credentials.
-    let stdout = child.stdout.take().ok_or("missing fixture stdout")?;
+    let mut stdout = child.stdout.take().ok_or("missing fixture stdout")?;
     let stdin = child.stdin.take().ok_or("missing fixture stdin")?;
-    let mut connection = StdioClient::new(stdout, stdin);
+    // Borrow output instead of giving the adapter sole ownership: close its
+    // stdin to signal the agent, but retain the reader for a bounded drain
+    // while Docker relays final output/exit. No peer bytes are logged.
+    let mut connection = StdioClient::new(&mut stdout, stdin);
     let result = (|| -> Result<(), String> {
         connection
             .initialize()
@@ -118,6 +121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     })();
     connection.close();
+    drop(connection);
     if let Err(error) = result {
         // Kill only the attached Docker CLI; outer supervisor kills the
         // exact fixture container and confirms it is stopped.
@@ -125,11 +129,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = child.wait();
         return Err(error.into());
     }
-    if !child.wait()?.success() {
-        return Err("OpenCode attachment did not exit cleanly after EOF".into());
+    if let Err(error) = drain_tail(&mut stdout) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("bounded shutdown drain failed: {error}").into());
     }
-    println!("PASS: ACP stdin closure returned a clean exit");
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(format!(
+            "OpenCode attachment exited nonzero after EOF: {:?}",
+            status.code()
+        )
+        .into());
+    }
+    println!("PASS: ACP stdin closure, bounded stdout drain and clean attachment exit");
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn drain_tail(reader: &mut impl std::io::Read) -> std::io::Result<usize> {
+    let mut chunk = [0_u8; 8192];
+    let mut total = 0_usize;
+    // A separate small shutdown budget, no accumulation, no peer output.
+    loop {
+        let remaining = axon_agent::MAX_FRAME.saturating_sub(total);
+        let limit = chunk.len().min(remaining.saturating_add(1));
+        match reader.read(&mut chunk[..limit]) {
+            Ok(0) => return Ok(total),
+            Ok(n) if n <= remaining => total += n,
+            Ok(_) => return Err(std::io::Error::other("shutdown output limit exceeded")),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::drain_tail;
+    use std::io::{repeat, Cursor};
+
+    #[test]
+    fn drains_without_retaining_and_rejects_excess() {
+        assert_eq!(drain_tail(&mut Cursor::new(b"")).unwrap(), 0);
+        assert_eq!(drain_tail(&mut Cursor::new(b"last output")).unwrap(), 11);
+        assert!(drain_tail(&mut repeat(b'x')).is_err());
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
