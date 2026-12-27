@@ -618,6 +618,7 @@ impl OverlayController {
         ) {
             Ok(mut next) => {
                 next.status_message = Some(format!("Opened {}", entry.display_path));
+                next.local_clipboard = std::mem::take(&mut session.local_clipboard);
                 *session = next;
                 self.session_epoch = self.session_epoch.wrapping_add(1);
                 self.close();
@@ -665,6 +666,18 @@ impl OverlayController {
                     }
                     Err(message) => session.status_message = Some(message.into()),
                 }
+            }
+            PaletteCommand::CopyLocal => {
+                self.close();
+                session.apply_action(EditorAction::CopyLocal, fs);
+            }
+            PaletteCommand::CutLocal => {
+                self.close();
+                session.apply_action(EditorAction::CutLocal, fs);
+            }
+            PaletteCommand::PasteLocal => {
+                self.close();
+                session.apply_action(EditorAction::PasteLocal, fs);
             }
             PaletteCommand::Save => {
                 self.close();
