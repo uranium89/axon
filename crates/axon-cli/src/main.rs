@@ -32,6 +32,13 @@ fn main() -> ExitCode {
         }
         CliAction::Open { path, readonly } => open_and_run(&path, readonly, None),
         CliAction::OpenWithRecovery { path, directory } => open_recovery(&path, &directory),
+        CliAction::RecoveryList { directory } => recovery_list(&directory),
+        CliAction::RecoveryCopy {
+            directory,
+            key,
+            destination,
+            legacy,
+        } => recovery_copy(&directory, &key, &destination, legacy),
         CliAction::OpenWithOfflineAgent {
             path,
             readonly,
@@ -92,6 +99,110 @@ fn open_and_run(path: &str, requested_readonly: bool, offline_config: Option<&st
     }
 
     ExitCode::SUCCESS
+}
+
+#[cfg(not(target_os = "linux"))]
+fn recovery_list(_directory: &str) -> ExitCode {
+    eprintln!("axon: secure recovery preview is currently Linux-only");
+    ExitCode::FAILURE
+}
+#[cfg(not(target_os = "linux"))]
+fn recovery_copy(_directory: &str, _key: &str, _destination: &str, _legacy: bool) -> ExitCode {
+    eprintln!("axon: secure recovery preview is currently Linux-only");
+    ExitCode::FAILURE
+}
+
+#[cfg(target_os = "linux")]
+fn recovery_action_result(result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("axon: recovery: {}", sanitize_control_chars(&error));
+            ExitCode::FAILURE
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+fn existing_journal(
+    directory: &str,
+) -> Result<axon_platform::native::NativeRecoveryJournal, String> {
+    // Copy/list should never create a new empty directory for a typo.
+    let meta = std::fs::symlink_metadata(directory).map_err(|e| e.to_string())?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err("select an existing private recovery directory".into());
+    }
+    let journal = axon_platform::native::NativeRecoveryJournal::open(directory)
+        .map_err(|e| format!("{e:?}"))?;
+    journal
+        .lock_terminal_session()
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(journal)
+}
+#[cfg(target_os = "linux")]
+fn recovery_list(directory: &str) -> ExitCode {
+    use axon_platform::RecoveryJournal;
+    recovery_action_result((|| {
+        let journal = existing_journal(directory)?;
+        for key in journal.list_keys().map_err(|e| format!("{e:?}"))? {
+            println!("{key}");
+        }
+        Ok(())
+    })())
+}
+#[cfg(target_os = "linux")]
+fn recovery_copy(directory: &str, key: &str, destination: &str, legacy: bool) -> ExitCode {
+    use axon_platform::native::RecoveryCopyError;
+    use std::{
+        io::{self, BufRead, IsTerminal, Read, Write},
+        path::Path,
+    };
+    recovery_action_result((|| {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Err("copy requires an interactive terminal".into());
+        }
+        let journal = existing_journal(directory)?;
+        let plan = journal
+            .prepare_recovery_copy(key, Path::new(destination), legacy)
+            .map_err(|e| format!("{e:?}"))?;
+        println!(
+            "Recovery copy review · key: {}",
+            sanitize_control_chars(key)
+        );
+        if plan.legacy() {
+            println!("Legacy payload-only salvage: target and base metadata are unverified and not used.");
+        } else if let Some(source) = plan.source() {
+            println!("Recorded original (not opened or changed): {source:?}");
+        }
+        println!("New destination: {:?}", plan.destination());
+        println!(
+            "Payload: {} bytes · SHA-256 {}",
+            plan.len(),
+            plan.payload_hash()
+        );
+        println!(
+            "Record SHA-256: {}\nReview SHA-256: {}",
+            plan.record_hash(),
+            plan.digest()
+        );
+        print!("Type EXPORT to create only the new copy, or Enter to cancel: ");
+        io::stdout().flush().map_err(|e| e.to_string())?;
+        let mut answer = String::new();
+        io::stdin()
+            .lock()
+            .take(64)
+            .read_line(&mut answer)
+            .map_err(|e| e.to_string())?;
+        if answer.trim_end_matches(['\r', '\n']) != "EXPORT" {
+            println!("Export cancelled; checkpoint unchanged.");
+            return Ok(());
+        }
+        let digest = plan.digest();
+        match plan.publish(digest) {
+            Ok(())=>{println!("Copy published; checkpoint retained.");Ok(())},
+            Err(RecoveryCopyError::PublishedUnverified)=>Err("Copy was published but durability/location could not be verified; inspect before retrying. Checkpoint retained.".into()),
+            Err(e)=>Err(format!("No copy published: {e:?}; checkpoint retained")),
+        }
+    })())
 }
 
 #[cfg(not(target_os = "linux"))]
