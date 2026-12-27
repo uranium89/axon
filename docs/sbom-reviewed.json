@@ -1,0 +1,43 @@
+{
+  "created": "2026-12-27T09:44:16Z",
+  "graphs": [
+    {
+      "dependency_edges": 187,
+      "package": "axon-cli",
+      "packages": 95,
+      "sha256": "702b70ab5daf323ee7ed49e69ebb34195b91c10e67514d461c3515d664acfc65",
+      "target": "x86_64-unknown-linux-gnu"
+    },
+    {
+      "dependency_edges": 173,
+      "package": "axon-cli",
+      "packages": 89,
+      "sha256": "d1aad4d8ce44911d60a05a146d31afa83f68e2f0cd5b18fc693352729be4cf04",
+      "target": "x86_64-pc-windows-msvc"
+    },
+    {
+      "dependency_edges": 188,
+      "package": "axon-cli",
+      "packages": 94,
+      "sha256": "4842338075d836959076e4e5a58f9108875a7427bf9da61001f28a9e6896bcce",
+      "target": "aarch64-apple-darwin"
+    },
+    {
+      "dependency_edges": 188,
+      "package": "axon-cli",
+      "packages": 94,
+      "sha256": "4842338075d836959076e4e5a58f9108875a7427bf9da61001f28a9e6896bcce",
+      "target": "x86_64-apple-darwin"
+    },
+    {
+      "dependency_edges": 36,
+      "package": "axon-web",
+      "packages": 25,
+      "sha256": "59e76ef039fa0cd328e815b38d500d46c79e17836ad3326782aae4ae2de12194",
+      "target": "wasm32-unknown-unknown"
+    }
+  ],
+  "license_inventory_sha256": "5c400635e222e2cd46024cfc6d78839253db88a1c3d64b79e375bc7e43b27248",
+  "lock_sha256": "b27bb4e229bdf9e3f721ef9159e4471e4dc689451dc39d89e7e7107bb3cf3b02",
+  "schema": 1
+}
