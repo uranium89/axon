@@ -54,11 +54,22 @@ pub struct Authority {
     high_water: u64,
     recent: VecDeque<Cached>,
     retained: usize,
+    document_limit: usize,
 }
 
 impl Authority {
     pub fn new(binding: Binding, text: String) -> Result<Self, Fault> {
-        if text.len() > MAX_DOCUMENT {
+        Self::with_document_limit(binding, text, MAX_DOCUMENT)
+    }
+
+    /// Host-selected tighter bound for a small private preview; never raises
+    /// the global wire/document limit or accepts a client-selected bound.
+    pub fn with_document_limit(
+        binding: Binding,
+        text: String,
+        limit: usize,
+    ) -> Result<Self, Fault> {
+        if limit > MAX_DOCUMENT || text.len() > limit {
             return Err(Fault::DocumentLimit);
         }
         Ok(Self {
@@ -77,6 +88,7 @@ impl Authority {
             high_water: 0,
             recent: VecDeque::new(),
             retained: 0,
+            document_limit: limit,
         })
     }
 
@@ -259,7 +271,7 @@ impl Authority {
         let buf = self.doc.buffer();
         buf.validate_range(&(start..end))
             .map_err(|_| Rejection::InvalidRange)?;
-        if buf.len_bytes() - (end - start) + text.len() > MAX_DOCUMENT {
+        if buf.len_bytes() - (end - start) + text.len() > self.document_limit {
             return Err(Rejection::DocumentLimit);
         }
         let change = self
