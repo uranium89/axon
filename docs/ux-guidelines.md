@@ -185,3 +185,25 @@ terminal mode for verified worker cleanup. An unverified owned lease blocks
 further turns and must be recovered explicitly. No real provider/model/auth
 or remote filesystem access. Synthetic disposable CI only exercises the
 actual keyboard flow; this is not a provider-enabled release.
+
+### Independently review a proposed patch (#100)
+
+A cleanly completed offline turn may return one exact JSON object, for example
+(the byte coordinates are absolute, not relative to the selection):
+
+```json
+{"kind":"axon.patch.v1","path":"fixture.txt","revision":0,"edits":[{"startByte":15,"endByte":18,"replacement":"中"}]}
+```
+
+Only this strict envelope is recognized; plain text, Markdown, other fields,
+wrong path/revision, out-of-selection ranges, split UTF-8/CRLF boundaries,
+overlap and excessive sizes remain untrusted text. No generated commands
+are interpreted. After verified cleanup, F10 stages a proposal against the
+current document and original approved context. Review the escaped exact
+hunks, selected before/after and independent patch digest; the same complete
+contiguous page and resize gate applies. Only F11 confirms that exact patch
+and applies one undoable transaction in RAM. Enter and F9 do not apply a
+patch. Esc rejects it; Ctrl+Z undoes a committed change in the editor.
+Read-only and stale documents are refused. Saving remains a separate normal
+editor action. The offline fixture exercises both acceptance and refusal;
+there is no provider credential or real model execution.
