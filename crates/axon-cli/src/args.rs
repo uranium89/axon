@@ -11,6 +11,11 @@ use std::fmt;
 pub enum CliAction {
     /// Open a document in the terminal viewport.
     Open { path: String, readonly: bool },
+    OpenWithOfflineAgent {
+        path: String,
+        readonly: bool,
+        config: String,
+    },
     /// Print usage text and exit with status 0.
     Help,
     /// Print version text and exit with status 0.
@@ -22,6 +27,7 @@ pub enum CliAction {
 pub enum CliError {
     /// No document path was provided.
     MissingPath,
+    MissingAgentConfig,
     /// More than one positional path argument was provided.
     UnexpectedArg(String),
     /// An unrecognized option flag was provided.
@@ -34,6 +40,7 @@ impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingPath => f.write_str("missing document path (run `axon --help` for usage)"),
+            Self::MissingAgentConfig => f.write_str("missing explicit offline agent config path"),
             Self::UnexpectedArg(arg) => write!(f, "unexpected positional argument: {arg}"),
             Self::UnknownFlag(flag) => write!(f, "unknown option: {flag}"),
             Self::InvalidUtf8Arg => f.write_str("argument is not valid UTF-8"),
@@ -58,6 +65,7 @@ Arguments:
 
 Options:
   -r, --readonly      Open document in read-only mode
+  --offline-agent-config <PATH>  Opt-in Linux offline agent; F8 prompt, F9 approve
   -h, --help          Print help information
   -V, --version       Print version information
   --                  Treat remaining arguments as positional paths
@@ -71,9 +79,11 @@ where
 {
     let mut readonly = false;
     let mut path: Option<String> = None;
+    let mut config: Option<String> = None;
     let mut after_double_dash = false;
 
-    for raw in args {
+    let mut args = args.into_iter();
+    while let Some(raw) = args.next() {
         let os: OsString = raw.into();
         let text = os_to_utf8(&os)?;
 
@@ -89,6 +99,18 @@ where
                     readonly = true;
                     continue;
                 }
+                "--offline-agent-config" => {
+                    if config.is_some() {
+                        return Err(CliError::UnexpectedArg(text.into()));
+                    }
+                    let value: OsString = args.next().ok_or(CliError::MissingAgentConfig)?.into();
+                    let value = os_to_utf8(&value)?;
+                    if value.is_empty() || value.starts_with('-') {
+                        return Err(CliError::MissingAgentConfig);
+                    }
+                    config = Some(value.to_owned());
+                    continue;
+                }
                 flag if flag.starts_with('-') && flag != "-" => {
                     return Err(CliError::UnknownFlag(flag.to_string()));
                 }
@@ -102,9 +124,14 @@ where
         path = Some(text.to_string());
     }
 
-    match path {
-        Some(path) => Ok(CliAction::Open { path, readonly }),
-        None => Err(CliError::MissingPath),
+    match (path, config) {
+        (Some(path), Some(config)) => Ok(CliAction::OpenWithOfflineAgent {
+            path,
+            readonly,
+            config,
+        }),
+        (Some(path), None) => Ok(CliAction::Open { path, readonly }),
+        (None, _) => Err(CliError::MissingPath),
     }
 }
 
@@ -115,6 +142,36 @@ fn os_to_utf8(os: &OsStr) -> Result<&str, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_offline_profile_only() {
+        assert_eq!(
+            parse_args(["--offline-agent-config", "profile.json", "code.rs"]),
+            Ok(CliAction::OpenWithOfflineAgent {
+                path: "code.rs".into(),
+                readonly: false,
+                config: "profile.json".into()
+            })
+        );
+        assert_eq!(
+            parse_args(["code.rs", "--offline-agent-config"]),
+            Err(CliError::MissingAgentConfig)
+        );
+        assert_eq!(
+            parse_args(["--offline-agent-config", "--readonly", "code.rs"]),
+            Err(CliError::MissingAgentConfig)
+        );
+        assert!(matches!(
+            parse_args([
+                "--offline-agent-config",
+                "a",
+                "--offline-agent-config",
+                "b",
+                "code.rs"
+            ]),
+            Err(CliError::UnexpectedArg(_))
+        ));
+    }
 
     #[test]
     fn parses_open_path() {
