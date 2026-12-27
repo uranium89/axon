@@ -200,12 +200,13 @@ stage one proposed patch targeting an existing document in that bundle:
    On success publish the staged state once and map all attached views
    through the original core ChangeSet. Normal history budget policy can
    still evict older groups. No changes are saved to disk.
-5. Known pre-existing raw core issue [#63](https://github.com/uranium89/axon/issues/63):
-   a valid adjacent edit batch can create a transient CRLF during reverse
-   application and partially mutate raw core before returning an error.
-   This staged agent path protects the original editor in that case (a
-   regression test covers it), but does not claim to fix general raw
-   transactions. Prioritize the separate core fix before further features.
+5. Historical raw core issue [#63](https://github.com/uranium89/axon/issues/63):
+   a valid adjacent edit batch previously could create a transient CRLF
+   during reverse application and partially mutate raw core before returning
+   an error. The separate atomic-batch fix validates original coordinates,
+   stages intermediate edits privately and verifies exact undo/redo.
+   The agent regression now requires the reviewed batch to succeed with
+   exact text and undo; staged protection remains in place for other errors.
 
 Verification: scoped agent/core/protocol tests, exact Unicode/CRLF and view
 mapping, single undo/redo, stale edits even after undo, wrong/reordered/outside
