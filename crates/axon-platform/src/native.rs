@@ -22,6 +22,10 @@ use crate::{
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(target_os = "linux")]
+mod bounded_regular;
+#[cfg(target_os = "linux")]
+pub use bounded_regular::{read_trusted_bounded_regular, BoundedRegularReadError};
 mod journal;
 mod workspace;
 #[cfg(test)]
