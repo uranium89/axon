@@ -15,8 +15,10 @@ use gpui::{
 };
 use gpui_platform::application;
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
+    rc::Rc,
 };
 
 const DEMO: &str =
@@ -155,6 +157,68 @@ fn plain_clipboard(item: ClipboardItem) -> Result<String, &'static str> {
     Ok(text)
 }
 
+/// Display transformation with reversible scalar-boundary mapping. Never
+/// infer byte offsets from codepoint count, fixed cells or escaped text length.
+struct VisualLine {
+    text: String,
+    boundaries: Vec<(usize, usize)>,
+}
+impl VisualLine {
+    fn new(raw: &str) -> Self {
+        let mut text = String::new();
+        let mut boundaries = vec![(0, 0)];
+        for (at, ch) in raw.char_indices() {
+            match ch {
+                '\t' => text.push_str("    "),
+                ch if ch.is_control()
+                    || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+                {
+                    text.extend(ch.escape_default())
+                }
+                ch => text.push(ch),
+            }
+            boundaries.push((at + ch.len_utf8(), text.len()));
+        }
+        Self { text, boundaries }
+    }
+    fn display_for_raw(&self, raw: usize) -> Option<usize> {
+        self.boundaries
+            .binary_search_by_key(&raw, |&(r, _)| r)
+            .ok()
+            .map(|at| self.boundaries[at].1)
+    }
+    fn raw_for_display(&self, display: usize) -> usize {
+        let at = self.boundaries.partition_point(|&(_, d)| d < display);
+        let Some(&(right, rd)) = self.boundaries.get(at) else {
+            return self.boundaries.last().unwrap().0;
+        };
+        if at == 0 || rd == display {
+            return right;
+        }
+        let (left, ld) = self.boundaries[at - 1];
+        if display - ld <= rd - display {
+            left
+        } else {
+            right
+        }
+    }
+}
+struct RowHit {
+    bounds: Bounds<gpui::Pixels>,
+    document: DocumentId,
+    revision: Revision,
+    line_start: usize,
+    visual: VisualLine,
+    layout: gpui::ShapedLine,
+}
+#[derive(Clone, Copy)]
+struct PointerDrag {
+    view: ViewId,
+    document: DocumentId,
+    revision: Revision,
+    anchor: usize,
+}
+
 struct Desktop {
     model: WorkspaceEditor,
     demo_documents: BTreeSet<DocumentId>,
@@ -165,6 +229,8 @@ struct Desktop {
     pending_paste: Option<(u64, PasteTarget)>,
     paste_inflight: bool,
     rows: usize,
+    row_hits: Rc<RefCell<BTreeMap<(ViewId, usize), RowHit>>>,
+    pointer_drag: Option<PointerDrag>,
     scroll_remainders: BTreeMap<ViewId, f32>,
     smoke_file: Option<SmokeFile>,
     smoke_previous: Option<DocumentId>,
@@ -232,6 +298,8 @@ impl Desktop {
             pending_paste: None,
             paste_inflight: false,
             rows: 22,
+            row_hits: Rc::new(RefCell::new(BTreeMap::new())),
+            pointer_drag: None,
             scroll_remainders: BTreeMap::new(),
             smoke_file: smoke.then(SmokeFile::create),
             smoke_previous: None,
@@ -246,6 +314,7 @@ impl Desktop {
 
     fn begin_open(&mut self) {
         self.cancel_paste();
+        self.pointer_drag = None;
         if self.pending_close.is_some() || self.open_gate.phase != OpenPhase::Idle {
             return;
         }
@@ -749,6 +818,7 @@ impl Desktop {
         let control = m.control && !m.alt && !m.platform;
         // Any subsequent keystroke cancels the prior paste request, including
         // navigation away and back before a slow platform reply.
+        self.pointer_drag = None;
         let cancelled = self.cancel_paste();
         if cancelled && k.key == "escape" {
             cx.notify();
@@ -958,58 +1028,235 @@ impl Desktop {
         }
     }
 
+    fn hit_offset(
+        &self,
+        view: ViewId,
+        point: gpui::Point<gpui::Pixels>,
+        drag: bool,
+    ) -> Option<(DocumentId, Revision, usize)> {
+        let state = self.model.editor().view(view).ok()?;
+        let doc = self.model.editor().document(state.document).ok()?;
+        let hits = self.row_hits.borrow();
+        let hit = hits
+            .iter()
+            .find(|((v, _), hit)| {
+                *v == view
+                    && hit.document == state.document
+                    && hit.revision == doc.revision()
+                    && point.y >= hit.bounds.top()
+                    && point.y < hit.bounds.bottom()
+                    && (drag || hit.bounds.contains(&point))
+            })?
+            .1;
+        let x = (point.x - hit.bounds.left()).max(px(0.));
+        let raw = hit
+            .visual
+            .raw_for_display(hit.layout.closest_index_for_x(x));
+        let byte = hit.line_start.checked_add(raw)?;
+        let buffer = doc.buffer();
+        let byte = if buffer.is_grapheme_boundary(byte) {
+            byte
+        } else {
+            let left = buffer.prev_grapheme_boundary(byte);
+            let right = buffer.next_grapheme_boundary(byte);
+            let lx = hit
+                .visual
+                .display_for_raw(left.saturating_sub(hit.line_start))
+                .map(|i| hit.layout.x_for_index(i));
+            let rx = hit
+                .visual
+                .display_for_raw(right.saturating_sub(hit.line_start))
+                .map(|i| hit.layout.x_for_index(i));
+            match (lx, rx) {
+                (Some(lx), Some(rx)) if f32::from(x - lx).abs() > f32::from(x - rx).abs() => right,
+                (Some(_), _) => left,
+                (_, Some(_)) => right,
+                _ => return None,
+            }
+        };
+        Some((state.document, doc.revision(), byte))
+    }
+    fn pointer_down(&mut self, view: ViewId, point: gpui::Point<gpui::Pixels>, shift: bool) {
+        self.cancel_paste();
+        self.pointer_drag = None;
+        if self.pending_close.is_some() || self.open_gate.phase != OpenPhase::Idle {
+            return;
+        }
+        if self.model.focus_view(view).is_err() {
+            return;
+        }
+        let Some((document, revision, byte)) = self.hit_offset(view, point, false) else {
+            return;
+        };
+        let anchor = if shift {
+            self.model
+                .editor()
+                .view(view)
+                .unwrap()
+                .selections
+                .primary()
+                .anchor
+        } else {
+            byte
+        };
+        if self
+            .model
+            .dispatch(view, Command::SetSelection(Selection::new(anchor, byte)))
+            .is_ok()
+        {
+            self.pointer_drag = Some(PointerDrag {
+                view,
+                document,
+                revision,
+                anchor,
+            });
+        }
+    }
+    fn pointer_move(&mut self, view: ViewId, event: &gpui::MouseMoveEvent) -> bool {
+        let Some(drag) = self.pointer_drag else {
+            return false;
+        };
+        if !event.dragging() {
+            self.pointer_drag = None;
+            return false;
+        }
+        if drag.view != view || self.model.active_view() != Some(view) {
+            return false;
+        }
+        let Some((document, revision, byte)) = self.hit_offset(view, event.position, true) else {
+            return false;
+        };
+        if document != drag.document || revision != drag.revision {
+            self.pointer_drag = None;
+            return false;
+        }
+        let next = Selection::new(drag.anchor, byte);
+        if self
+            .model
+            .editor()
+            .view(view)
+            .ok()
+            .is_some_and(|state| state.selections.primary() == next)
+        {
+            return false;
+        }
+        self.model
+            .dispatch(view, Command::SetSelection(next))
+            .is_ok()
+    }
+
     fn line_row(&self, view: ViewId, index: usize, line: &str) -> gpui::Div {
-        let state = self.model.editor().view(view).ok();
-        let doc = state.and_then(|v| self.model.editor().document(v.document).ok());
-        let sel = state
-            .map(|v| v.selections.primary())
-            .unwrap_or(Selection::caret(0));
-        let caret = doc.and_then(|d| {
-            d.buffer()
-                .byte_to_position(sel.head, PositionEncoding::Utf8)
-                .ok()
-        });
+        let state = self.model.editor().view(view).expect("rendered view");
+        let doc = self
+            .model
+            .editor()
+            .document(state.document)
+            .expect("rendered document");
+        let sel = state.selections.primary();
+        let caret = doc
+            .buffer()
+            .byte_to_position(sel.head, PositionEncoding::Utf8)
+            .ok();
         let active_line =
             caret.is_some_and(|p| p.line == index) && self.model.active_view() == Some(view);
-        let mut content = div()
-            .flex()
-            .items_center()
-            .flex_1()
-            .overflow_hidden()
-            .font_family("monospace");
         let line_start = doc
-            .and_then(|d| d.buffer().line_byte_range(index).ok())
-            .map(|r| r.start)
-            .unwrap_or(0);
+            .buffer()
+            .line_byte_range(index)
+            .expect("visible line")
+            .start;
         let range = sel.range();
         let selected_start = range.start.saturating_sub(line_start).min(line.len());
         let selected_end = range.end.saturating_sub(line_start).min(line.len());
-        if !sel.is_empty()
-            && selected_start < selected_end
-            && line.is_char_boundary(selected_start)
-            && line.is_char_boundary(selected_end)
-        {
-            content = content
-                .child(visible(&line[..selected_start]))
-                .child(
-                    div()
-                        .bg(rgb(SELECTED))
-                        .child(visible(&line[selected_start..selected_end])),
-                )
-                .child(visible(&line[selected_end..]));
-        } else if active_line {
-            let col = caret.unwrap().column.min(line.len());
-            if line.is_char_boundary(col) {
-                content = content
-                    .child(visible(&line[..col]))
-                    .child(div().w(px(2.)).h(px(18.)).bg(rgb(ACCENT)))
-                    .child(visible(&line[col..]));
-            } else {
-                content = content.child(visible(line));
-            }
+        let caret_col = if active_line && sel.is_empty() {
+            caret.map(|p| p.column.min(line.len()))
         } else {
-            content = content.child(visible(line));
-        }
+            None
+        };
+        let visual = VisualLine::new(line);
+        let selection = visual
+            .display_for_raw(selected_start)
+            .zip(visual.display_for_raw(selected_end))
+            .filter(|(a, b)| a < b);
+        let caret_index = caret_col.and_then(|col| visual.display_for_raw(col));
+        let document = doc.id();
+        let revision = doc.revision();
+        let hits = self.row_hits.clone();
+        let smoke = self.smoke;
+        let content = gpui::canvas(
+            move |_, window, _| {
+                let run = gpui::TextRun {
+                    len: visual.text.len(),
+                    font: gpui::font("monospace"),
+                    color: rgb(TEXT).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let layout = window.text_system().shape_line(
+                    visual.text.clone().into(),
+                    px(14.),
+                    &[run],
+                    None,
+                );
+                (visual, layout)
+            },
+            move |bounds, (visual, layout), window, cx| {
+                if let Some((a, b)) = selection {
+                    let x1 = layout.x_for_index(a);
+                    let x2 = layout.x_for_index(b);
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            gpui::point(bounds.left() + x1.min(x2), bounds.top()),
+                            size((x1 - x2).abs(), bounds.size.height),
+                        ),
+                        rgb(SELECTED),
+                    ));
+                }
+                if layout
+                    .paint(
+                        bounds.origin,
+                        px(ROW_HEIGHT),
+                        gpui::TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .is_err()
+                {
+                    assert!(!smoke, "native synthetic shaped row paint failed");
+                    // Refuse input for a failed paint rather than placing a caret
+                    // against invisible text. No document contents in logs.
+                    eprintln!("Axon: native row paint unavailable");
+                    return;
+                }
+                if let Some(caret) = caret_index {
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            gpui::point(
+                                bounds.left() + layout.x_for_index(caret),
+                                bounds.top() + px(2.),
+                            ),
+                            size(px(2.), px(ROW_HEIGHT - 4.)),
+                        ),
+                        rgb(ACCENT),
+                    ));
+                }
+                hits.borrow_mut().insert(
+                    (view, index),
+                    RowHit {
+                        bounds,
+                        document,
+                        revision,
+                        line_start,
+                        visual,
+                        layout,
+                    },
+                );
+            },
+        )
+        .flex_1()
+        .h(px(ROW_HEIGHT))
+        .min_w(px(0.));
         div()
             .flex()
             .h(px(ROW_HEIGHT))
@@ -1019,10 +1266,19 @@ impl Desktop {
             .child(
                 div()
                     .w(px(48.))
+                    .flex_shrink_0()
                     .text_color(rgb(MUTED))
                     .child(format!("{:>4}", index + 1)),
             )
-            .child(content)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .cursor(gpui::CursorStyle::IBeam)
+                    .child(content),
+            )
     }
 }
 fn visible(line: &str) -> String {
@@ -1087,8 +1343,85 @@ fn smoke_after_resize(
     });
 }
 
+fn smoke_mouse_selection(window: &mut Window, app: &mut App, entity: gpui::Entity<Desktop>) {
+    let desktop = entity.read(app);
+    let view = desktop.model.active_view().unwrap();
+    let (line0_end, line1_start, line1_end) = {
+        let hits = desktop.row_hits.borrow();
+        let first = hits.get(&(view, 0)).expect("line 0 actual painted hit map");
+        let second = hits.get(&(view, 1)).expect("line 1 actual painted hit map");
+        let y0 = first.bounds.top() + px(ROW_HEIGHT / 2.);
+        let y1 = second.bounds.top() + px(ROW_HEIGHT / 2.);
+        assert!(second.bounds.size.width > second.layout.width() + px(3.));
+        (
+            gpui::point(first.bounds.left() + first.layout.width() + px(2.), y0),
+            gpui::point(second.bounds.left(), y1),
+            gpui::point(second.bounds.left() + second.layout.width() + px(2.), y1),
+        )
+    };
+    let down = |position, shift| {
+        PlatformInput::MouseDown(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position,
+            modifiers: Modifiers {
+                shift,
+                ..Default::default()
+            },
+            click_count: 1,
+            first_mouse: false,
+        })
+    };
+    let up = |position| {
+        PlatformInput::MouseUp(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position,
+            click_count: 1,
+            ..Default::default()
+        })
+    };
+    let drag = |position| {
+        PlatformInput::MouseMove(gpui::MouseMoveEvent {
+            position,
+            pressed_button: Some(gpui::MouseButton::Left),
+            ..Default::default()
+        })
+    };
+    window.dispatch_event(down(line1_start, false), app);
+    window.dispatch_event(drag(line1_end), app);
+    window.dispatch_event(up(line1_end), app);
+    assert_eq!(entity.read(app).model.copy_selection(view).unwrap(), "界🦀");
+    assert!(entity.read(app).pointer_drag.is_none());
+    window.dispatch_event(down(line0_end, false), app);
+    window.dispatch_event(drag(line1_end), app);
+    window.dispatch_event(up(line1_end), app);
+    assert_eq!(
+        entity.read(app).model.copy_selection(view).unwrap(),
+        "\r\n界🦀"
+    );
+    window.dispatch_event(down(line1_start, false), app);
+    window.dispatch_event(up(line1_start), app);
+    window.dispatch_event(down(line1_end, true), app);
+    window.dispatch_event(up(line1_end), app);
+    assert_eq!(entity.read(app).model.copy_selection(view).unwrap(), "界🦀");
+    assert_eq!(
+        entity
+            .read(app)
+            .model
+            .editor()
+            .document(entity.read(app).model.active_document().unwrap())
+            .unwrap()
+            .text(),
+        format!("xyz{SMOKE_OPEN_TEXT}")
+    );
+    println!(
+        "PASS: GPUI shaped native mouse hit-test drag across Unicode CRLF and shift selection"
+    );
+    app.quit();
+}
+
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.row_hits.borrow_mut().clear();
         self.resize_rows(f32::from(window.viewport_size().height));
         if self.first_frame {
             self.first_frame = false;
@@ -1340,9 +1673,10 @@ impl Render for Desktop {
             // The canceled platform request has returned; verify its stale
             // result never edits the document before ending the fixture.
             self.smoke_stage = 255;
-            window.on_next_frame(move |_, app| {
+            let entity = cx.entity().downgrade();
+            window.on_next_frame(move |window, app| {
                 println!("PASS: GPUI native clipboard copy cut paste Unicode CRLF undo local fallback and cancel");
-                app.quit();
+                smoke_mouse_selection(window, app, entity.upgrade().expect("desktop live"));
             });
         }
         let tabs = self.model.tabs();
@@ -1383,6 +1717,7 @@ impl Render for Desktop {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.pending_close.is_none() && this.open_gate.phase == OpenPhase::Idle {
                             this.cancel_paste();
+                            this.pointer_drag = None;
                             let _ = this.model.activate(id);
                         }
                         this.focus.focus(window, cx);
@@ -1409,15 +1744,29 @@ impl Render for Desktop {
                     }))
                     .on_mouse_down(
                         gpui::MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            if this.pending_close.is_none()
-                                && this.open_gate.phase == OpenPhase::Idle
-                            {
-                                this.cancel_paste();
-                                let _ = this.model.focus_view(view);
-                            }
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            this.pointer_down(view, event.position, event.modifiers.shift);
                             this.focus.focus(window, cx);
                             cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(
+                        cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                            if this.pointer_move(view, event) {
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_up(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, _| {
+                            this.pointer_drag = None;
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, _| {
+                            this.pointer_drag = None;
                         }),
                     )
                     .on_scroll(cx.listener(move |this, event: &gpui::ScrollEvent, _, cx| {
@@ -1763,5 +2112,23 @@ mod tests {
         assert_ne!(PasteTarget::capture(&workspace), Some(original));
         workspace.open_path(&fs, "b").unwrap();
         assert_ne!(PasteTarget::capture(&workspace).unwrap().document, a);
+    }
+    #[test]
+    fn visual_mapping_is_reversible_for_raw_boundaries() {
+        let raw = "a\t界🦀e\u{301}\u{202e}";
+        let line = VisualLine::new(raw);
+        assert!(line.text.starts_with("a    界🦀"));
+        assert!(line.text.ends_with("\\u{202e}"));
+        for raw_index in raw
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(raw.len()))
+        {
+            let visual = line.display_for_raw(raw_index).unwrap();
+            assert_eq!(line.raw_for_display(visual), raw_index);
+        }
+        assert_eq!(line.raw_for_display(2), 1);
+        assert_eq!(line.raw_for_display(4), 2);
+        assert!(line.display_for_raw(3).is_none());
     }
 }
