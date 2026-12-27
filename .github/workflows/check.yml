@@ -183,6 +183,7 @@ jobs:
         run: |
           cargo build -p axon-cli --locked
           cargo build -p axon-tui --example terminal_guard_probe --locked
+          python3 -B scripts/modal_navigation_pty.py target/debug/axon-cli
           python3 -B scripts/terminal_lifecycle_pty.py target/debug/axon-cli target/debug/examples/terminal_guard_probe
           python3 -B scripts/recovery_pty.py target/debug/axon-cli
           python3 -B scripts/workspace_pty.py target/debug/axon-cli

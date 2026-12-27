@@ -16,6 +16,7 @@ pub use ratatui_view::run_viewer_with_offline_agent;
 pub mod guard;
 pub mod keymap;
 pub mod lsp_ui;
+pub mod modal;
 pub mod overlay;
 pub mod palette;
 pub mod picker;
@@ -29,6 +30,7 @@ pub use keymap::{BoundCommand, KeyChord, ShortcutConfig};
 pub use lsp_ui::{
     doc_byte_to_lf, lf_byte_to_doc, to_lf_shadow, LspConfig, LspController, LspStatus, LspUiEffect,
 };
+pub use modal::ModalNavigation;
 pub use overlay::{OverlayController, OverlayKind, OverlayView};
 pub use palette::{
     filter_palette, filter_palette_with_config, PaletteCommand, PaletteEntry, PALETTE_ENTRIES,

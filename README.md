@@ -59,6 +59,13 @@ separate confirmation before reopening recovered edits. The source is not
 automatically saved. Changed-on-disk conflicts retain both versions. See
 [recovery limitations and workflow](docs/recovery-journal.md).
 
+### Keyboard navigation
+
+Ordinary editing is the default. Set `AXON_MODAL_NAV=1` for optional
+modal navigation (h/j/k/l, 0/$; i enters INSERT, Esc returns to NAV).
+The status names the active mode; the command palette and
+`axon --help` show the configured bindings.
+
 ### Workspace and empty document
 
 `axon .` opens the bounded workspace picker at that directory. A clean

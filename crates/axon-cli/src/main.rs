@@ -23,7 +23,14 @@ fn main() -> ExitCode {
 
     match action {
         CliAction::Help => {
-            print!("{USAGE}");
+            print!(
+                "{USAGE}\nActive shortcuts:\n{}",
+                axon_tui::ShortcutConfig::from_env().active_help()
+            );
+            let mode = axon_tui::ModalNavigation::from_env()
+                .badge()
+                .unwrap_or("ordinary editing");
+            println!("Initial navigation mode: {mode}");
             ExitCode::SUCCESS
         }
         CliAction::Version => {

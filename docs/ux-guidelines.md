@@ -301,3 +301,18 @@ open errors before terminal setup and shrink/expand with
 dirty UTF-8/CRLF edits, caret retention, quit cancellation and exact save.
 No guarantee is possible after SIGKILL, panic-abort or a permanently
 inaccessible terminal; Mac remains untested here.
+
+### Optional modal navigation and truthful shortcuts (E06)
+
+Ordinary editing remains the default. Set `AXON_MODAL_NAV=1` to start
+in `[NAV]`: h/j/k/l move, 0/$ move to line boundaries, i enables
+`[INSERT]`, Escape returns to navigation. Plain text, Enter/Delete and
+terminal bracketed paste do not mutate in NAV (paste refusal explains i); explicitly bound editing
+commands remain available, including private clipboard and undo. The
+topmost overlay or quit prompt owns input first; Escape closes it before
+changing editor mode. Read-only navigation cannot enter insertion.
+Each file switch starts NAV again when opted in. The status names the
+active mode even after transient messages. The CLI --help and palette
+display actual configured bindings, not only defaults. Bare F2–F12 are
+reserved for fixed features; modified chords can be configured where the
+terminal supports them. No modal option changes the default editor.
