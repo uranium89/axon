@@ -269,3 +269,20 @@ Cut and paste are one normal undo group each, with exact UTF-8/CRLF bytes.
 Clipboard stays local to the running editor across safe file switches, is
 not persisted or logged, and is not the system clipboard. External terminal
 bracketed paste remains explicit and does not replace the editor clipboard.
+
+### Bounded large-file terminal mode (E10)
+
+Direct terminal open is capped at 128 MiB on disk, with any smaller explicit
+load cap respected. The synchronous file picker refuses files above 8 MiB
+and tells the user to open the path directly; it keeps the previous session.
+Above 512 KiB the status identifies plain-text large-file mode (syntax
+highlighting disabled). Lines exceeding 1 MiB at initial load are refused,
+not truncated: viewport snapshots currently materialize full visible lines.
+This initial-open bound does not guarantee bounded latency for subsequently
+edited long lines. Large-file LSP and regex limits remain independent.
+A Linux-only, affected-path release workflow exercises a generated exact
+100 MiB UTF-8/CRLF file through the actual terminal, measures first frame,
+edit and undo latency and RSS, verifies unchanged source after discard,
+and checks terminal restoration and clear errors for input limits.
+Measurements are a single synthetic run with uncontrolled filesystem cache;
+not a disk-cold percentile or a GPU/rendering benchmark.

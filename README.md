@@ -68,6 +68,13 @@ Ctrl+S creates the file with atomic no-clobber publication. Existing files,
 symlinks and missing parent directories are refused. Ordinary missing paths
 still produce an error; no implicit file creation.
 
+For large UTF-8 files, open the path directly: the terminal loader accepts
+up to 128 MiB, while the picker caps its synchronous opens at 8 MiB. Files
+above the syntax capacity (512 KiB) display in plain text. Input lines above
+1 MiB are explicitly refused on initial open because the renderer currently
+materializes complete visible lines. These are input bounds, not a claim
+that every edit, file shape or workload meets a latency target.
+
 Search (Ctrl+F) and Replace (Ctrl+R) support literal and bounded regex
 modes (F3). Regex capture replacement always previews before a distinct
 Y confirmation; Ctrl+Z undoes the whole operation. See
