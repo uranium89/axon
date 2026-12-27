@@ -131,7 +131,7 @@ keyboard smoke verifies rapid query changes/cancellation, Unicode exact match,
 Esc restoration and confirmed navigation with unchanged dirty text/disk.
 
 Real OS validation has a separate gated workflow and uses owner-approved
-Ubuntu IBus/Unikey Telex, Mousepad reference, XTEST keys through xdotool, and
+Ubuntu IBus/Unikey Telex, Mousepad direct GTK3 IBus reference, XTEST keys through xdotool, and
 AT-SPI external DBus client on a disposable X11/Xvfb session. No user input
 files/home, no screenshot/artifact distribution, no additional runtime
 Rust dependencies. It compares exact synthetic Vietnamese UTF-8 (including
@@ -145,3 +145,8 @@ Protocol references: [Unikey package schema](https://sources.debian.org/src/ibus
 [AT-SPI bus](https://github.com/GNOME/at-spi2-core/blob/main/bus/README.md),
 [Accessible](https://ubuntu.com/desktop/docs/en/latest/reference/accessibility/dbus/org.a11y.atspi.Accessible/)
 and [Action](https://ubuntu.com/desktop/docs/en/latest/reference/accessibility/dbus/org.a11y.atspi.Action/).
+
+The disposable IME gate uses the pinned, explicitly approved Ubuntu GTK3 IBus
+module for Mousepad as an independent reference; Axon uses its native X11 XIM
+transport. Reference failure cannot prevent an independent Axon diagnostic,
+and either failure blocks comparative acceptance.

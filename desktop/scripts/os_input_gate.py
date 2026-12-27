@@ -102,9 +102,9 @@ def ime_gate(binary, root):
     apps = []
     try:
         wait_for(lambda: "Unikey" in command(["ibus","list-engine","--name-only"]).splitlines(), 25, "IBus registered Unikey")
-        # The GTK-specific IBus module is not part of these pinned packages.
-        # Use the existing GTK XIM path, identical to Axon's X11 IM service,
-        # rather than accidentally routing raw keystrokes to GtkIMContextSimple.
+        # Owner-approved GTK3 IBus module supplies an independent, direct
+        # IBus reference, not GtkIMContextSimple or the same XIM bridge.
+        # Axon still uses its actual native GPUI XIM service on X11.
         if shutil.which("xprop"):
             servers=wait_for(lambda: (v if "@server=ibus" in (v:=command(["xprop","-root","XIM_SERVERS"],check=False)) else None),15,"IBus XIM registered on X11")
             print("Actual X11 IM server:",servers,flush=True)
@@ -113,7 +113,7 @@ def ime_gate(binary, root):
         try:
             engine()
             reference = root/"reference.txt"; reference.write_bytes(b"")
-            mousepad = start(["mousepad",str(reference)],root/"mousepad.log",{"GTK_IM_MODULE":"xim","GDK_BACKEND":"x11"}); apps.append(mousepad)
+            mousepad = start(["mousepad",str(reference)],root/"mousepad.log",{"GTK_IM_MODULE":"ibus","GDK_BACKEND":"x11"}); apps.append(mousepad)
             focus_window("reference.txt",mousepad); engine()
             key(*TELEX_KEYS); saved_bytes(reference,EXPECTED,reference=True)
             # Cancel a pending preedit and commit sentinel; no unsaved false pass.

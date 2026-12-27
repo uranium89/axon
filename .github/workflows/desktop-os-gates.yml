@@ -34,12 +34,14 @@ jobs:
         run: |
           set -euo pipefail
           native=(build-essential pkg-config libfontconfig-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1 xvfb xauth mesa-vulkan-drivers libgl1-mesa-dri)
-          validation=(ibus=1.5.34~rc2-1ubuntu0.1 ibus-unikey=0.7.0~beta1-3 xdotool=1:3.20160805.1-5.1build1 mousepad=0.7.0-1 at-spi2-core=2.60.4-0ubuntu0.1)
+          validation=(ibus=1.5.34~rc2-1ubuntu0.1 ibus-unikey=0.7.0~beta1-3 ibus-gtk3=1.5.34~rc2-1ubuntu0.1 xdotool=1:3.20160805.1-5.1build1 mousepad=0.7.0-1 at-spi2-core=2.60.4-0ubuntu0.1)
           sudo apt-get update
+          apt-cache policy ibus-gtk3
           # Exactly approved versions and necessary official dependencies. No PPA,
           # no Bamboo package or host/Mac installation; dbus-run-session already exists.
           sudo apt-get install --yes --no-install-recommends "${native[@]}" "${validation[@]}"
-          dpkg-query -W "${native[@]}" ibus ibus-unikey xdotool mousepad at-spi2-core
+          dpkg-query -W "${native[@]}" ibus ibus-unikey ibus-gtk3 xdotool mousepad at-spi2-core
+          dpkg -L ibus-gtk3 | grep -E "/im-ibus\.so$"
           command -v dbus-run-session
           command -v gdbus
       - name: Build audited standalone desktop
