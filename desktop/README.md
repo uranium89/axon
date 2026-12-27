@@ -31,7 +31,10 @@ Run with no arguments for a memory-only demo, or explicit UTF-8 paths:
     cargo run --manifest-path desktop/Cargo.toml --locked -- /path/to/file
 
 Keyboard: Ctrl+O opens a path prompt, arrows/home/end, Shift selection, Ctrl+A, Ctrl+Z/Y, Ctrl+S,
-Ctrl+Tab, Ctrl+backslash split, Ctrl+W. Dirty close is explicit, Esc keeps
+Ctrl+Tab, Ctrl+backslash split, Ctrl+Shift+backslash closes only the focused
+pane, Ctrl+W closes a tab. Each pane scrolls independently via mouse wheel
+or trackpad; visible rows adapt to window height, and manual scroll is
+preserved when resizing (unless the formerly visible caret would be clipped). Dirty close is explicit, Esc keeps
 editing; Ctrl+Shift+D in that prompt confirms discarding that reviewed
 revision. Demo tabs never write disk; real files selected by path or the
 optional platform Browse chooser use a bounded background load. The path
@@ -39,7 +42,9 @@ prompt is available if the native chooser/portal is unavailable. Esc cancels
 the result without discarding any open tabs; the bounded I/O may finish but
 a stale result cannot replace the workspace. The actual smoke uses synthetic
 focused GPUI key events after the first native window frame, verifies
-edit/undo/split, open/cancel, asynchronous exact CRLF/Unicode fixture loading
+edit/undo/split, per-pane scroll and close-pane without discarding a dirty
+document, an actual smaller native viewport with retained manually scrolled
+position, open/cancel, asynchronous exact CRLF/Unicode fixture loading
 and prior dirty tab retention. Save serializes a shared immutable rope snapshot
 on a background worker, updates the on-disk baseline only to the completed
 revision, and leaves later edits dirty. Close/discard of a saving tab and
