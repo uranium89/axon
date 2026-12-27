@@ -1,0 +1,147 @@
+/* Original synthetic CI fixture only. Never launch arbitrary agents here. */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+static void require(bool ok, const char *description) {
+    if (!ok) {
+        fprintf(stderr, "FAIL: %s (errno=%d)\n", description, errno);
+        exit(1);
+    }
+}
+
+static void absent(const char *path, const char *description) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0) {
+        close(fd);
+        require(false, description);
+    }
+    require(errno == ENOENT || errno == EACCES || errno == ENOTDIR, description);
+}
+
+static void readonly(const char *path) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        close(fd);
+        require(false, "unexpected writable fixture");
+    }
+    /* The fixture itself is mode 0666; the mount must enforce read-only. */
+    require(errno == EROFS, "read-only mount");
+}
+
+static void different_namespace(const char *path, const char *host) {
+    char name[128];
+    ssize_t n = readlink(path, name, sizeof(name) - 1);
+    require(n > 0 && (size_t)n < sizeof(name) - 1, "namespace identity");
+    name[n] = '\0';
+    require(strcmp(name, host) != 0, "namespace must differ from host");
+}
+
+static void no_caps(void) {
+    FILE *f = fopen("/proc/self/status", "r");
+    require(f != NULL, "proc status");
+    char line[256];
+    unsigned long long value = 1;
+    bool seen = false;
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "CapEff: %llx", &value) == 1) {
+            seen = true;
+            break;
+        }
+    }
+    fclose(f);
+    require(seen && value == 0, "no effective capabilities");
+}
+
+static void network(const char *port) {
+    struct ifaddrs *interfaces = NULL;
+    require(getifaddrs(&interfaces) == 0, "enumerate network interfaces");
+    bool loopback = false;
+    bool outside = false;
+    for (struct ifaddrs *item = interfaces; item; item = item->ifa_next) {
+        if (item->ifa_flags & IFF_LOOPBACK) loopback = true;
+        else outside = true;
+    }
+    freeifaddrs(interfaces);
+    require(loopback && !outside, "only private loopback available");
+
+    char *end = NULL;
+    long number = strtol(port, &end, 10);
+    require(end != port && *end == '\0' && number > 0 && number <= 65535,
+            "valid synthetic loopback port");
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    require(fd >= 0, "test socket");
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((unsigned short)number);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int result = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    int error = errno;
+    close(fd);
+    require(result == -1 && (error == ECONNREFUSED || error == ENETUNREACH ||
+                             error == EHOSTUNREACH),
+            "host loopback listener not reachable");
+}
+
+int main(int argc, char **argv) {
+    require(argc == 6, "fixture arguments");
+    require(getuid() == 65532 && getgid() == 65532 &&
+            geteuid() == 65532 && getegid() == 65532, "numeric nonroot identity");
+    require(getpid() == 1, "private PID namespace");
+    require(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1, "no new privileges");
+    no_caps();
+    different_namespace("/proc/self/ns/pid", argv[2]);
+    different_namespace("/proc/self/ns/net", argv[3]);
+    different_namespace("/proc/self/ns/mnt", argv[4]);
+    require(getenv("AXON_HOST_CANARY") == NULL, "host environment not inherited");
+    require(getenv("HOME") && strcmp(getenv("HOME"), "/tmp") == 0,
+            "synthetic home only");
+
+    if (strcmp(argv[1], "teardown") == 0) {
+        pid_t child = fork();
+        require(child >= 0, "spawn synthetic descendant");
+        if (child == 0) for (;;) pause();
+        puts("READY");
+        fflush(stdout);
+        for (;;) pause();
+    }
+    require(strcmp(argv[1], "check") == 0, "known fixture mode");
+
+    int fd = open("/workspace/input", O_RDONLY | O_CLOEXEC);
+    require(fd >= 0, "authorized workspace read");
+    char input[32] = {0};
+    require(read(fd, input, sizeof(input)) == 6 &&
+            memcmp(input, "inside", 6) == 0, "exact synthetic workspace bytes");
+    close(fd);
+    readonly("/workspace/input");
+    readonly("/root-write-canary");
+    absent("/workspace/escape", "outside symlink not reachable");
+    absent("/var/run/docker.sock", "no daemon socket");
+    absent("/run/docker.sock", "no daemon socket");
+    absent(argv[5], "host outside synthetic file not reachable");
+
+    fd = open("/tmp/scratch", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    require(fd >= 0 && write(fd, "ok", 2) == 2, "bounded temporary write");
+    close(fd);
+    require(unlink("/tmp/scratch") == 0, "temporary cleanup");
+    const char *port = getenv("AXON_LOOPBACK_PORT");
+    require(port != NULL, "synthetic local port");
+    network(port);
+    puts("PASS: nonroot, no capabilities/new privileges, namespace identity, "
+         "read-only root/workspace, outside/environment denial, temporary write, "
+         "network isolation");
+    return 0;
+}
