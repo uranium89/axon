@@ -187,6 +187,7 @@ jobs:
           python3 -B scripts/terminal_lifecycle_pty.py target/debug/axon-cli target/debug/examples/terminal_guard_probe
           python3 -B scripts/recovery_pty.py target/debug/axon-cli
           python3 -B scripts/workspace_pty.py target/debug/axon-cli
+          python3 -B scripts/picker_eligibility_pty.py target/debug/axon-cli
           python3 -B scripts/regex_pty.py target/debug/axon-cli
           python3 -B scripts/clipboard_pty.py target/debug/axon-cli
           python3 -B scripts/lsp_save_pty.py target/debug/axon-cli
