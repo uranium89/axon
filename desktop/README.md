@@ -30,11 +30,16 @@ Run with no arguments for a memory-only demo, or explicit UTF-8 paths:
 
     cargo run --manifest-path desktop/Cargo.toml --locked -- /path/to/file
 
-Keyboard: arrows/home/end, Shift selection, Ctrl+A, Ctrl+Z/Y, Ctrl+S,
+Keyboard: Ctrl+O opens a path prompt, arrows/home/end, Shift selection, Ctrl+A, Ctrl+Z/Y, Ctrl+S,
 Ctrl+Tab, Ctrl+backslash split, Ctrl+W. Dirty close is explicit, Esc keeps
 editing; Ctrl+Shift+D in that prompt confirms discarding that reviewed
-revision. A demo never writes disk. The actual smoke uses a synthetic
-focused GPUI key event after the first native window frame, verifies
-edit/undo/split through shared core, and exits the disposable demo.
-No OS IME, graphical accessibility, full file picker, syntax rendering,
+revision. Demo tabs never write disk; real files selected by path or the
+optional platform Browse chooser use a bounded background load. The path
+prompt is available if the native chooser/portal is unavailable. Esc cancels
+the result without discarding any open tabs; the bounded I/O may finish but
+a stale result cannot replace the workspace. The actual smoke uses synthetic
+focused GPUI key events after the first native window frame, verifies
+edit/undo/split, open/cancel, asynchronous exact CRLF/Unicode fixture loading
+and prior dirty tab retention, then exits the disposable window.
+No OS IME, graphical accessibility, actual native portal chooser test, syntax rendering,
 hardware GPU, HiDPI or cross-platform acceptance is claimed yet.
