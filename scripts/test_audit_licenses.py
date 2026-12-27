@@ -24,12 +24,14 @@ class EvidenceTests(unittest.TestCase):
                                   for r in rows})
         self.assertTrue(all(r["spdx"] and "/" not in r["spdx"] for r in rows))
         # Exact reviewed WASM graph: portable core plus existing protocol/JSON
-        # dependency closure. Keep this allowlist explicit; neither native
+        # dependency closure and reviewed portable regex closure (#110).
+        # Keep this allowlist explicit; neither native
         # transport nor process/credential libraries may enter the web graph.
         self.assertEqual({r["package"] for r in rows if r["wasm_web"] == "1"}, {
             "ropey", "smallvec", "str_indices", "unicode-segmentation", "unicode-width",
             "serde", "serde_core", "serde_derive", "serde_json", "memchr", "itoa", "zmij",
             "proc-macro2", "quote", "syn", "unicode-ident",
+            "regex", "regex-automata", "regex-syntax", "aho-corasick",
         })
         self.assertFalse(any(
             r["evidence"] != "archive" and "1" in (
