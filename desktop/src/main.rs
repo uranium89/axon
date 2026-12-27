@@ -786,13 +786,15 @@ impl Render for Desktop {
             window.on_next_frame(move |window, app| {
                 println!("PASS: GPUI Open File keyboard cancel and async exact UTF-8/CRLF open; prior dirty tab retained");
                 let entity = entity.upgrade().expect("desktop live entity");
-                entity.update(app, |view, cx| { view.smoke_stage = 1; cx.notify(); });
                 window.dispatch_event(smoke_key("x", Some("x"), false), app);
                 window.dispatch_event(smoke_key("s", None, true), app);
                 assert!(entity.read(app).model.saving_document().is_some());
                 window.dispatch_event(smoke_key("y", Some("y"), false), app);
                 window.dispatch_event(smoke_key("w", None, true), app);
                 assert!(entity.read(app).pending_close.is_none());
+                // Dispatch may synchronously trigger a native redraw. Publish the
+                // completion-wait stage only AFTER the entire input batch.
+                entity.update(app, |view, cx| { view.smoke_stage = 1; cx.notify(); });
             });
         } else if self.smoke
             && self.model.saving_document().is_none()
@@ -821,11 +823,12 @@ impl Render for Desktop {
                     assert!(dirty);
                     window.on_next_frame(move |window, app| {
                         let entity = entity.upgrade().unwrap();
+                        window.dispatch_event(smoke_key("s", None, true), app);
+                        assert!(entity.read(app).model.saving_document().is_some());
                         entity.update(app, |view, cx| {
                             view.smoke_stage = 2;
                             cx.notify();
                         });
-                        window.dispatch_event(smoke_key("s", None, true), app);
                     });
                 }
                 2 => {
@@ -834,12 +837,13 @@ impl Render for Desktop {
                     std::fs::write(path, "external edit").unwrap();
                     window.on_next_frame(move |window, app| {
                         let entity = entity.upgrade().unwrap();
+                        window.dispatch_event(smoke_key("z", Some("z"), false), app);
+                        window.dispatch_event(smoke_key("s", None, true), app);
+                        assert!(entity.read(app).model.saving_document().is_some());
                         entity.update(app, |view, cx| {
                             view.smoke_stage = 3;
                             cx.notify();
                         });
-                        window.dispatch_event(smoke_key("z", Some("z"), false), app);
-                        window.dispatch_event(smoke_key("s", None, true), app);
                     });
                 }
                 3 => {
