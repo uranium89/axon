@@ -83,12 +83,9 @@ impl std::error::Error for CliError {}
 pub const USAGE: &str = "\
 Usage: axon [OPTIONS] <PATH>
 
-Shortcuts:
-  Ctrl+S              Save document
-  Ctrl+Q              Quit (prompts Save / Keep editing / Discard when dirty)
-  Ctrl+Z / Ctrl+Y     Undo / Redo
-  Ctrl+C / X / V     Copy / cut / paste within editor (local only)
-  q                   Quit (read-only mode only)
+Navigation: Arrow keys, Home/End, Page Up/Down; q quits read-only files.
+Set AXON_MODAL_NAV=1 to opt into NAV (h/j/k/l, 0/$; i enters INSERT,
+Esc returns to NAV). Standard configured shortcuts remain available.
 
 Arguments:
   <PATH>              UTF-8 document or workspace directory
