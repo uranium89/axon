@@ -11,7 +11,11 @@ if (!/^http:\/\/127\.0\.0\.1:[0-9]+$/.test(origin)) throw Error("Loopback requir
 const draftReconnect = process.argv[3] === "draft-reconnect";
 const reconnect = process.argv[3] === "reconnect" || draftReconnect;
 const owner = process.argv[3] === "owner";
-const performanceMode = process.argv[3] === "performance";
+const referenceProfile = process.argv[3] === "performance-reference";
+const performanceMode = process.argv[3] === "performance" || referenceProfile;
+const networkProfile = referenceProfile
+  ? {latency:40,downloadThroughput:6250000,uploadThroughput:6250000}
+  : {latency:60,downloadThroughput:1250000,uploadThroughput:625000};
 const draftMode = process.argv[3] === "draft" || draftReconnect;
 const selectionCase = !reconnect && !owner && !performanceMode && !draftMode;
 if (!reconnect && !owner && !performanceMode && !draftMode && process.argv[3] !== "normal") throw Error("Unknown fixture case");
@@ -114,7 +118,7 @@ try {
     await devtools("Network.setCacheDisabled", {cacheDisabled:true}, sessionId);
     const result = await devtools("Network.emulateNetworkConditionsByRule", {
       offline:false,
-      matchedNetworkConditions:[{urlPattern:"",latency:60,downloadThroughput:1250000,uploadThroughput:625000}]
+      matchedNetworkConditions:[{urlPattern:"",...networkProfile}]
     }, sessionId);
     if (!Array.isArray(result.ruleIds) || result.ruleIds.length !== 1 || typeof result.ruleIds[0] !== "string") throw Error("Network rule unavailable");
     profileRuleId = result.ruleIds[0];
@@ -171,7 +175,7 @@ try {
         totals.decoded_bytes += e.decodedBodySize;
         totals.transfer_bytes += e.transferSize;
       }
-      return {latency_ms:60,download_bytes_per_sec:1250000,upload_bytes_per_sec:625000,
+      return {latency_ms:${networkProfile.latency},download_bytes_per_sec:${networkProfile.downloadThroughput},upload_bytes_per_sec:${networkProfile.uploadThroughput},
         resource_count:selected.length,ready_ms:performance.now(),...totals};
     })()`);
     // DevTools may deliver extra-info events before or after the base
