@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from run import extract_executable, create_args, scratch_archive, fetch_and_verify, version_failure, DIGEST, URL
+from run import extract_executable, create_args, scratch_archive, fetch_and_verify, version_failure, validate_version_output, DIGEST, URL
 
 
 def archive(path, entries):
@@ -61,6 +61,16 @@ class OfflinePolicyTests(unittest.TestCase):
             with_token = [(args[1:3], env["GH_TOKEN"]) for args, env in captured if "GH_TOKEN" in env]
             self.assertEqual(with_token, [(["release", "verify"], "synthetic-ephemeral-token"),
                                           (["release", "verify-asset"], "synthetic-ephemeral-token")])
+
+    def test_version_requires_one_exact_line_not_a_loose_substring(self):
+        for text in ("2.6.7", "v2.6.7", "opencode 2.6.7", "OpenCode version: v2.6.7",
+                     "\x1b[1mopencode 2.6.7 (latest)\x1b[0m", "log noise\n2.6.7"):
+            with self.subTest(text=text):
+                validate_version_output(text)
+        for text in ("log says 2.6.7", "2.6.70", "opencode 2.6.7-dev",
+                     "2.6.7\n2.6.8", "untrusted sensitive text"):
+            with self.subTest(text=text), self.assertRaises(RuntimeError):
+                validate_version_output(text)
 
     def test_version_failure_is_classified_without_raw_output(self):
         self.assertEqual(version_failure("error while loading shared libraries: libfoo.so.1: cannot open"),
