@@ -278,6 +278,34 @@ impl<W: Write> TerminalSession for CrosstermSession<W> {
 /// run the Ratatui [`Terminal`] loop against `session` and `fs`, and always
 /// restore terminal modes on normal exit, I/O error, or panic unwind.
 pub fn run_viewer(session: &mut DocumentSession, fs: &mut dyn FileSystem) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        run_viewer_impl(session, fs, crate::offline_agent::AgentPanel::new(None))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        run_viewer_impl(session, fs)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn run_viewer_with_offline_agent(
+    session: &mut DocumentSession,
+    fs: &mut dyn FileSystem,
+    profile: crate::OfflineProfile,
+) -> io::Result<()> {
+    run_viewer_impl(
+        session,
+        fs,
+        crate::offline_agent::AgentPanel::new(Some(profile)),
+    )
+}
+
+fn run_viewer_impl(
+    session: &mut DocumentSession,
+    fs: &mut dyn FileSystem,
+    #[cfg(target_os = "linux")] mut agent: crate::offline_agent::AgentPanel,
+) -> io::Result<()> {
     let (width, height) = terminal_size()?;
     let total_lines = session
         .editor
@@ -301,6 +329,22 @@ pub fn run_viewer(session: &mut DocumentSession, fs: &mut dyn FileSystem) -> io:
 
     // Keep the final worker join outside the terminal scope, including I/O errors.
     let mut lsp = crate::lsp_ui::LspController::from_env();
+    #[cfg(target_os = "linux")]
+    {
+        let result = run_loop(
+            session,
+            fs,
+            &mut overlays,
+            guard,
+            &theme,
+            &mut lsp,
+            &mut agent,
+        );
+        let cleanup = agent.shutdown();
+        cleanup?;
+        result
+    }
+    #[cfg(not(target_os = "linux"))]
     run_loop(session, fs, &mut overlays, guard, &theme, &mut lsp)
 }
 
@@ -599,6 +643,7 @@ fn run_loop(
     mut guard: TerminalGuard<CrosstermSession<io::Stdout>>,
     theme: &Theme,
     lsp: &mut crate::lsp_ui::LspController,
+    #[cfg(target_os = "linux")] agent: &mut crate::offline_agent::AgentPanel,
 ) -> io::Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(guard.session_mut().writer_mut()))?;
 
@@ -608,6 +653,8 @@ fn run_loop(
 
     while !session.viewport.should_quit {
         overlays.poll_background(session);
+        #[cfg(target_os = "linux")]
+        agent.poll();
         lsp.sync_if_changed(session);
         if matches!(
             lsp.poll(session),
@@ -621,6 +668,12 @@ fn run_loop(
             .map(|d| d.revision())
             .unwrap_or_else(|_| axon_core::Revision::new(0));
         let base_hint = overlays.shortcuts.status_hint(session.viewport.readonly);
+        #[cfg(target_os = "linux")]
+        let base_hint = if agent.configured() {
+            format!("F8 Agent | {base_hint}")
+        } else {
+            base_hint
+        };
         lsp_completion_open &= !lsp.completions.is_empty();
         let hint = match lsp.status_badge(current_rev) {
             Some(badge) => format!("{base_hint} | {badge}"),
@@ -652,6 +705,8 @@ fn run_loop(
         } else {
             overlays.build_view_for_size(max_cols, max_rows)
         };
+        #[cfg(target_os = "linux")]
+        let overlay_view = agent.build_view(max_cols, max_rows).or(overlay_view);
         let spans = crate::syntax::update(&mut syntax_worker, session);
         terminal.draw(|f| {
             render_frame(f, &frame_data, theme);
@@ -663,6 +718,34 @@ fn run_loop(
 
         if event::poll(Duration::from_millis(50))? {
             let ev = event::read()?;
+            #[cfg(target_os = "linux")]
+            {
+                if agent.active() {
+                    agent.handle(
+                        &ev,
+                        session,
+                        fs,
+                        &overlays.workspace_root,
+                        overlays.session_epoch.saturating_add(1),
+                    );
+                    continue;
+                }
+                if agent.configured()
+                    && !overlays.is_active()
+                    && !lsp_completion_open
+                    && session.ui_mode == UiMode::Normal
+                {
+                    if let Event::Key(key) = &ev {
+                        if key.kind == KeyEventKind::Press
+                            && key.code == KeyCode::F(8)
+                            && key.modifiers == KeyModifiers::NONE
+                        {
+                            agent.open(session, &overlays.workspace_root);
+                            continue;
+                        }
+                    }
+                }
+            }
             if lsp_completion_open {
                 match ev {
                     Event::Resize(w, h) => {

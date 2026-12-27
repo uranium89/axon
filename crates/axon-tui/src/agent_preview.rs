@@ -135,7 +135,7 @@ impl LocalContextPreview {
 
 /// Only a logical relative display label, never a security boundary on disk.
 /// Absolute conversion is lexical; no file read, canonicalize or symlink lookup.
-fn logical_label(path: &Path, workspace: &Path) -> Result<String, &'static str> {
+pub(crate) fn logical_label(path: &Path, workspace: &Path) -> Result<String, &'static str> {
     let path = std::path::absolute(path).map_err(|_| "Invalid context path")?;
     let root = std::path::absolute(workspace).map_err(|_| "Invalid workspace label")?;
     let relative = path

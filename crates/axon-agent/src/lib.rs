@@ -5,6 +5,8 @@
 pub mod context;
 pub mod controller;
 #[cfg(target_os = "linux")]
+pub mod offline_profile;
+#[cfg(target_os = "linux")]
 pub mod offline_session;
 pub mod patch;
 pub mod stdio;
