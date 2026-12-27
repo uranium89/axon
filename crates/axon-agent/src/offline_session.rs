@@ -4,6 +4,7 @@
 use crate::{
     context::{ContextBundle, Entry, MAX_CONTEXT_BYTES, MAX_SELECTIONS},
     controller::{Controller, DispatchError, Phase},
+    proposal::PatchProposal,
     stdio::StdioClient,
     supervisor::{Cancellation, FactoryError, Failure, OfflineFactory},
     End, State, Stop, MAX_PROMPT,
@@ -50,6 +51,7 @@ pub struct SessionView {
 }
 pub struct Completion {
     pub released: Option<ContextBundle>,
+    pub proposal: Option<PatchProposal>,
     pub end: Option<End>,
     pub phase: SessionPhase,
 }
@@ -262,6 +264,7 @@ struct TurnInput {
 fn without_release(phase: SessionPhase, end: Option<End>) -> Completion {
     Completion {
         released: None,
+        proposal: None,
         end,
         phase,
     }
@@ -384,6 +387,13 @@ fn run_turn<R: Read, W: Write>(
         }
     }
     let end = controller.end();
+    // Full exact JSON only after a successful logical turn. Candidate is
+    // exposed only if the supervisor subsequently verifies clean cleanup.
+    let proposal = if end == Some(End::Stopped(Stop::EndTurn)) {
+        PatchProposal::parse(controller.output(), &bundle).ok()
+    } else {
+        None
+    };
     controller.close();
     update(view, |v| {
         if v.phase != SessionPhase::Cancelling {
@@ -391,6 +401,7 @@ fn run_turn<R: Read, W: Write>(
         }
     });
     Ok(Completion {
+        proposal,
         released: if end == Some(End::Stopped(Stop::EndTurn)) {
             Some(bundle)
         } else {
@@ -556,6 +567,43 @@ mod tests {
     }
 
     #[test]
+    fn only_clean_end_turn_releases_a_structured_patch_candidate() {
+        let patch = serde_json::json!({"kind":"axon.patch.v1","path":"fixture.txt","revision":0,
+            "edits":[{"startByte":15,"endByte":18,"replacement":"中"}]})
+        .to_string();
+        let update = serde_json::json!({"jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"synthetic","update":{"sessionUpdate":"agent_message_chunk",
+            "content":{"type":"text","text":patch}}}});
+        for (stop, expected) in [
+            (STOP.to_string(), true),
+            (STOP.replace("end_turn", "max_tokens"), false),
+        ] {
+            let v = view();
+            let (tx, rx) = mpsc::sync_channel(1);
+            let worker_view = v.clone();
+            let stream = format!("{INIT}{SESSION}{update}\n{stop}");
+            let worker = thread::spawn(move || {
+                run_turn(
+                    StdioClient::new(Cursor::new(stream.into_bytes()), Recorded::default()),
+                    input(),
+                    rx,
+                    &worker_view,
+                    &Cancellation::default(),
+                )
+            });
+            let review = wait_review(&v);
+            tx.send(Decision::Approve(
+                review.digest,
+                entries(&doc("PRIVATE_PREFIX|界\r\n🦀|PRIVATE_SUFFIX")),
+            ))
+            .unwrap();
+            let done = worker.join().unwrap().unwrap();
+            assert_eq!(done.proposal.is_some(), expected);
+            assert_eq!(done.released.is_some(), expected);
+        }
+    }
+
+    #[test]
     fn remote_error_preserves_partial_display_without_released_patch_context() {
         let v = view();
         let writer = Recorded::default();
@@ -584,6 +632,7 @@ mod tests {
         assert_eq!(done.phase, SessionPhase::Failed);
         assert_eq!(done.end, Some(End::RemoteError(-32001)));
         assert!(done.released.is_none());
+        assert!(done.proposal.is_none());
         assert_eq!(v.lock().unwrap().output, "chunk\\u{1b}界");
     }
 
