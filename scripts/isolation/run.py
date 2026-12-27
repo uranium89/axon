@@ -11,6 +11,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -46,7 +47,12 @@ def fixture_archive(binary: Path, dest: Path):
             archive.addfile(entry, io.BytesIO(data))
 
 
-def create_args(name, image, workspace, port, mode, namespaces, outside):
+def create_args(name, image, workspace, port, mode, namespaces, outside, lease=None):
+    supervision = [] if lease is None else [
+        "--interactive", "--label", f"org.axon.lease={lease}",
+        "--log-driver=local", "--log-opt=max-size=1m",
+        "--log-opt=max-file=1", "--log-opt=compress=false",
+    ]
     return [
         "container", "create", "--pull=never", "--name", name,
         "--network=none", "--ipc=private", "--cgroupns=private",
@@ -57,7 +63,7 @@ def create_args(name, image, workspace, port, mode, namespaces, outside):
         "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=4m,mode=1777",
         "--mount", f"type=bind,source={workspace},target=/workspace,readonly",
         "--env", "HOME=/tmp", "--env", f"AXON_LOOPBACK_PORT={port}",
-        image, "/probe", mode, *namespaces, str(outside),
+        *supervision, image, "/probe", mode, *namespaces, str(outside),
     ]
 
 
@@ -139,7 +145,7 @@ def wait_until(predicate, description, seconds=10):
     raise RuntimeError(description)
 
 
-def probe(directory):
+def probe(directory, supervisor):
     docker = LocalDocker(directory)
     require(docker.run("info", "--format", "{{.OSType}}") == "linux",
             "local Linux daemon unavailable")
@@ -165,6 +171,7 @@ def probe(directory):
     fixture_archive(binary, archive)
     image = None
     containers = []
+    leases = {}
     namespaces = [os.readlink(f"/proc/self/ns/{kind}") for kind in ("pid", "net", "mnt")]
 
     # Host-only ephemeral loopback listener; no external endpoint.
@@ -185,10 +192,21 @@ def probe(directory):
                 # Register generated name before create, so timeout cleanup
                 # can address exactly this fixture, never other containers.
                 containers.append(name)
+                lease = name.removeprefix("axon-isolation-") if mode.startswith("supervisor-") else None
                 cid = docker.run(*create_args(name, image, workspace, port,
-                                              mode, namespaces, outside))
+                                              mode, namespaces, outside, lease))
                 require(CONTAINER_ID.fullmatch(cid), "unexpected container identifier")
-                validate_config(docker.inspect(cid), workspace)
+                info = docker.inspect(cid)
+                validate_config(info, workspace)
+                if lease is not None:
+                    require(info["Config"]["Labels"].get("org.axon.lease") == lease
+                            and info["Config"]["OpenStdin"] and not info["Config"]["Tty"],
+                            "supervisor lease and stdin")
+                    require(info["HostConfig"]["LogConfig"] == {
+                        "Type": "local", "Config": {
+                            "max-size": "1m", "max-file": "1", "compress": "false"}},
+                        "bounded fixture logging")
+                    leases[cid] = lease
                 return cid
 
             cid = create("check")
@@ -217,6 +235,67 @@ def probe(directory):
             wait_until(lambda: all(process_start(p) != stamp for p, stamp in identities.items()),
                        "fixture process identity still present after teardown")
             print("PASS: parent and descendant observed, killed, and gone", flush=True)
+            # The independently supervised ACP worker uses the same isolated
+            # image, never a registry/provider or actual user data.
+            env = dict(docker.env, GITHUB_ACTIONS="true",
+                       RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="Linux")
+
+            def supervisor_args(cid, mode):
+                # New empty config per invocation; no user's Docker context,
+                # registry credentials or config left by another CLI command.
+                config = directory / ("axon-isolation-" + uuid.uuid4().hex) / "docker-config"
+                config.mkdir(parents=True)
+                return [str(supervisor), docker.binary, str(config),
+                        cid, leases[cid], mode]
+
+            cid = create("supervisor-normal")
+            wrong = supervisor_args(cid, "normal")
+            wrong[4] = "0" * 32 if leases[cid] != "0" * 32 else "1" * 32
+            bad = subprocess.run(wrong, env=env, capture_output=True, timeout=15, check=False)
+            require(bad.returncode != 0 and b"InvalidLease" in bad.stderr
+                    and docker.inspect(cid)["State"]["Status"] == "created",
+                    "wrong supervisor ownership label must not start or clean up the container")
+            result = subprocess.run(supervisor_args(cid, "normal"),
+                                    env=env, capture_output=True, timeout=35, check=False)
+            require(result.returncode == 0 and result.stdout.startswith(
+                b"PASS: ACP handshake; EOF drain and both exits verified"),
+                "supervisor clean handshake failed: " + result.stderr.decode("utf-8", "replace")[-500:])
+            state = docker.inspect(cid)["State"]
+            require(not state["Running"] and state["Pid"] == 0 and state["ExitCode"] == 0,
+                    "normal supervisor process not cleanly stopped")
+            print(result.stdout.decode("ascii").strip(), flush=True)
+
+            cid = create("supervisor-hang")
+            started = time.monotonic()
+            proc = subprocess.Popen(supervisor_args(cid, "hang"),
+                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                wait_until(lambda: docker.run("container", "logs", cid, include_stderr=True).strip() == "READY",
+                           "supervised descendant failed to start", seconds=6)
+                top = docker.run("container", "top", cid, "-eo", "pid")
+                pids = [int(row.strip()) for row in top.splitlines()[1:]]
+                require(len(set(pids)) == 2 and all(p > 1 for p in pids),
+                        "supervised parent/descendant not both observed")
+                identities = {p: process_start(p) for p in pids}
+                require(all(t is not None for t in identities.values()),
+                        "supervised process identity missing")
+                stdout, stderr = proc.communicate(timeout=30)
+                require(proc.returncode == 0 and stdout.startswith(
+                    b"PASS: independent ACP deadline; lease removed, attach reaped, worker joined"),
+                    "supervisor deadline failed: " + stderr.decode("utf-8", "replace")[-500:])
+                require(time.monotonic() - started < 25, "supervisor wall/cleanup budget exceeded")
+                require(not docker.run("container", "ls", "--all", "--no-trunc",
+                                       "--filter", f"id={cid}", "--format", "{{.ID}}"),
+                        "supervised container still exists")
+                wait_until(lambda: all(process_start(p) != stamp for p, stamp in identities.items()),
+                           "supervised process identity remains after deadline")
+                print(stdout.decode("ascii").strip(), flush=True)
+                print("PASS: supervised blocked worker and observed descendant gone", flush=True)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
         finally:
             # Only the exact random fixture names and imported image. No prune,
             # no credential persistence, and no existing image/container removal.
@@ -242,8 +321,12 @@ def main():
             and os.environ.get("RUNNER_OS") == "Linux",
             "actual disposable GitHub-hosted Linux runner required; no local fallback")
     require(os.geteuid() != 0, "run as ordinary CI user, never sudo")
+    require(len(sys.argv) == 2 and sys.argv[1] == "target/debug/examples/supervised_acp_fixture",
+            "exact built supervisor fixture required")
+    supervisor = Path(sys.argv[1]).resolve()
+    require(supervisor.is_file(), "built supervisor fixture missing")
     with tempfile.TemporaryDirectory(prefix="axon-isolation-") as tmp:
-        probe(Path(tmp))
+        probe(Path(tmp), supervisor)
 
 
 if __name__ == "__main__":

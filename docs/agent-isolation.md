@@ -140,3 +140,37 @@ push, artifact upload, host installation, credential sharing or real
 workspace is involved. Production session/auth, permission UX, safe
 provider egress, actual approved prompt, process supervision on another
 host and distribution still require separate proof/authorization.
+
+### Independent ACP worker deadline (#82)
+
+The Linux host-side `axon_agent::supervisor::DockerLease` is a one-use
+attachment supervisor, not a sandbox factory. The trusted host must create
+and inspect the exact offline sandbox, with a fresh random ownership label,
+immutable full container ID, exclusive ownership and empty dedicated local
+Docker configuration. No peer can supply commands, images, mounts, labels
+or IDs. The adapter rechecks label, ID and created state before attachment.
+The worker owns the ACP pipe endpoints; the supervisor independently
+observes the deadline even when the worker blocks reading an ACP frame.
+On failure it removes only that owned ephemeral container by full ID,
+verifies absence, reaps the attached local Docker CLI and joins the worker.
+A cleanup that cannot be verified fails closed; no automatic reuse/retry.
+The wall deadline excludes bounded control/cleanup overhead. A clean result
+requires actual zero exit for the attachment and container, and bounded
+1 MiB discard-only shutdown drain. The host tools use a clean environment,
+no raw peer output logs and capped control replies. The fixture's local
+Docker logs are independently capped at 1 MiB.
+
+The disposable Linux workflow builds the existing original static C probe
+and the Rust supervisor example. It checks wrong-label rejection before
+start, then a real synthetic ACP initialize/session-new and clean EOF. A
+second isolated fixture reads the actual initialize request, starts a
+descendant, and never replies; CI independently observes both host PID
+identities while the Rust worker is blocked. The supervisor's timeout
+must remove the exact container, reap its attachment and join its worker;
+the outer fixture then verifies both process identities disappeared.
+The old isolation probe remains unchanged in scope. No downloaded agent,
+provider request, actual user file, token, or registry image is involved.
+The daemon and command paths are trusted host infrastructure. The production
+factory (including daemon recovery, provider credentials, cancellation UI,
+platform integration and end-to-end policy enforcement) is still a separate
+gate. Do not treat a declared lease as proof of sandbox policy.

@@ -40,6 +40,18 @@ class IsolationPlanTests(unittest.TestCase):
         self.assertEqual(args.count("--env"), 2)
         self.assertNotIn("AXON_HOST_CANARY", " ".join(args))
 
+    def test_supervisor_lease_is_only_explicit_offline_fixture(self):
+        args = create_args("fixture", "sha256:" + "a" * 64, Path("/tmp/test-workspace"),
+                           12345, "supervisor-hang", ["pid:[1]", "net:[2]", "mnt:[3]"],
+                           Path("/tmp/test-outside"), "b" * 32)
+        for flag in ("--interactive", "--log-driver=local", "--log-opt=max-size=1m",
+                     "--log-opt=max-file=1", "--log-opt=compress=false"):
+            self.assertIn(flag, args)
+        self.assertEqual(args[args.index("--label") + 1], "org.axon.lease=" + "b" * 32)
+        self.assertIn("--network=none", args)
+        self.assertIn("--read-only", args)
+        self.assertEqual(args.count("--mount"), 1)
+
     def test_inspection_fails_closed_if_restrictions_missing(self):
         workspace = Path("/tmp/fixture-workspace")
         config = {
