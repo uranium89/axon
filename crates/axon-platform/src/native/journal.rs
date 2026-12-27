@@ -654,6 +654,51 @@ mod tests {
         assert!(encode(&invalid).is_err());
     }
     #[test]
+    fn v3_structural_mutation_corpus_recomputed_digest_is_canonical_or_refused() {
+        const CASES: usize = 1024;
+        const SEED: u64 = 0xa31d_2026_1227_0128;
+        let mut seed = SEED;
+        let mut draw = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        let original = encode(&entry()).unwrap();
+        let (mut accepted, mut refused) = (0, 0);
+        for case in 0..CASES {
+            let mut body = original[..original.len() - TRAILER].to_vec();
+            // Mutate pre-checksum metadata, key/path or payload, including
+            // structural insert/delete and arbitrary replacement. Re-signing
+            // here models an attacker able to recompute an unkeyed digest.
+            for _ in 0..1 + draw() % 6 {
+                let pos = draw() % (body.len() + 1);
+                match draw() % 3 {
+                    0 if pos < body.len() => body[pos] = draw() as u8,
+                    1 if pos < body.len() => {
+                        body.remove(pos);
+                    }
+                    _ => body.insert(pos, draw() as u8),
+                }
+            }
+            let hash = ContentHash::compute(&body);
+            body.extend_from_slice(hash.as_bytes());
+            match decode(&body, "file", false) {
+                Ok(parsed) => {
+                    // Digest-valid structural mutations can be legitimate
+                    // records: never imply that a digest authenticates owner.
+                    assert_eq!(encode(&parsed).unwrap(), body, "case {case}");
+                    assert_eq!(parsed.doc_key, "file", "case {case}");
+                    accepted += 1;
+                }
+                Err(_) => refused += 1,
+            }
+        }
+        assert!(accepted > 0 && refused > 0);
+        eprintln!("recovery structural mutation seed={SEED:x}, cases={CASES}, canonical={accepted}, refused={refused}");
+    }
+
+    #[test]
     fn legacy_payload_salvage_never_returns_unverified_target_or_base() {
         let f = Fixture::new();
         let mut j = f.journal();
