@@ -1,0 +1,36 @@
+name: Controlled remote application-delay benchmark
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/remote-performance.yml"
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  remote-performance-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Record source and host
+        run: |
+          git rev-parse HEAD
+          uname -a
+          lscpu | grep -E '^(Architecture|CPU\(s\)|Model name|Thread\(s\) per core|Core\(s\) per socket|Hypervisor vendor):'
+          free -m
+          rustc --version
+          cargo --version
+      - name: 500 authenticated real WebSocket edits with synthetic application delays
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/axon-remote-performance.log"
+          cargo test --release -p axon-server --locked --lib remote_profile_500_edits -- --ignored --nocapture --test-threads=1 | tee "$OUT"
+          test "$(grep -c '^REMOTE_PROFILE ' "$OUT")" = 3
+          grep '^REMOTE_PROFILE ' "$OUT" >> "$GITHUB_STEP_SUMMARY"

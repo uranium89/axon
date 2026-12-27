@@ -613,3 +613,25 @@ and the functional Chrome tests. Fresh browser/cache does not imply
 cold SSD, fixed hardware, real WAN/TLS RTT, WebSocket packet-loss
 shaping, compressed HTTP delivery or GPU rendering. No artifact is
 published.
+
+## Opt-in controlled remote application-delay benchmark
+
+The same 500-edit real authenticated WebSocket stress has an isolated
+test-only delay mode: 20/50/100 ms before authority dispatch and before
+reply, corresponding to 40/100/200 ms configured round-trip application
+delay. It exercises 167/167/166 edit transactions per profile and 2/1/2
+deliberately dropped **committed application ACKs**, preserving original
+frame retries and later local-only typing. Deliberate fresh-ticket
+reconnects every 20 edits and profile changes respect the existing
+10-second connection deadline. All 500 revisions and exact raw text
+are checked against the independent oracle, then independently re-read.
+
+The manual "Controlled remote application-delay benchmark" workflow
+builds and runs the optimized Rust test, records host/tool/source,
+numeric raw vectors and per-profile native local preparation p95,
+normal ACK p50/p95/p99, and recovery min/max. The ordinary fast
+no-delay functional stress remains in scoped native CI. The application
+delay's observable median is verified; it is not a network speed gate.
+This is **not** WAN, TLS, IP packet-loss, kernel traffic shaping, or
+browser/GPU input-to-present evidence. No external connections, admin
+network changes, dependencies or public artifacts are involved.
