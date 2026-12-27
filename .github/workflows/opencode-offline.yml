@@ -28,4 +28,6 @@ jobs:
       - name: Build trusted Axon ACP probe with pinned toolchain
         run: cargo build -p axon-agent --example opencode_offline_probe --locked
       - name: Verify exact official binary and run offline handshake
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/opencode_offline/run.py target/debug/examples/opencode_offline_probe
