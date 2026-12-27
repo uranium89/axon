@@ -138,3 +138,13 @@ leave input intact and report that nothing was sent. The page states the
 128 KiB memory-only document bound, no disk save and ten-minute host expiry.
 Actual Chrome gate interacts with the owner form and edit via keyboard, checks
 the cleared input and independently reads the host's confirmed revision.
+
+### Owner-selected file copy export (#92)
+
+Only the owner terminal chooses the source/output names. Browser shows file
+mode without exposing host paths; edits remain RAM-only, no implicit save.
+The owner reviews exact confirmed revision/bytes/hash and separately types
+`confirm`; Enter merely rotates a ticket and cancels any old review.
+Explicit refusal on stale revision or existing destination leaves memory
+unchanged. The terminal states that an unsent local browser draft is not
+included and that only a new copy is created, never the original overwritten.

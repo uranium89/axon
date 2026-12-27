@@ -1,10 +1,13 @@
-//! Linux-only, read-only workspace capability. The trusted supervisor must
+//! Linux-only pinned workspace read capability and owner-only copy staging.
+//! The trusted supervisor must
 //! supply the root descriptor and a private mount/user namespace. This is not
 //! an authentication API or a substitute for process isolation.
 use axon_platform::{inspect_utf8, ContentHash, DecodedText};
-use rustix::fs::{fstatfs, openat, openat2, Mode, OFlags, ResolveFlags, PROC_SUPER_MAGIC};
+use rustix::fs::{
+    fstatfs, linkat, openat, openat2, AtFlags, Mode, OFlags, ResolveFlags, PROC_SUPER_MAGIC,
+};
 use std::fs::{File, Metadata};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 
@@ -39,7 +42,8 @@ impl std::fmt::Debug for Snapshot {
 }
 
 /// Root identity is a pinned directory, not a pathname. Only the trusted host
-/// may construct it. No caller-supplied procfs path or filesystem write API.
+/// may construct it. Public API is read-only; crate-private export code can
+/// stage and publish a new copy after explicit terminal review.
 pub struct WorkspaceRoot {
     root: File,
     proc_fds: File,
@@ -127,6 +131,93 @@ impl WorkspaceRoot {
             decoded,
             hash: ContentHash::compute(&bytes),
         })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyError {
+    InvalidName,
+    TooLarge,
+    Unavailable,
+    Write,
+    Exists,
+    Publish,
+    DurabilityUncertain,
+}
+
+/// Anonymous same-directory inode. Until publish, dropping this handle leaves
+/// no directory entry. Never a named temporary susceptible to rename races.
+pub(crate) struct StagedCopy {
+    file: File,
+    root_identity: (u64, u64),
+}
+
+impl WorkspaceRoot {
+    pub(crate) fn validate_copy_name(name: &str) -> Result<(), CopyError> {
+        validate(name).map_err(|_| CopyError::InvalidName)?;
+        if name.contains('/') || name.len() > 255 {
+            return Err(CopyError::InvalidName);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stage_copy(&self, bytes: &[u8]) -> Result<StagedCopy, CopyError> {
+        if bytes.len() > MAX_READ_BYTES {
+            return Err(CopyError::TooLarge);
+        }
+        // Never fall back to a named temp or check-then-rename.
+        let fd = openat(
+            &self.root,
+            ".",
+            OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|_| CopyError::Unavailable)?;
+        let mut file = File::from(fd);
+        file.write_all(bytes).map_err(|_| CopyError::Write)?;
+        file.sync_all().map_err(|_| CopyError::Write)?;
+        let meta = file.metadata().map_err(|_| CopyError::Write)?;
+        if !meta.is_file() || meta.nlink() != 0 || meta.len() != bytes.len() as u64 {
+            return Err(CopyError::Write);
+        }
+        let root = self.root.metadata().map_err(|_| CopyError::Unavailable)?;
+        Ok(StagedCopy {
+            file,
+            root_identity: (root.dev(), root.ino()),
+        })
+    }
+
+    /// Publish exactly the pinned anonymous inode; linkat refuses any existing
+    /// target, including dangling symlinks. No replacement or retry.
+    pub(crate) fn publish_copy(&self, staged: StagedCopy, name: &str) -> Result<(), CopyError> {
+        Self::validate_copy_name(name)?;
+        let root = self.root.metadata().map_err(|_| CopyError::Unavailable)?;
+        if staged.root_identity != (root.dev(), root.ino()) {
+            return Err(CopyError::Publish);
+        }
+        linkat(
+            &self.proc_fds,
+            staged.file.as_raw_fd().to_string().as_str(),
+            &self.root,
+            name,
+            AtFlags::SYMLINK_FOLLOW,
+        )
+        .map_err(|err| {
+            if err == rustix::io::Errno::EXIST {
+                CopyError::Exists
+            } else {
+                CopyError::Publish
+            }
+        })?;
+        Ok(())
+    }
+
+    /// Call only after successful link. Directory durability is separate
+    /// from the publication decision, so this sync need not hold editor locks.
+    pub(crate) fn sync_copy_directory(&self) -> Result<(), CopyError> {
+        self.root
+            .sync_all()
+            .map_err(|_| CopyError::DurabilityUncertain)
     }
 }
 

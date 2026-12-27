@@ -92,6 +92,12 @@ impl Authority {
         })
     }
 
+    /// Trusted host-only confirmed in-memory snapshot, independent of the
+    /// peer wire API. The caller owns serialization and storage policy.
+    pub fn local_snapshot(&self) -> (Revision, String) {
+        (self.doc.revision(), self.doc.text())
+    }
+
     pub fn connect(&mut self, adapter: &impl TrustedAdapter) -> Result<Lease, Fault> {
         if adapter.authorized_writer() != Some(self.binding) {
             return Err(Fault::Denied);

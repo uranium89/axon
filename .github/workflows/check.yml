@@ -197,6 +197,11 @@ jobs:
       - name: Authenticated real browser WASM replica
         if: needs.changes.outputs.run_wasm == 'true'
         run: cargo test -p axon-server --locked --lib actual_browser_ -- --ignored --nocapture --test-threads=1
+      - name: Actual owner executable PTY no-clobber copy
+        if: needs.changes.outputs.run_wasm == 'true'
+        run: |
+          cargo build -p axon-server --locked --bin axon-local-preview
+          python3 scripts/owner_preview_pty.py target/debug/axon-local-preview target/wasm32-unknown-unknown/release/axon_web.wasm
 
   ci-summary:
     if: always()
