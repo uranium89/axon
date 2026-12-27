@@ -6,6 +6,8 @@ pub mod context;
 pub mod controller;
 pub mod patch;
 pub mod stdio;
+#[cfg(target_os = "linux")]
+pub mod supervisor;
 mod wire;
 
 use serde_json::{json, Value};
