@@ -19,6 +19,15 @@ pub enum CliAction {
         readonly: bool,
         config: String,
     },
+    RecoveryList {
+        directory: String,
+    },
+    RecoveryCopy {
+        directory: String,
+        key: String,
+        destination: String,
+        legacy: bool,
+    },
     OpenWithRecovery {
         path: String,
         directory: String,
@@ -80,6 +89,9 @@ Options:
   -r, --readonly      Open document in read-only mode
   --offline-agent-config <PATH>  Opt-in Linux offline agent; F8 prompt, F9 approve
   --recovery-dir <DIR>           Opt-in Linux single-document crash recovery
+  --recovery-list <DIR>          List local recovery keys
+  --recovery-copy <DIR> <KEY> <NEW_PATH>  Review/export V3 copy
+  --legacy-recovery-copy <DIR> <KEY> <NEW_PATH>  Explicit payload-only legacy salvage
   -h, --help          Print help information
   -V, --version       Print version information
   --                  Treat remaining arguments as positional paths
@@ -97,9 +109,45 @@ where
     let mut recovery: Option<String> = None;
     let mut after_double_dash = false;
 
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().map(Into::<OsString>::into).peekable();
+    // Copy/list are separate terminal actions, not flags for opening a file.
+    // Collect only their bounded argument count; never interpret source paths.
+    if let Some(first) = args.peek() {
+        let first = first.clone();
+        let flag = os_to_utf8(&first)?;
+        if matches!(
+            flag,
+            "--recovery-list" | "--recovery-copy" | "--legacy-recovery-copy"
+        ) {
+            args.next();
+            let mut take_value = || -> Result<String, CliError> {
+                let os = args.next().ok_or(CliError::MissingRecoveryDirectory)?;
+                let value = os_to_utf8(&os)?;
+                if value.is_empty() || value.starts_with('-') {
+                    return Err(CliError::MissingRecoveryDirectory);
+                }
+                Ok(value.into())
+            };
+            let directory = take_value()?;
+            let action = if flag == "--recovery-list" {
+                CliAction::RecoveryList { directory }
+            } else {
+                CliAction::RecoveryCopy {
+                    directory,
+                    key: take_value()?,
+                    destination: take_value()?,
+                    legacy: flag == "--legacy-recovery-copy",
+                }
+            };
+            if let Some(extra) = args.next() {
+                let os = extra;
+                return Err(CliError::UnexpectedArg(os_to_utf8(&os)?.into()));
+            }
+            return Ok(action);
+        }
+    }
     while let Some(raw) = args.next() {
-        let os: OsString = raw.into();
+        let os = raw;
         let text = os_to_utf8(&os)?;
 
         if !after_double_dash {
@@ -118,10 +166,7 @@ where
                     if recovery.is_some() {
                         return Err(CliError::UnexpectedArg(text.into()));
                     }
-                    let value: OsString = args
-                        .next()
-                        .ok_or(CliError::MissingRecoveryDirectory)?
-                        .into();
+                    let value = args.next().ok_or(CliError::MissingRecoveryDirectory)?;
                     let value = os_to_utf8(&value)?;
                     if value.is_empty() || value.starts_with('-') {
                         return Err(CliError::MissingRecoveryDirectory);
@@ -133,7 +178,7 @@ where
                     if config.is_some() {
                         return Err(CliError::UnexpectedArg(text.into()));
                     }
-                    let value: OsString = args.next().ok_or(CliError::MissingAgentConfig)?.into();
+                    let value = args.next().ok_or(CliError::MissingAgentConfig)?;
                     let value = os_to_utf8(&value)?;
                     if value.is_empty() || value.starts_with('-') {
                         return Err(CliError::MissingAgentConfig);
@@ -181,6 +226,31 @@ fn os_to_utf8(os: &OsStr) -> Result<&str, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_and_list_are_exact_separate_commands() {
+        assert_eq!(
+            parse_args(["--recovery-list", "state"]),
+            Ok(CliAction::RecoveryList {
+                directory: "state".into()
+            })
+        );
+        assert_eq!(
+            parse_args(["--recovery-copy", "state", "key", "new.txt"]),
+            Ok(CliAction::RecoveryCopy {
+                directory: "state".into(),
+                key: "key".into(),
+                destination: "new.txt".into(),
+                legacy: false
+            })
+        );
+        assert!(matches!(
+            parse_args(["--legacy-recovery-copy", "state", "key", "new.txt"]),
+            Ok(CliAction::RecoveryCopy { legacy: true, .. })
+        ));
+        assert!(parse_args(["--recovery-copy", "state", "key"]).is_err());
+        assert!(parse_args(["--recovery-copy", "state", "key", "new.txt", "extra"]).is_err());
+    }
 
     #[test]
     fn recovery_requires_explicit_directory_and_excludes_other_modes() {
