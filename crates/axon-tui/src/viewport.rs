@@ -18,7 +18,7 @@ use axon_core::{
     HistoryLimits, LocalClipboard, Movement, PersistenceError, SavedState, Selection, ViewId,
     ViewSnapshot, DEFAULT_TAB_WIDTH,
 };
-use axon_platform::{Durability, FileSystem, LoadError, SaveError, SymlinkPolicy};
+use axon_platform::{Durability, FileSystem, LoadError, LoadedFile, SaveError, SymlinkPolicy};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -277,6 +277,31 @@ impl DocumentSession {
             .unwrap_or(MAX_TERMINAL_FILE_BYTES)
             .min(MAX_TERMINAL_FILE_BYTES);
         let loaded = fs.load(path, Some(cap))?;
+        Self::from_loaded(loaded, limits, width, height, requested_readonly)
+    }
+
+    /// Scoped picker path: re-open through the platform's root-validated
+    /// file descriptor, retaining the stricter synchronous input cap.
+    pub fn open_workspace_file(
+        fs: &dyn FileSystem,
+        root: &std::path::Path,
+        path: &str,
+        limits: HistoryLimits,
+        width: u16,
+        height: u16,
+        requested_readonly: bool,
+    ) -> Result<Self, PersistenceError> {
+        let loaded = fs.load_in_workspace(root, path, MAX_PICKER_FILE_BYTES)?;
+        Self::from_loaded(loaded, limits, width, height, requested_readonly)
+    }
+
+    fn from_loaded(
+        loaded: LoadedFile,
+        limits: HistoryLimits,
+        width: u16,
+        height: u16,
+        requested_readonly: bool,
+    ) -> Result<Self, PersistenceError> {
         if loaded.decoded.text.split_inclusive('\n').any(|line| {
             // Ropey's configured line separator is LF. A bare CR is
             // content, not a separator; only strip actual LF/CRLF.

@@ -19,7 +19,6 @@ use crate::search_ui::{
 };
 use crate::viewport::{
     expand_and_clip_line, sanitize_control_chars, DocumentSession, EditorAction,
-    MAX_PICKER_FILE_BYTES,
 };
 use axon_core::{CancelToken, Command, DocumentId, HistoryLimits, Revision, Selection, TextBuffer};
 use axon_platform::{FileSystem, LoadError};
@@ -608,10 +607,18 @@ impl OverlayController {
         let width = session.viewport.width;
         let height = session.viewport.height;
         let ro = session.requested_readonly;
-        match DocumentSession::open_from_fs(
+        let canonical_root = match std::fs::canonicalize(&self.workspace_root) {
+            Ok(path) => path,
+            Err(_) => {
+                session.status_message = Some("Workspace unavailable".into());
+                self.close();
+                return;
+            }
+        };
+        match DocumentSession::open_workspace_file(
             fs,
+            &canonical_root,
             &path_str,
-            Some(MAX_PICKER_FILE_BYTES),
             HistoryLimits::default(),
             width,
             height,
@@ -745,6 +752,7 @@ impl OverlayController {
             OverlayKind::FilePicker => {
                 let mut rows = vec![clip(&format!("Filter: {}", self.picker_query))];
                 let mut selected_row = None;
+                let mut title = "Open file (Enter open, Esc cancel)".to_owned();
                 match &self.picker_state {
                     PickerScanState::Idle | PickerScanState::Scanning => {
                         rows.push(clip("Scanning workspace... (Esc cancel)"));
@@ -758,7 +766,25 @@ impl OverlayController {
                     PickerScanState::Error(msg) => {
                         rows.push(clip(&format!("Scan error: {msg}")));
                     }
-                    PickerScanState::Entries { items, truncated } => {
+                    PickerScanState::Entries {
+                        items,
+                        truncated,
+                        skipped,
+                    } => {
+                        if skipped.any() || *truncated {
+                            let mut suffix = format!(
+                                "Skipped: {} oversized, {} non-text, {} unreadable",
+                                skipped.oversized, skipped.non_text, skipped.unreadable
+                            );
+                            if *truncated {
+                                suffix.push_str(if skipped.byte_budget_exhausted {
+                                    " | byte scan capped"
+                                } else {
+                                    " | scan capped"
+                                });
+                            }
+                            title = format!("Open file | Enter/Esc | {suffix}");
+                        }
                         let filtered = filter_picker_entries(items, &self.picker_query);
                         if filtered.is_empty() {
                             rows.push(clip("No matching files"));
@@ -782,7 +808,7 @@ impl OverlayController {
                             }
                             if *truncated && rows.len() + 1 < max_rows {
                                 rows.push(clip(&format!(
-                                    "(capped at {} files — narrow filter)",
+                                    "(scan capped at {} files — open narrower workspace)",
                                     items.len()
                                 )));
                             }
@@ -790,7 +816,7 @@ impl OverlayController {
                     }
                 }
                 Some(OverlayView {
-                    title: clip("Open file (Enter open, Esc cancel)"),
+                    title: clip(&title),
                     rows,
                     selected_row,
                 })
@@ -1011,6 +1037,7 @@ mod tests {
                 full_path: PathBuf::from("b.txt"),
             }],
             truncated: false,
+            skipped: crate::picker::PickerSkips::default(),
         };
         overlays.open_selected_picker_entry(&mut session, &fs);
         assert_eq!(session.saved.path, "a.txt");

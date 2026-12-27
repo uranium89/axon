@@ -91,11 +91,19 @@ def run(binary):
         with Terminal(binary, root, (small,)) as t:
             t.until(lambda s,r: "KEEP visible" in s, "original session")
             t.key(b"\x10picker-big.txt")
-            t.until(lambda s,r: "Open file" in s and "> picker-big.txt" in s,
-                    "picker selection")
+            t.until(lambda s,r: "Open file" in s and "No matching files" in s and "1 oversized" in s,
+                    "oversized excluded during bounded scan")
+            t.key(b"\x1b")
+            t.until(lambda s,r: "Open file" not in s and "KEEP visible" in s, "close picker")
+            raced = root / "race.txt"
+            raced.write_text("initially eligible", encoding="utf8")
+            t.key(b"\x10race.txt")
+            t.until(lambda s,r: "Open file" in s and "> race.txt" in s, "eligible selection")
+            with raced.open("wb") as stream:
+                stream.truncate(8*MIB+1)
             t.key(b"\r")
             t.until(lambda s,r: "picker limit 8 MiB" in s and "KEEP visible" in s,
-                    "large picker refusal preserves current session")
+                    "revalidate changed size, preserve current session")
             t.key(b"\x11")
             t.graceful()
         require(small.read_text()=="KEEP visible", "picker did not change source")

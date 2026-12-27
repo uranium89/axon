@@ -23,11 +23,13 @@ use crate::{
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 mod journal;
+mod workspace;
 #[cfg(test)]
 use crate::{RecoveryEntry, RecoveryError, RecoveryJournal};
 pub use journal::{LegacyPayload, NativeRecoveryJournal, MAX_RECOVERY_BYTES};
 #[cfg(target_os = "linux")]
 pub use journal::{RecoveryCopy, RecoveryCopyError};
+pub use workspace::{probe_workspace_text, TextProbe};
 
 /// Native system clock returning milliseconds since the Unix epoch.
 #[derive(Debug, Default, Clone, Copy)]
@@ -127,6 +129,16 @@ impl FileSystem for NativeFileSystem {
             decoded,
             version,
         })
+    }
+
+    fn load_in_workspace(
+        &self,
+        root: &Path,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<LoadedFile, LoadError> {
+        validate_path(path).map_err(LoadError::InvalidPath)?;
+        workspace::load_workspace_file(root, Path::new(path), path, max_bytes)
     }
 
     fn save(&mut self, request: &SaveRequest) -> Result<SaveOutcome, SaveError> {

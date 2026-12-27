@@ -316,3 +316,20 @@ active mode even after transient messages. The CLI --help and palette
 display actual configured bindings, not only defaults. Bare F2–F12 are
 reserved for fixed features; modified chords can be configured where the
 terminal supports them. No modal option changes the default editor.
+
+### Workspace picker file eligibility (partial E05)
+
+The background picker scans at most 32 MiB of candidate bytes in addition
+to the existing visit/depth/count bounds. Files larger than 8 MiB or with
+NUL/invalid UTF-8 anywhere in their fully inspected contents are excluded;
+the title reports skipped oversized, non-text and unreadable counts and
+whether scanning was capped. Cancellation is checked between read chunks.
+A capped scan never lists unverified files; open a narrower workspace to
+search more. Revalidate each selection on open (type, size, encoding).
+Unix native probe/load walks canonical root and relative directory
+descriptors without following symlinks and checks final identity/type
+before reading; nonblocking open avoids a substituted FIFO hanging the
+picker. Windows checks canonical paths before/after and rejects final
+reparse points, but is not descriptor-relative or race-proof against a
+concurrent parent reparse swap. No claim of atomic cross-process saves.
+Full nested .gitignore rules remain separate E05 work (#121).
