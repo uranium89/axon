@@ -8,6 +8,7 @@ pub enum PaletteCommand {
     OpenFilePicker,
     OpenSearch,
     OpenReplace,
+    PreviewAgentContext,
     Save,
     Undo,
     Redo,
@@ -16,15 +17,16 @@ pub enum PaletteCommand {
 
 impl PaletteCommand {
     /// Corresponding configurable shortcut action.
-    pub const fn bound_command(self) -> BoundCommand {
+    pub const fn bound_command(self) -> Option<BoundCommand> {
         match self {
-            Self::OpenFilePicker => BoundCommand::OpenFilePicker,
-            Self::OpenSearch => BoundCommand::OpenSearch,
-            Self::OpenReplace => BoundCommand::OpenReplace,
-            Self::Save => BoundCommand::Save,
-            Self::Undo => BoundCommand::Undo,
-            Self::Redo => BoundCommand::Redo,
-            Self::Quit => BoundCommand::Quit,
+            Self::OpenFilePicker => Some(BoundCommand::OpenFilePicker),
+            Self::OpenSearch => Some(BoundCommand::OpenSearch),
+            Self::OpenReplace => Some(BoundCommand::OpenReplace),
+            Self::PreviewAgentContext => None,
+            Self::Save => Some(BoundCommand::Save),
+            Self::Undo => Some(BoundCommand::Undo),
+            Self::Redo => Some(BoundCommand::Redo),
+            Self::Quit => Some(BoundCommand::Quit),
         }
     }
 }
@@ -38,7 +40,10 @@ pub struct PaletteEntry {
 impl PaletteEntry {
     /// Return the human-readable shortcut derived from the active [`ShortcutConfig`].
     pub fn shortcut_label(&self, cfg: &ShortcutConfig) -> String {
-        cfg.label_for(self.command.bound_command())
+        self.command
+            .bound_command()
+            .map(|command| cfg.label_for(command))
+            .unwrap_or_default()
     }
 }
 
@@ -55,6 +60,10 @@ pub const PALETTE_ENTRIES: &[PaletteEntry] = &[
     PaletteEntry {
         command: PaletteCommand::OpenReplace,
         label: "Replace in file...",
+    },
+    PaletteEntry {
+        command: PaletteCommand::PreviewAgentContext,
+        label: "Preview agent context (local)...",
     },
     PaletteEntry {
         command: PaletteCommand::Save,
