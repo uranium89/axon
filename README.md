@@ -37,3 +37,14 @@ With rustup installed, run `cargo test --workspace --locked`. See [ADR 001](ADR-
 
 ## License and brand
 Axon is licensed under the [Apache License 2.0](LICENSE). Dependency licenses are separately reviewed in ARCHITECTURE.md. Axon is a working name; check trademarks, repository, binary and package conflicts before distribution. The initial tagline avoids adopting the existing Zed tagline. No affiliation with Zed, Helix, Ratatui or OpenCode is implied.
+
+### Offline agent review preview (Linux, opt-in)
+
+The default terminal editor remains agent-free. A trusted local owner can
+explicitly configure an already-local content-addressed image with
+`axon --offline-agent-config PROFILE PATH`. Select one nonempty editor range,
+press **F8** to compose, **Enter** to start local review, then inspect every
+review page and press **F9** to approve that exact selection. **Esc** refuses
+or cancels and waits for verified sandbox cleanup. No automatic patch/save,
+provider authentication, registry pull or network access. See
+[offline profile and keyboard workflow](docs/ux-guidelines.md#opt-in-offline-agent-review-in-the-tui-98).
