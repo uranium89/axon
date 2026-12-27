@@ -9,6 +9,9 @@ pub enum BoundCommand {
     Quit,
     Undo,
     Redo,
+    CopyLocal,
+    CutLocal,
+    PasteLocal,
     OpenFilePicker,
     OpenCommandPalette,
     OpenSearch,
@@ -32,7 +35,7 @@ impl KeyChord {
     }
 
     /// Return `true` for reserved/ambiguous terminal control chords that would
-    /// collide with Enter, Tab, Backspace, or SIGINT/quit handling.
+    /// collide with Enter, Tab, Backspace, or the protected Ctrl+C copy/modal cancel.
     pub fn is_reserved(&self) -> bool {
         if self.modifiers == KeyModifiers::CONTROL {
             matches!(self.code, KeyCode::Char('c' | 'h' | 'i' | 'j' | 'm' | '['))
@@ -130,6 +133,9 @@ pub struct ShortcutConfig {
     pub quit: KeyChord,
     pub undo: KeyChord,
     pub redo: KeyChord,
+    pub copy: KeyChord,
+    pub cut: KeyChord,
+    pub paste: KeyChord,
     pub file_picker: KeyChord,
     pub command_palette: KeyChord,
     pub search: KeyChord,
@@ -143,6 +149,9 @@ impl Default for ShortcutConfig {
             quit: KeyChord::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
             undo: KeyChord::new(KeyCode::Char('z'), KeyModifiers::CONTROL),
             redo: KeyChord::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            copy: KeyChord::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            cut: KeyChord::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            paste: KeyChord::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
             file_picker: KeyChord::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
             command_palette: KeyChord::new(KeyCode::F(1), KeyModifiers::NONE),
             search: KeyChord::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
@@ -162,6 +171,9 @@ impl ShortcutConfig {
             ("AXON_KEY_QUIT", std::env::var("AXON_KEY_QUIT").ok()),
             ("AXON_KEY_UNDO", std::env::var("AXON_KEY_UNDO").ok()),
             ("AXON_KEY_REDO", std::env::var("AXON_KEY_REDO").ok()),
+            ("AXON_KEY_COPY", std::env::var("AXON_KEY_COPY").ok()),
+            ("AXON_KEY_CUT", std::env::var("AXON_KEY_CUT").ok()),
+            ("AXON_KEY_PASTE", std::env::var("AXON_KEY_PASTE").ok()),
             ("AXON_KEY_PICKER", std::env::var("AXON_KEY_PICKER").ok()),
             ("AXON_KEY_PALETTE", std::env::var("AXON_KEY_PALETTE").ok()),
             ("AXON_KEY_SEARCH", std::env::var("AXON_KEY_SEARCH").ok()),
@@ -192,6 +204,9 @@ impl ShortcutConfig {
                 cfg.quit,
                 cfg.undo,
                 cfg.redo,
+                cfg.copy,
+                cfg.cut,
+                cfg.paste,
                 cfg.file_picker,
                 cfg.command_palette,
                 cfg.search,
@@ -202,6 +217,9 @@ impl ShortcutConfig {
                 "AXON_KEY_QUIT" => &mut cfg.quit,
                 "AXON_KEY_UNDO" => &mut cfg.undo,
                 "AXON_KEY_REDO" => &mut cfg.redo,
+                "AXON_KEY_COPY" => &mut cfg.copy,
+                "AXON_KEY_CUT" => &mut cfg.cut,
+                "AXON_KEY_PASTE" => &mut cfg.paste,
                 "AXON_KEY_PICKER" => &mut cfg.file_picker,
                 "AXON_KEY_PALETTE" => &mut cfg.command_palette,
                 "AXON_KEY_SEARCH" => &mut cfg.search,
@@ -229,6 +247,12 @@ impl ShortcutConfig {
             Some(BoundCommand::Undo)
         } else if self.redo.matches(key) {
             Some(BoundCommand::Redo)
+        } else if self.copy.matches(key) {
+            Some(BoundCommand::CopyLocal)
+        } else if self.cut.matches(key) {
+            Some(BoundCommand::CutLocal)
+        } else if self.paste.matches(key) {
+            Some(BoundCommand::PasteLocal)
         } else if self.file_picker.matches(key) {
             Some(BoundCommand::OpenFilePicker)
         } else if self.command_palette.matches(key) {
@@ -249,6 +273,9 @@ impl ShortcutConfig {
             BoundCommand::Quit => self.quit.display(),
             BoundCommand::Undo => self.undo.display(),
             BoundCommand::Redo => self.redo.display(),
+            BoundCommand::CopyLocal => self.copy.display(),
+            BoundCommand::CutLocal => self.cut.display(),
+            BoundCommand::PasteLocal => self.paste.display(),
             BoundCommand::OpenFilePicker => self.file_picker.display(),
             BoundCommand::OpenCommandPalette => self.command_palette.display(),
             BoundCommand::OpenSearch => self.search.display(),
@@ -273,6 +300,29 @@ impl ShortcutConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_defaults_are_distinct_and_reserved_copy_cannot_be_stolen() {
+        let cfg = ShortcutConfig::default();
+        for (ch, command) in [
+            ('c', BoundCommand::CopyLocal),
+            ('x', BoundCommand::CutLocal),
+            ('v', BoundCommand::PasteLocal),
+        ] {
+            assert_eq!(
+                cfg.lookup(&KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)),
+                Some(command)
+            );
+        }
+        let cfg = ShortcutConfig::from_overrides(&[
+            ("AXON_KEY_SAVE", Some("Ctrl+V")),
+            ("AXON_KEY_QUIT", Some("Ctrl+C")),
+            ("AXON_KEY_COPY", Some("Alt+C")),
+        ]);
+        assert_eq!(cfg.save, ShortcutConfig::default().save);
+        assert_eq!(cfg.quit, ShortcutConfig::default().quit);
+        assert_eq!(cfg.label_for(BoundCommand::CopyLocal), "Alt+C");
+    }
 
     #[test]
     fn default_and_custom_bindings_resolve_and_format_consistently() {
