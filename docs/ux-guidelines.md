@@ -148,3 +148,40 @@ The owner reviews exact confirmed revision/bytes/hash and separately types
 Explicit refusal on stale revision or existing destination leaves memory
 unchanged. The terminal states that an unsent local browser draft is not
 included and that only a new copy is created, never the original overwritten.
+
+### Opt-in offline agent review in the TUI (#98)
+
+Default Axon has no agent and performs no automatic sandbox launch. On Linux
+only the owner may explicitly choose a strict local JSON profile with
+`axon --offline-agent-config PROFILE PATH`. Example (substitute a trusted,
+already-local exact content ID; do not pull or store credentials):
+
+```json
+{
+  "name": "offline-preview",
+  "docker": "/usr/bin/docker",
+  "private_config": "/trusted/private/docker-config",
+  "image": "sha256:<64 lowercase hexadecimal characters>",
+  "entrypoint": "/opencode",
+  "args": ["acp"]
+}
+```
+
+Only an empty private mode-0700 Docker config is accepted; offline provider
+network is denied. Select one nonempty workspace-relative range with keyboard,
+press F8 to compose an explicit prompt (up to 4096 UTF-8 bytes), Enter to
+start negotiation/review only. Review shows exact offline image, argv,
+target/session/turn, prompt and escaped context with revision/byte
+range/SHA-256. PgDn/Up scroll, all contiguous review pages must have been
+visible; resize resets coverage. F9 is the single deliberate confirmation
+key, not Enter; fresh current entries are captured again and must match.
+While modal active, editor keypresses cannot edit or save; no automatic patch
+application. Escape refuses review before sending, or hard-cancels running
+worker and waits for verified cleanup. Partial escaped output remains visible.
+After terminal outcome Escape returns to the editor; normal dirty-quit
+behavior remains. Resize to at least 50 columns and 9 terminal rows for
+approval. Closing on an I/O error requests cancellation and waits outside
+terminal mode for verified worker cleanup. An unverified owned lease blocks
+further turns and must be recovered explicitly. No real provider/model/auth
+or remote filesystem access. Synthetic disposable CI only exercises the
+actual keyboard flow; this is not a provider-enabled release.
