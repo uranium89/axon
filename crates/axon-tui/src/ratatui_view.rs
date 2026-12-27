@@ -299,7 +299,9 @@ pub fn run_viewer(session: &mut DocumentSession, fs: &mut dyn FileSystem) -> io:
     let mut overlays = OverlayController::new(root);
     overlays.shortcuts = ShortcutConfig::from_env();
 
-    run_loop(session, fs, &mut overlays, guard, &theme)
+    // Keep the final worker join outside the terminal scope, including I/O errors.
+    let mut lsp = crate::lsp_ui::LspController::from_env();
+    run_loop(session, fs, &mut overlays, guard, &theme, &mut lsp)
 }
 
 /// Render an active M2.2 overlay panel above the bottom status bar.
@@ -572,11 +574,12 @@ fn run_loop(
     overlays: &mut OverlayController,
     mut guard: TerminalGuard<CrosstermSession<io::Stdout>>,
     theme: &Theme,
+    lsp: &mut crate::lsp_ui::LspController,
 ) -> io::Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(guard.session_mut().writer_mut()))?;
 
     let mut syntax_worker = None;
-    let mut lsp = crate::lsp_ui::LspController::from_env();
+
     let mut lsp_completion_open = false;
 
     while !session.viewport.should_quit {
@@ -594,6 +597,7 @@ fn run_loop(
             .map(|d| d.revision())
             .unwrap_or_else(|_| axon_core::Revision::new(0));
         let base_hint = overlays.shortcuts.status_hint(session.viewport.readonly);
+        lsp_completion_open &= !lsp.completions.is_empty();
         let hint = match lsp.status_badge(current_rev) {
             Some(badge) => format!("{base_hint} | {badge}"),
             None => base_hint,
@@ -698,6 +702,7 @@ fn run_loop(
                     }
                 }
             }
+            let epoch = overlays.session_epoch;
             if !handle_overlay_event(&ev, overlays, session, fs) {
                 let action = map_crossterm_event_with_keymap(
                     ev,
@@ -707,11 +712,15 @@ fn run_loop(
                     &overlays.shortcuts,
                 );
                 session.apply_action(action, fs);
+            } else if overlays.session_epoch != epoch {
+                // New editors can reuse both document and revision IDs.
+                lsp.stop();
+                syntax_worker = None;
             }
         }
     }
 
-    drop(lsp);
+    lsp.stop();
     overlays.close();
     drop(terminal);
     if let Err(errs) = guard.restore() {

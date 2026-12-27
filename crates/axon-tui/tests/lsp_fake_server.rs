@@ -31,10 +31,12 @@ fn write_executable(path: &PathBuf, script: &str) {
 #[test]
 fn hung_server_stop_and_restart_never_block_event_thread() {
     let ws = temp_workspace("hung");
-    let doc_path = ws.join("main.rs");
+    let root = ws.join("workspace");
+    fs::create_dir(&root).unwrap();
+    let doc_path = root.join("main.rs");
     fs::write(&doc_path, "fn main() {}\n").expect("write doc");
     let fake_bin = ws.join("hung_lsp.sh");
-    write_executable(&fake_bin, "#!/bin/sh\nsleep 30\n");
+    write_executable(&fake_bin, "#!/bin/sh\nexec sleep 30\n");
 
     let mut fs_mem = MemoryFileSystem::new();
     let doc_str = doc_path.to_string_lossy().to_string();
@@ -50,7 +52,7 @@ fn hung_server_stop_and_restart_never_block_event_thread() {
     )
     .expect("open");
 
-    let cfg = LspConfig::validated(fake_bin, ws.clone(), Duration::from_secs(10)).expect("cfg");
+    let cfg = LspConfig::validated(fake_bin, root, Duration::from_secs(10)).expect("cfg");
     let mut lsp = LspController::new(Some(cfg));
 
     let t0 = Instant::now();
@@ -58,6 +60,7 @@ fn hung_server_stop_and_restart_never_block_event_thread() {
     assert!(matches!(lsp.status, LspStatus::Starting));
     thread::sleep(Duration::from_millis(80));
     lsp.restart(&mut session);
+    lsp.poll(&mut session);
     assert!(matches!(lsp.status, LspStatus::Starting));
     thread::sleep(Duration::from_millis(80));
     lsp.stop();
@@ -68,13 +71,16 @@ fn hung_server_stop_and_restart_never_block_event_thread() {
         t0.elapsed()
     );
 
+    drop(lsp);
     let _ = fs::remove_dir_all(&ws);
 }
 
 #[test]
 fn fake_server_burst_sync_definition_and_external_uri_rejection() {
     let ws = temp_workspace("proto");
-    let doc_path = ws.join("main.rs");
+    let root = ws.join("workspace");
+    fs::create_dir(&root).unwrap();
+    let doc_path = root.join("main.rs");
     let initial = "fn alpha() {}\nfn main() { alpha(); }\n";
     fs::write(&doc_path, initial).expect("write doc");
     let fake_bin = ws.join("fake_lsp.py");
@@ -158,7 +164,7 @@ while True:
     )
     .expect("open");
 
-    let cfg = LspConfig::validated(fake_bin, ws.clone(), Duration::from_secs(5)).expect("cfg");
+    let cfg = LspConfig::validated(fake_bin, root, Duration::from_secs(5)).expect("cfg");
     let mut lsp = LspController::new(Some(cfg));
     lsp.start(&mut session);
 
@@ -209,5 +215,6 @@ while True:
     assert_eq!(caret_after, call_pos, "caret must not move on external URI");
 
     lsp.stop();
+    drop(lsp);
     let _ = fs::remove_dir_all(&ws);
 }

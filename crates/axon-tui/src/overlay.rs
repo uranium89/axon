@@ -68,6 +68,7 @@ struct ReplacePlanResult {
 /// Stateful controller owning M2.2 overlays and background worker channels.
 pub struct OverlayController {
     pub kind: OverlayKind,
+    pub(crate) session_epoch: u64,
     pub shortcuts: ShortcutConfig,
     pub workspace_root: PathBuf,
     pub picker_policy: PickerPolicy,
@@ -98,6 +99,7 @@ impl OverlayController {
     pub fn new(workspace_root: PathBuf) -> Self {
         Self {
             kind: OverlayKind::None,
+            session_epoch: 0,
             shortcuts: ShortcutConfig::default(),
             workspace_root,
             picker_policy: PickerPolicy::default(),
@@ -527,6 +529,7 @@ impl OverlayController {
             Ok(mut next) => {
                 next.status_message = Some(format!("Opened {}", entry.display_path));
                 *session = next;
+                self.session_epoch = self.session_epoch.wrapping_add(1);
                 self.close();
             }
             Err(err) => {

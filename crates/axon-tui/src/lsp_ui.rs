@@ -17,8 +17,8 @@
 //! - Applies validated completion replacements (explicit `textEdit` or
 //!   identifier prefix before caret) as one revision-checked transaction,
 //!   refusing read-only buffers and stale caret/selection states.
-//! - Restart hands the previous worker handle to the new worker thread so the
-//!   event thread never blocks AND no two analyzers overlap or orphan.
+//! - A pending restart waits for the previous worker to finish without blocking
+//!   input. Final cleanup joins after terminal restoration.
 
 use crate::viewport::{sanitize_control_chars, DocumentSession};
 use axon_core::{user_transaction, Command, DocumentId, Edit, Revision, Selection, UndoGroupId};
@@ -67,6 +67,9 @@ impl LspConfig {
         workspace_root: PathBuf,
         timeout: Duration,
     ) -> Result<Self, String> {
+        if !server_bin.is_absolute() || !workspace_root.is_absolute() {
+            return Err("LSP paths must be absolute".into());
+        }
         let canon_bin = fs::canonicalize(&server_bin)
             .map_err(|e| sanitize_control_chars(&format!("LSP binary unavailable: {e}")))?;
         let bin_meta = fs::metadata(&canon_bin)
@@ -76,6 +79,9 @@ impl LspConfig {
         }
         let canon_root = fs::canonicalize(&workspace_root)
             .map_err(|e| sanitize_control_chars(&format!("LSP workspace root unavailable: {e}")))?;
+        if canon_bin.starts_with(&canon_root) {
+            return Err("LSP executable must be outside the workspace".into());
+        }
         let root_meta = fs::metadata(&canon_root)
             .map_err(|e| sanitize_control_chars(&format!("LSP workspace root unreadable: {e}")))?;
         if !root_meta.is_dir() {
@@ -275,32 +281,16 @@ struct WorkerHandle {
     shutdown: Arc<AtomicBool>,
     latest_rev: Arc<AtomicU64>,
     latest_gen: Arc<AtomicU64>,
-    join: Option<JoinHandle<()>>,
+    join: JoinHandle<()>,
 }
 
 impl WorkerHandle {
     /// Signal cancellation without blocking the event/render thread, returning
-    /// the join handle so a successor worker can wait before spawning a new PID.
-    fn signal_stop(mut self) -> Option<JoinHandle<()>> {
+    /// the join handle to the controller until cleanup finishes.
+    fn signal_stop(self) -> JoinHandle<()> {
         self.shutdown.store(true, Ordering::Relaxed);
         let _ = self.tx.try_send(WorkerCmd::Shutdown);
-        self.join.take()
-    }
-}
-
-impl Drop for WorkerHandle {
-    fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
-        let _ = self.tx.try_send(WorkerCmd::Shutdown);
-        // Never block the event/render thread joining a potentially hung server.
-        // Reap off-loop so the child is killed/reaped via Transport::drop.
-        if let Some(join) = self.join.take() {
-            let _ = thread::Builder::new()
-                .name("axon-lsp-reaper".to_string())
-                .spawn(move || {
-                    let _ = join.join();
-                });
-        }
+        self.join
     }
 }
 
@@ -327,6 +317,20 @@ pub struct LspController {
     pub last_synced_revision: Option<Revision>,
     pub generation: u64,
     worker: Option<WorkerHandle>,
+    stopping: Option<JoinHandle<()>>,
+    pending_start: bool,
+}
+
+impl Drop for LspController {
+    fn drop(&mut self) {
+        // The terminal guard has already restored the screen. Requests check
+        // cancellation every 10 ms and the command wait wakes within 50 ms.
+        // Transport drops the owned child with kill + wait before join returns.
+        self.stop();
+        if let Some(old) = self.stopping.take() {
+            let _ = old.join();
+        }
+    }
 }
 
 impl LspController {
@@ -343,6 +347,8 @@ impl LspController {
             last_synced_revision: None,
             generation: 0,
             worker: None,
+            stopping: None,
+            pending_start: false,
         }
     }
 
@@ -404,7 +410,7 @@ impl LspController {
     /// Toggle LSP on/off (`F6`): explicit opt-in start when off/disconnected,
     /// non-blocking shutdown when starting/running.
     pub fn toggle(&mut self, session: &mut DocumentSession) {
-        if self.worker.is_some() {
+        if self.worker.is_some() || self.pending_start {
             self.stop();
             session.status_message = Some("LSP stopped".to_string());
         } else {
@@ -414,7 +420,11 @@ impl LspController {
 
     /// Explicitly stop the active worker without blocking the event loop.
     pub fn stop(&mut self) {
-        self.worker = None;
+        self.pending_start = false;
+        if let Some(worker) = self.worker.take() {
+            debug_assert!(self.stopping.is_none());
+            self.stopping = Some(worker.signal_stop());
+        }
         self.diagnostics.clear();
         self.diagnostics_revision = None;
         self.invalidate_completions();
@@ -424,20 +434,15 @@ impl LspController {
 
     /// Start the dedicated worker for the active trusted document.
     pub fn start(&mut self, session: &mut DocumentSession) {
-        self.start_with_prev(session, None);
-    }
-
-    fn start_with_prev(
-        &mut self,
-        session: &mut DocumentSession,
-        prev_join: Option<JoinHandle<()>>,
-    ) {
+        self.stop();
+        if self.stopping.is_some() {
+            // Coalesce restarts without building a chain of waiting threads.
+            self.pending_start = true;
+            self.status = LspStatus::Starting;
+            session.status_message = Some("LSP starting...".to_string());
+            return;
+        }
         let Some(cfg) = self.config.clone() else {
-            if let Some(join) = prev_join {
-                let _ = thread::spawn(move || {
-                    let _ = join.join();
-                });
-            }
             session.status_message =
                 Some("LSP disabled: set trusted AXON_LSP_BIN and AXON_LSP_ROOT".to_string());
             return;
@@ -445,11 +450,6 @@ impl LspController {
         let canon_doc = match cfg.validate_doc_path(Path::new(&session.saved.path)) {
             Ok(p) => p,
             Err(msg) => {
-                if let Some(join) = prev_join {
-                    let _ = thread::spawn(move || {
-                        let _ = join.join();
-                    });
-                }
                 self.status = LspStatus::Disconnected(msg.clone());
                 session.status_message = Some(msg);
                 return;
@@ -458,32 +458,15 @@ impl LspController {
         let (doc_id, rev, raw_text) = match session.editor.document(session.document) {
             Ok(doc) => (session.document, doc.revision(), doc.text()),
             Err(_) => {
-                if let Some(join) = prev_join {
-                    let _ = thread::spawn(move || {
-                        let _ = join.join();
-                    });
-                }
                 return;
             }
         };
         let lf_text = to_lf_shadow(&raw_text);
         if lf_text.len() > MAX_LSP_DOC_BYTES {
-            if let Some(join) = prev_join {
-                let _ = thread::spawn(move || {
-                    let _ = join.join();
-                });
-            }
             session.status_message = Some("LSP refused: document exceeds 1 MiB limit".to_string());
             return;
         }
 
-        // If an older worker somehow remains, hand its join handle to the new worker
-        // so the event loop never blocks AND no two analyzers overlap.
-        let prev = prev_join.or_else(|| self.worker.take().and_then(WorkerHandle::signal_stop));
-
-        self.diagnostics.clear();
-        self.diagnostics_revision = None;
-        self.invalidate_completions();
         self.last_doc_id = Some(doc_id);
         self.last_synced_revision = Some(rev);
         self.status = LspStatus::Starting;
@@ -499,9 +482,6 @@ impl LspController {
         let w_latest_gen = latest_gen.clone();
 
         let join = thread::spawn(move || {
-            if let Some(old) = prev {
-                let _ = old.join();
-            }
             if w_shutdown.load(Ordering::Relaxed) {
                 return;
             }
@@ -525,22 +505,14 @@ impl LspController {
             shutdown,
             latest_rev,
             latest_gen,
-            join: Some(join),
+            join,
         });
         session.status_message = Some("LSP starting...".to_string());
     }
 
-    /// Restart the analyzer with a **new child PID**, returning immediately on
-    /// the event thread while the successor worker reaps the old analyzer first
-    /// (zero overlap, preserves dirty buffer/cursor/selection/undo/terminal).
+    /// Restart after the previous child is reaped, preserving unsaved edits.
     pub fn restart(&mut self, session: &mut DocumentSession) {
-        let prev = self.worker.take().and_then(WorkerHandle::signal_stop);
-        self.diagnostics.clear();
-        self.diagnostics_revision = None;
-        self.invalidate_completions();
-        self.last_synced_revision = None;
-        self.status = LspStatus::Off;
-        self.start_with_prev(session, prev);
+        self.start(session);
         if matches!(self.status, LspStatus::Starting) {
             session.status_message =
                 Some("LSP restarting (current buffer preserved)...".to_string());
@@ -615,6 +587,7 @@ impl LspController {
                 session.status_message = Some("LSP busy (queue full)".to_string());
             }
             Err(TrySendError::Disconnected(_)) => {
+                self.stop();
                 self.status = LspStatus::Disconnected("worker disconnected".to_string());
                 session.status_message = Some("LSP disconnected — press F7 to restart".to_string());
             }
@@ -664,7 +637,7 @@ impl LspController {
                 session.status_message = Some("LSP busy (queue full)".to_string());
             }
             Err(TrySendError::Disconnected(_)) => {
-                self.completions_origin = None;
+                self.stop();
                 self.status = LspStatus::Disconnected("worker disconnected".to_string());
                 session.status_message = Some("LSP disconnected — press F7 to restart".to_string());
             }
@@ -715,7 +688,10 @@ impl LspController {
             Some((lf_start, lf_end)) => {
                 let ds = lf_byte_to_doc(&doc_text, lf_start);
                 let de = lf_byte_to_doc(&doc_text, lf_end);
-                if ds > de
+                if !(ds..=de).contains(&sel.head)
+                    || doc_text
+                        .get(ds..de)
+                        .is_none_or(|range| range.contains(['\r', '\n']))
                     || de > doc_text.len()
                     || !doc_text.is_char_boundary(ds)
                     || !doc_text.is_char_boundary(de)
@@ -774,6 +750,14 @@ impl LspController {
     /// editor state intact on disconnects/errors.
     pub fn poll(&mut self, session: &mut DocumentSession) -> Option<LspUiEffect> {
         let mut effect = None;
+        if self.stopping.as_ref().is_some_and(JoinHandle::is_finished) {
+            if let Some(old) = self.stopping.take() {
+                let _ = old.join();
+            }
+            if self.pending_start {
+                self.start(session);
+            }
+        }
         let mut disconnected = None;
         let current_doc = session.document;
         let (current_rev, current_sel) = match (
@@ -884,8 +868,8 @@ impl LspController {
         }
 
         if let Some(msg) = disconnected {
-            self.worker = None;
-            self.invalidate_completions();
+            self.stop();
+            effect = None;
             self.status = LspStatus::Disconnected(msg.clone());
             session.status_message = Some(sanitize_control_chars(&format!(
                 "LSP disconnected ({msg}) — press F7 to restart"
@@ -1190,6 +1174,7 @@ fn run_worker(
                                     resp,
                                     &current_lf_text,
                                     client.encoding(),
+                                    lf_byte,
                                     MAX_COMPLETION_ITEMS,
                                 );
                                 let _ = evt_tx.try_send(WorkerEvt::Completion {
@@ -1249,10 +1234,8 @@ fn run_worker(
         }
     }
 
-    if !shutdown.load(Ordering::Relaxed) {
-        let _ = client.shutdown();
-    }
-    // Otherwise drop(client) -> Transport::drop kills and reaps the child immediately.
+    // Do not let an unresponsive server consume the normal 15 s request timeout.
+    let _ = client.shutdown_within(Duration::from_millis(250));
 }
 
 #[cfg(test)]
@@ -1476,19 +1459,21 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let outside = std::env::temp_dir().join("axon_lsp_outside_file.rs");
-        fs::create_dir_all(&tmp).unwrap();
+        let outside = tmp.join("outside.rs");
+        let root = tmp.join("workspace");
+        fs::create_dir_all(&root).unwrap();
         let fake_bin = tmp.join("fake_lsp");
-        let inside_doc = tmp.join("main.rs");
+        let inside_doc = root.join("main.rs");
         fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
         fs::write(&inside_doc, "fn main() {}\n").unwrap();
         fs::write(&outside, "fn ext() {}\n").unwrap();
 
-        let cfg = LspConfig::validated(fake_bin, tmp.clone(), DEFAULT_TIMEOUT).unwrap();
+        assert!(LspConfig::validated(fake_bin.clone(), tmp.clone(), DEFAULT_TIMEOUT).is_err());
+        assert!(LspConfig::validated("relative".into(), root.clone(), DEFAULT_TIMEOUT).is_err());
+        let cfg = LspConfig::validated(fake_bin, root, DEFAULT_TIMEOUT).unwrap();
         assert!(cfg.validate_doc_path(&inside_doc).is_ok());
         assert!(cfg.validate_doc_path(&outside).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
-        let _ = fs::remove_file(&outside);
     }
 }

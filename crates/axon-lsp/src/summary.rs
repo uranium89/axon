@@ -181,18 +181,31 @@ pub fn parse_definition_for_doc(
 /// - snippet items (`InsertTextFormat::SNIPPET` or `$` placeholders in `insert_text`/`new_text`)
 /// - items with a server `command` or non-empty `additional_text_edits`
 /// - inserted text containing C0/DEL control bytes (including ESC/CR/LF) or exceeding [`MAX_LSP_TEXT_BYTES`]
-/// - `InsertAndReplace` or out-of-bounds / invalid-boundary `textEdit` ranges
+/// - ambiguous, invalid or multiline ranges and edits away from the request caret
 pub fn parse_completions(
     resp: Option<CompletionResponse>,
     lf_text: &str,
     encoding: Encoding,
+    request_lf_byte: usize,
     max_items: usize,
 ) -> Vec<LspCompletionItem> {
-    let raw_items: Vec<CompletionItem> = match resp {
+    if !lf_text.is_char_boundary(request_lf_byte) {
+        return Vec::new();
+    }
+    let mut raw_items: Vec<CompletionItem> = match resp {
         Some(CompletionResponse::Array(items)) => items,
         Some(CompletionResponse::List(list)) => list.items,
         None => return Vec::new(),
     };
+    // Servers can return the whole scope in arbitrary order. Prefer the
+    // typed identifier before capping the list, preserving ties.
+    let prefix = lf_text[..request_lf_byte]
+        .rsplit(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+        .next()
+        .unwrap_or_default();
+    if !prefix.is_empty() {
+        raw_items.sort_by_key(|item| !item.label.starts_with(prefix));
+    }
     let mut out = Vec::with_capacity(raw_items.len().min(max_items));
     for item in raw_items {
         if out.len() >= max_items {
@@ -217,7 +230,8 @@ pub fn parse_completions(
                 let Some(end) = encoding.offset(lf_text, edit.range.end) else {
                     continue;
                 };
-                if start > end
+                if edit.range.start.line != edit.range.end.line
+                    || !(start..=end).contains(&request_lf_byte)
                     || end > lf_text.len()
                     || !lf_text.is_char_boundary(start)
                     || !lf_text.is_char_boundary(end)
@@ -363,7 +377,7 @@ mod tests {
                 ..CompletionItem::default()
             },
         ]));
-        let items = parse_completions(resp, text, Encoding::Utf16, MAX_COMPLETION_ITEMS);
+        let items = parse_completions(resp, text, Encoding::Utf16, 15, MAX_COMPLETION_ITEMS);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].label, "apple");
         assert_eq!(items[0].new_text, "apple");
@@ -371,6 +385,62 @@ mod tests {
         assert!(!items[0].detail.as_deref().unwrap().contains('\x1b'));
         assert_eq!(items[1].new_text, "apply_fn");
         assert_eq!(items[1].replace_range, Some((12, 15)));
+    }
+
+    #[test]
+    fn typed_prefix_takes_priority_before_candidate_cap() {
+        let items = ["self::", "apple", "apply"]
+            .into_iter()
+            .map(|label| CompletionItem {
+                label: label.into(),
+                ..CompletionItem::default()
+            })
+            .collect();
+        let result = parse_completions(
+            Some(CompletionResponse::Array(items)),
+            "    app",
+            Encoding::Utf16,
+            7,
+            1,
+        );
+        assert_eq!(result[0].new_text, "apple");
+    }
+
+    #[test]
+    fn completion_edit_must_contain_utf16_request_on_one_line() {
+        let text = "😀abc\nxyz";
+        let items = [
+            (0, 2, 0, 2),
+            (0, 4, 0, 5),
+            (1, 0, 1, 2),
+            (0, 2, 1, 1),
+            (0, 3, 0, 3),
+            (0, 2, 0, 4),
+        ]
+        .into_iter()
+        .map(|(a, b, c, d)| CompletionItem {
+            label: "ok".into(),
+            text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                range: Range::new(Position::new(a, b), Position::new(c, d)),
+                new_text: "ok".into(),
+            })),
+            ..CompletionItem::default()
+        })
+        .collect();
+        let result = parse_completions(
+            Some(CompletionResponse::Array(items)),
+            text,
+            Encoding::Utf16,
+            5,
+            10,
+        );
+        assert_eq!(
+            result
+                .iter()
+                .map(|item| item.replace_range)
+                .collect::<Vec<_>>(),
+            [Some((5, 5)), Some((4, 6))]
+        );
     }
 
     #[test]

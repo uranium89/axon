@@ -372,7 +372,16 @@ impl Client {
             .map_err(|_| invalid())
     }
 
-    pub fn shutdown(mut self) -> io::Result<()> {
+    pub fn shutdown(self) -> io::Result<()> {
+        let timeout = self.timeout;
+        self.shutdown_within(timeout)
+    }
+
+    /// Share a single grace period between the shutdown reply and child exit.
+    /// On timeout Transport still kills and waits for this owned child.
+    pub fn shutdown_within(mut self, budget: Duration) -> io::Result<()> {
+        let start = Instant::now();
+        self.timeout = self.timeout.min(budget);
         if let Some(doc) = self.doc.take() {
             self.notify(
                 "textDocument/didClose",
@@ -381,7 +390,7 @@ impl Client {
         }
         self.request("shutdown", Value::Null, || false)?;
         self.notify("exit", Value::Null)?;
-        self.io.wait(self.timeout)
+        self.io.wait(self.timeout.saturating_sub(start.elapsed()))
     }
 }
 #[cfg(test)]

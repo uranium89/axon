@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible Linux PTY smoke harness for Axon's opt-in native LSP client (#11).
 
-Runs two deterministic end-to-end suites against the compiled `axon-cli` binary:
+Runs two end-to-end suites against the compiled `axon-cli` binary:
 1. Fake hung LSP server: verifies F6 start, F7 restart, and Ctrl+Q exit stay
    responsive (< 3s) without hanging the event loop and restore terminal modes.
 2. Isolated trusted `rust-analyzer` (1.101.0): verifies off-by-default (`LSP[off F6]`),
@@ -13,14 +13,16 @@ Runs two deterministic end-to-end suites against the compiled `axon-cli` binary:
 
 import argparse
 import fcntl
+import json
 import os
 import pty
 import re
 import select
 import signal
-import stat
 import struct
 import subprocess
+import sys
+from pathlib import Path
 import tempfile
 import termios
 import time
@@ -79,57 +81,103 @@ def assert_restored(raw_buf):
     assert "\x1b[?25h" in raw_all, "missing show cursor sequence"
 
 
-def test_hung_server(axon_bin):
-    with tempfile.TemporaryDirectory(prefix="axon_lsp_hung_") as ws:
-        fake = os.path.join(ws, "hung_lsp.py")
-        with open(fake, "w", encoding="utf-8") as f:
-            f.write("#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n")
-        os.chmod(fake, os.stat(fake).st_mode | stat.S_IXUSR)
+def close_pty(master, proc, raw_buf):
+    if proc.poll() is None:
+        os.write(master, b"\x1b\x11\x11")
+        drain(master, raw_buf)
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    os.close(master)
 
-        doc = os.path.join(ws, "main.rs")
-        with open(doc, "w", encoding="utf-8") as f:
-            f.write("fn main() {}\n")
 
-        env = os.environ.copy()
-        env["TERM"] = "xterm-256color"
-        env["AXON_LSP_BIN"] = fake
-        env["AXON_LSP_ROOT"] = ws
+def test_hung_server(axon_bin, stop_first=False, exit_ready=False):
+    with tempfile.TemporaryDirectory(prefix="axon_lsp_hung_") as tmp:
+        ws = Path(tmp) / "workspace"
+        ws.mkdir()
+        markers = Path(tmp) / "pids"
+        markers.touch()
+        fake = Path(tmp) / "hung_lsp.py"
+        fake.write_text(f"""#!{sys.executable}
+import os, signal, time, json, sys
+from pathlib import Path
+signal.alarm(10)
+markers = Path({str(markers)!r})
+prior = markers.read_text().splitlines()
+overlap = any(Path('/proc', row.split()[0]).exists() for row in prior)
+with markers.open('a') as log:
+    print(os.getpid(), os.getppid(), int(overlap), file=log)
+if len(prior) == 2:
+    os.close(1)  # EOF during initialize, leaving the server alive.
+if len(prior) == 3:
+    n = int(sys.stdin.buffer.readline().split(b':')[1])
+    while sys.stdin.buffer.readline().strip():
+        pass
+    request = json.loads(sys.stdin.buffer.read(n))
+    reply = json.dumps(dict(jsonrpc="2.0", id=request["id"],
+                            result=dict(capabilities=dict(textDocumentSync=1)))).encode()
+    os.write(1, b"Content-Length: %d\\r\\n\\r\\n" % len(reply) + reply)
+    # Ignore shutdown to exercise the bounded grace period.
+time.sleep(30)
+""")
+        fake.chmod(0o700)
+        doc = ws / "main.rs"
+        doc.write_text("fn main() {}\n")
+        env = dict(HOME=tmp, TERM="xterm-256color", AXON_LSP_BIN=str(fake), AXON_LSP_ROOT=str(ws))
         master, proc = open_pty([axon_bin, doc], env)
         raw_buf = bytearray()
+        f6, f7 = b"\x1b[17~", b"\x1b[18~"
         try:
             assert wait_for(master, raw_buf, lambda s: "LSP[off F6]" in s, 5.0)
-            t0 = time.time()
-            os.write(master, b"\x1b[17~")  # F6 start hung server
-            drain(master, raw_buf, 0.3)
-            os.write(master, b"\x1b[18~")  # F7 restart while init hung
-            drain(master, raw_buf, 0.3)
-            os.write(master, b"\x1b[17~")  # F6 stop while init hung
-            drain(master, raw_buf, 0.2)
-            os.write(master, b"\x11")  # Ctrl+Q exit
-            proc.wait(timeout=3.0)
-            elapsed = time.time() - t0
+            for count, keys in enumerate([f6, f6 + f6, f7, f7, f7, f7 * 8], 1):
+                raw_buf.clear()
+                os.write(master, keys)
+                assert wait_for(master, raw_buf, lambda _: len(markers.read_text().splitlines()) >= count, 3), plain(raw_buf)[-300:]
+                if count == 3:
+                    assert wait_for(master, raw_buf, lambda s: "disconnected" in s or "discF7" in s.replace(" ", ""), 3), plain(raw_buf)[-400:]
+                if count == 4:
+                    assert wait_for(master, raw_buf, lambda s: PID_RE.search(s), 3), plain(raw_buf)[-400:]
+                    if exit_ready:
+                        break
+            t0 = time.monotonic()
+            os.write(master, (f6 if stop_first else b"") + b"\x11")
+            if exit_ready:
+                # The initialized server ignores shutdown. Restore the screen
+                # before the worker consumes its 250 ms grace period.
+                drain(master, raw_buf, 0.08)
+                assert_restored(raw_buf)
+                assert proc.poll() is None
+            assert proc.wait(timeout=3) == 0
+            elapsed = time.monotonic() - t0
+            for row in markers.read_text().splitlines():
+                pid, parent, overlap = map(int, row.split())
+                assert parent == proc.pid and not overlap, row
+                assert not Path(f"/proc/{pid}").exists(), f"unreaped PID {pid}"
             drain(master, raw_buf, 0.2)
             assert_restored(raw_buf)
-            assert elapsed < 3.0, f"exit blocked too long: {elapsed:.2f}s"
-            print(f"PASS hung-server: F6/F7/Ctrl+Q stayed responsive ({elapsed:.2f}s) + restored")
+            print(f"PASS lifecycle stop_first={stop_first}, exit_ready={exit_ready}, restored and reaped in {elapsed:.3f}s")
         finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
-            os.close(master)
+            close_pty(master, proc, raw_buf)
 
 
 def test_rust_analyzer(axon_bin, ra_bin):
     with tempfile.TemporaryDirectory(prefix="axon_ra_pty_") as ws:
         src = os.path.join(ws, "src")
         os.makedirs(src)
-        with open(os.path.join(ws, "Cargo.toml"), "w", encoding="utf-8") as f:
-            f.write('[package]\nname = "smoke"\nversion = "0.0.0"\nedition = "2021"\n')
+        sysroot = Path(ra_bin).resolve().parent.parent
+        (Path(ws) / "rust-project.json").write_text(json.dumps({
+            "sysroot": str(sysroot),
+            "sysroot_src": str(sysroot / "lib/rustlib/src/rust/library"),
+            "crates": [{"is_workspace_member": True, "root_module": "src/main.rs",
+                        "edition": "2021", "deps": [], "cfg": []}],
+        }))
         main_rs = os.path.join(src, "main.rs")
         with open(main_rs, "w", encoding="utf-8") as f:
             f.write("fn apple() {}\nfn main() {\n    apple();\n}\n")
 
-        env = os.environ.copy()
+        env = dict(HOME=ws, PATH=str(sysroot / "bin"), CARGO_NET_OFFLINE="true")
         env["TERM"] = "xterm-256color"
         env["AXON_LSP_BIN"] = ra_bin
         env["AXON_LSP_ROOT"] = ws
@@ -149,15 +197,19 @@ def test_rust_analyzer(axon_bin, ra_bin):
 
             os.write(master, b"\x1b[B\x1b[B\x1b[C\x1b[C\x1b[C\x1b[C")
             raw_buf.clear()
-            os.write(master, b"\x1b[24~")  # F12
-            assert wait_for(master, raw_buf, lambda s: "definition L1" in s, 15.0)
+            for _ in range(15):  # initialize may finish before indexing
+                os.write(master, b"\x1b[24~")  # F12
+                if wait_for(master, raw_buf, lambda s: "definitionL1" in s.replace(" ", ""), 1):
+                    break
+            else:
+                raise AssertionError(plain(raw_buf)[-600:])
             print("PASS 2: F12 go-to-definition jumped to L1")
 
-            os.write(master, b"\x1b[B\x1b[B\x1b[F\n    app")
+            os.write(master, b"\x1b[B\x1b[B\x1b[F\r    app")
             drain(master, raw_buf, 0.6)
             raw_buf.clear()
             os.write(master, b"\x1bOQ")  # F2
-            assert wait_for(master, raw_buf, lambda s: "completions" in s or "apple" in s, 15.0)
+            assert wait_for(master, raw_buf, lambda s: "apple" in s and "completions" in s, 15.0)
             # Accept completion via Enter and verify prefix replacement (`apple`, NOT `appapple`).
             os.write(master, b"\r")
             drain(master, raw_buf, 0.4)
@@ -174,7 +226,13 @@ def test_rust_analyzer(axon_bin, ra_bin):
             print("PASS 4: dirty edit synced (burst coalesced), non-zero diagnostics received")
 
             raw_buf.clear()
-            os.kill(pid1, signal.SIGKILL)
+            fd = os.pidfd_open(pid1)
+            try:
+                assert Path(f"/proc/{pid1}/exe").samefile(ra_bin)
+                assert f"PPid:\t{proc.pid}" in Path(f"/proc/{pid1}/status").read_text().splitlines()
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            finally:
+                os.close(fd)
             assert wait_for(
                 master,
                 raw_buf,
@@ -192,6 +250,7 @@ def test_rust_analyzer(axon_bin, ra_bin):
                 25.0,
             ), f"PASS 6 failed, tail={plain(raw_buf)[-500:]!r}"
             pid2 = [int(p) for p in PID_RE.findall(plain(raw_buf)) if int(p) != pid1][-1]
+            assert not Path(f"/proc/{pid1}").exists()
             print(f"PASS 6: restarted with NEW analyzer PID {pid2} (old {pid1})")
 
             assert wait_for(
@@ -208,15 +267,14 @@ def test_rust_analyzer(axon_bin, ra_bin):
             proc.wait(timeout=5)
             drain(master, raw_buf, 0.2)
             assert_restored(raw_buf)
+            assert not Path(f"/proc/{pid2}").exists()
             saved = open(main_rs, encoding="utf-8").read()
             assert "let = ;" in saved, f"dirty text missing: {saved!r}"
+            assert re.search(r"\bapple(?:\(\))? let = ;", saved), saved
             assert "appapple" not in saved, f"completion duplicated prefix: {saved!r}"
-            print("PASS 8: dirty text preserved, no appapple duplication, clean exit + restore")
+            print("PASS 8: saved apple completion, dirty text preserved, analyzer reaped + terminal restored")
         finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
-            os.close(master)
+            close_pty(master, proc, raw_buf)
 
 
 def main():
@@ -227,6 +285,8 @@ def main():
     args = parser.parse_args()
 
     test_hung_server(os.path.abspath(args.bin))
+    test_hung_server(os.path.abspath(args.bin), True)
+    test_hung_server(os.path.abspath(args.bin), exit_ready=True)
     if not args.hung_only:
         ra_bin = args.rust_analyzer
         if not ra_bin:
