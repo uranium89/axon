@@ -126,6 +126,26 @@ class SelectCiTests(unittest.TestCase):
         self.assertFalse(sel.run_wasm)
         self.assertEqual(sel.native_packages, ["axon-protocol"])
 
+    def test_server_only_selects_actual_browser_transport_gate(self):
+        metadata = {
+            **SAMPLE_METADATA,
+            "workspace_members": [*SAMPLE_METADATA["workspace_members"], "axon-server"],
+            "packages": [*SAMPLE_METADATA["packages"], {
+                "id": "axon-server",
+                "name": "axon-server",
+                "manifest_path": "/repo/crates/axon-server/Cargo.toml",
+                "dependencies": [{"name": "axon-protocol", "path": "/repo/crates/axon-protocol"}],
+            }],
+        }
+        sel = select_ci.select_ci(
+            select_ci.parse_name_status("M\tcrates/axon-server/src/preview.rs\n"),
+            metadata, repo_root="/repo", source_overrides=PORTABLE_SOURCES,
+        )
+        self.assertEqual(sel.affected_crates, ["axon-server"])
+        self.assertTrue(sel.run_wasm)
+        self.assertFalse(sel.check_wasm_core)
+        self.assertEqual(sel.native_os, ["ubuntu-latest", "windows-latest"])
+
     def test_web_only_runs_wasm_and_ubuntu_native(self):
         sel = run_select("M\tcrates/axon-web/browser.mjs\n")
         self.assertEqual(sel.tier, "portable")
