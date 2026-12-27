@@ -14,7 +14,9 @@ candidate SHA with locked dependencies, verifies all members including
 BUILD.json and the third-party notices, and exercises the extracted binary.
 Linux adds actual PTY edit/quit/save/restoration; Windows checks native
 executable smoke (not interactive ConPTY). The new candidate's PR CI logs
-record its exact tested SHA and ZIP SHA-256. Never substitute the squash
+record its exact tested SHA, canonical Git Cargo.lock SHA-256, the actual
+checkout lock SHA-256, and ZIP SHA-256. Checkout line-ending conversion
+can change the latter lock digest without changing the parsed package graph. Never substitute the squash
 merge SHA for the tested candidate, or assume a previous candidate's hash
 matches a new checkout.
 
