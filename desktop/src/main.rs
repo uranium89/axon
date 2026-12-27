@@ -2,14 +2,16 @@
 //! owns all text, selections, undo, tabs, splits and persistence.
 use axon_core::{
     move_offset, CloseTab, Command, CompletedWorkspaceSave, DocumentId, LineEnding, Movement,
-    PositionEncoding, Revision, Selection, ViewId, WorkspaceEditor, MAX_WORKSPACE_FILE_BYTES,
+    PositionEncoding, Revision, Selection, ViewId, WorkspaceEditor, MAX_LOCAL_CLIPBOARD_BYTES,
+    MAX_WORKSPACE_FILE_BYTES,
 };
 use axon_platform::{
     memory::MemoryFileSystem, native::NativeFileSystem, FileSystem, LoadError, LoadedFile,
 };
 use gpui::{
-    div, prelude::*, px, rgb, size, App, Bounds, Context, FocusHandle, KeyDownEvent, Keystroke,
-    Modifiers, PathPromptOptions, PlatformInput, Window, WindowBounds, WindowOptions,
+    div, prelude::*, px, rgb, size, App, Bounds, ClipboardEntry, ClipboardItem, ClipboardReadError,
+    Context, FocusHandle, KeyDownEvent, Keystroke, Modifiers, PathPromptOptions, PlatformInput,
+    Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
 use std::{
@@ -112,11 +114,56 @@ fn absolute_path(path: &str) -> Option<String> {
     std::path::absolute(path).ok()?.to_str().map(str::to_owned)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PasteTarget {
+    view: ViewId,
+    document: DocumentId,
+    revision: Revision,
+    selection: Selection,
+}
+impl PasteTarget {
+    fn capture(model: &WorkspaceEditor) -> Option<Self> {
+        let view = model.active_view()?;
+        let state = model.editor().view(view).ok()?;
+        if state.selections.as_slice().len() != 1 {
+            return None;
+        }
+        let doc = model.editor().document(state.document).ok()?;
+        Some(Self {
+            view,
+            document: state.document,
+            revision: doc.revision(),
+            selection: state.selections.primary(),
+        })
+    }
+}
+
+fn plain_clipboard(item: ClipboardItem) -> Result<String, &'static str> {
+    if item.entries.len() != 1 {
+        return Err("Paste requires one plain-text clipboard item");
+    }
+    let Some(ClipboardEntry::String(text)) = item.into_entries().next() else {
+        return Err("Only plain text can be pasted; images and paths are not imported");
+    };
+    let text = text.into_text();
+    if text.is_empty() {
+        return Err("Clipboard is empty");
+    }
+    if text.len() > MAX_LOCAL_CLIPBOARD_BYTES {
+        return Err("Clipboard exceeds 1 MiB text limit");
+    }
+    Ok(text)
+}
+
 struct Desktop {
     model: WorkspaceEditor,
     demo_documents: BTreeSet<DocumentId>,
     open_gate: OpenGate,
     open_text: String,
+    local_clipboard: Option<String>,
+    paste_epoch: u64,
+    pending_paste: Option<(u64, PasteTarget)>,
+    paste_inflight: bool,
     rows: usize,
     scroll_remainders: BTreeMap<ViewId, f32>,
     smoke_file: Option<SmokeFile>,
@@ -180,6 +227,10 @@ impl Desktop {
             demo_documents,
             open_gate: OpenGate::new(),
             open_text: String::new(),
+            local_clipboard: None,
+            paste_epoch: 0,
+            pending_paste: None,
+            paste_inflight: false,
             rows: 22,
             scroll_remainders: BTreeMap::new(),
             smoke_file: smoke.then(SmokeFile::create),
@@ -194,6 +245,7 @@ impl Desktop {
     }
 
     fn begin_open(&mut self) {
+        self.cancel_paste();
         if self.pending_close.is_some() || self.open_gate.phase != OpenPhase::Idle {
             return;
         }
@@ -493,6 +545,7 @@ impl Desktop {
     }
 
     fn close_focused_split(&mut self) {
+        self.cancel_paste();
         if self.pending_close.is_some() || self.open_gate.phase != OpenPhase::Idle {
             return;
         }
@@ -554,10 +607,153 @@ impl Desktop {
         self.follow_caret();
     }
 
+    fn cancel_paste(&mut self) -> bool {
+        if self.pending_paste.take().is_some() {
+            self.notice = "Paste cancelled · editor state retained".into();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn copy_or_cut(&mut self, cut: bool, cx: &mut Context<Self>) {
+        let Some(view) = self.model.active_view() else {
+            return;
+        };
+        let result = if cut {
+            self.model.cut_selection(view)
+        } else {
+            self.model.copy_selection(view)
+        };
+        match result {
+            Ok(text) => {
+                // OS clipboard writes are best-effort in GPUI. Keep a recovery
+                // copy in RAM, never silently rely on successful OS ownership.
+                self.local_clipboard = Some(text.clone());
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.notice = if cut {
+                    "Cut · local recovery copy retained (Ctrl+Shift+V)"
+                } else {
+                    "Copied · local copy retained (Ctrl+Shift+V)"
+                }
+                .into();
+                if cut {
+                    self.follow_caret();
+                }
+            }
+            Err(error) => self.notice = format!("Clipboard edit refused · {error:?}"),
+        }
+    }
+
+    fn paste_local(&mut self) {
+        let Some(view) = self.model.active_view() else {
+            return;
+        };
+        let Some(text) = self.local_clipboard.clone() else {
+            self.notice = "Local clipboard is empty".into();
+            return;
+        };
+        self.notice = match self.model.paste_text(view, text) {
+            Ok(()) => {
+                self.follow_caret();
+                "Pasted local recovery copy".into()
+            }
+            Err(error) => format!("Paste refused · {error:?}"),
+        };
+    }
+
+    fn begin_paste(&mut self, cx: &mut Context<Self>) {
+        if self.paste_inflight {
+            self.notice = "Previous clipboard read still resolving · try again shortly".into();
+            return;
+        }
+        let Some(target) = PasteTarget::capture(&self.model) else {
+            self.notice = "Paste requires one active selection".into();
+            return;
+        };
+        if self
+            .model
+            .tabs()
+            .iter()
+            .any(|tab| tab.document == target.document && tab.readonly)
+        {
+            self.notice = "Paste refused · read-only file".into();
+            return;
+        }
+        let Some(epoch) = self.paste_epoch.checked_add(1) else {
+            self.notice = "Paste request limit reached".into();
+            return;
+        };
+        self.paste_epoch = epoch;
+        self.pending_paste = Some((epoch, target));
+        self.paste_inflight = true;
+        self.notice = "Reading clipboard… · Esc cancels".into();
+        // Read the platform clipboard only on an explicit paste gesture.
+        let task = cx.read_from_clipboard_async();
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |desktop, cx| {
+                desktop.finish_paste(epoch, result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn finish_paste(
+        &mut self,
+        epoch: u64,
+        result: Result<Option<ClipboardItem>, ClipboardReadError>,
+    ) {
+        self.paste_inflight = false;
+        let Some((pending_epoch, target)) = self.pending_paste else {
+            return;
+        };
+        if epoch != pending_epoch {
+            return;
+        }
+        self.pending_paste = None;
+        if self.pending_close.is_some()
+            || self.open_gate.phase != OpenPhase::Idle
+            || PasteTarget::capture(&self.model) != Some(target)
+        {
+            self.notice = "Paste cancelled · target changed".into();
+            return;
+        }
+        let text = match result {
+            Ok(Some(item)) => match plain_clipboard(item) {
+                Ok(text) => text,
+                Err(message) => {
+                    self.notice = message.into();
+                    return;
+                }
+            },
+            _ => {
+                self.notice =
+                    "Clipboard unavailable or empty · Ctrl+Shift+V uses local recovery copy".into();
+                return;
+            }
+        };
+        self.notice = match self.model.paste_text(target.view, text) {
+            Ok(()) => {
+                self.follow_caret();
+                "Pasted plain text".into()
+            }
+            Err(error) => format!("Paste refused · {error:?}"),
+        };
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
         let m = k.modifiers;
         let control = m.control && !m.alt && !m.platform;
+        // Any subsequent keystroke cancels the prior paste request, including
+        // navigation away and back before a slow platform reply.
+        let cancelled = self.cancel_paste();
+        if cancelled && k.key == "escape" {
+            cx.notify();
+            return;
+        }
         let handled = if self.open_gate.phase != OpenPhase::Idle {
             if k.key == "escape" {
                 self.cancel_open();
@@ -606,6 +802,22 @@ impl Desktop {
             match k.key.as_str() {
                 "o" => {
                     self.begin_open();
+                    true
+                }
+                "c" => {
+                    self.copy_or_cut(false, cx);
+                    true
+                }
+                "x" => {
+                    self.copy_or_cut(true, cx);
+                    true
+                }
+                "v" if m.shift => {
+                    self.paste_local();
+                    true
+                }
+                "v" => {
+                    self.begin_paste(cx);
                     true
                 }
                 "s" => {
@@ -741,7 +953,7 @@ impl Desktop {
         } else {
             false
         };
-        if handled {
+        if handled || cancelled {
             cx.notify();
         }
     }
@@ -981,7 +1193,8 @@ impl Render for Desktop {
             });
         } else if self.smoke
             && self.model.saving_document().is_none()
-            && (1..=3).contains(&self.smoke_stage)
+            && self.pending_paste.is_none()
+            && (1..=4).contains(&self.smoke_stage)
         {
             let path = &self.smoke_file.as_ref().unwrap().path;
             let active = self.model.active_document().unwrap();
@@ -1034,13 +1247,103 @@ impl Render for Desktop {
                     assert_eq!(text, format!("xyz{SMOKE_OPEN_TEXT}"));
                     assert!(dirty);
                     assert!(self.notice.contains("Save refused"));
-                    window.on_next_frame(move |_, app| {
+                    window.on_next_frame(move |window, app| {
                         println!("PASS: GPUI async save preserves newer edits, blocks in-flight close, and refuses external conflict");
-                        app.quit();
+                        let entity = entity.upgrade().unwrap();
+                        window.dispatch_event(smoke_key("a", None, true), app);
+                        let revision = entity.read(app).model.editor().document(entity.read(app).model.active_document().unwrap()).unwrap().revision();
+                        window.dispatch_event(smoke_key("c", None, true), app);
+                        assert_eq!(entity.read(app).model.editor().document(entity.read(app).model.active_document().unwrap()).unwrap().revision(), revision);
+                        assert_eq!(app.read_from_clipboard().and_then(|item| plain_clipboard(item).ok()), Some(format!("xyz{SMOKE_OPEN_TEXT}")));
+                        window.dispatch_event(smoke_key("x", None, true), app);
+                        assert_eq!(entity.read(app).model.editor().document(entity.read(app).model.active_document().unwrap()).unwrap().text(), "");
+                        assert_eq!(entity.read(app).local_clipboard.as_deref(), Some(format!("xyz{SMOKE_OPEN_TEXT}").as_str()));
+                        window.dispatch_event(smoke_key("v", None, true), app);
+                        assert!(entity.read(app).pending_paste.is_some());
+                        entity.update(app, |view, cx| { view.smoke_stage = 4; cx.notify(); });
+                    });
+                }
+                4 => {
+                    let expected = format!("xyz{SMOKE_OPEN_TEXT}");
+                    assert_eq!(text, expected);
+                    assert!(dirty);
+                    assert_eq!(self.notice, "Pasted plain text");
+                    assert_eq!(std::fs::read(path).unwrap(), b"external edit");
+                    window.on_next_frame(move |window, app| {
+                        let entity = entity.upgrade().unwrap();
+                        window.dispatch_event(smoke_key("z", None, true), app);
+                        assert_eq!(
+                            entity
+                                .read(app)
+                                .model
+                                .editor()
+                                .document(entity.read(app).model.active_document().unwrap())
+                                .unwrap()
+                                .text(),
+                            ""
+                        );
+                        // Explicit local fallback also works without re-reading the OS clipboard.
+                        window.dispatch_event(
+                            PlatformInput::KeyDown(KeyDownEvent {
+                                keystroke: Keystroke {
+                                    modifiers: Modifiers {
+                                        control: true,
+                                        shift: true,
+                                        ..Default::default()
+                                    },
+                                    key: "v".into(),
+                                    key_char: None,
+                                },
+                                is_held: false,
+                                prefer_character_input: false,
+                            }),
+                            app,
+                        );
+                        assert_eq!(
+                            entity
+                                .read(app)
+                                .model
+                                .editor()
+                                .document(entity.read(app).model.active_document().unwrap())
+                                .unwrap()
+                                .text(),
+                            expected
+                        );
+                        // Issue an OS paste then cancel with Escape before any completion.
+                        window.dispatch_event(smoke_key("v", None, true), app);
+                        assert!(entity.read(app).pending_paste.is_some());
+                        window.dispatch_event(smoke_key("escape", None, false), app);
+                        assert!(entity.read(app).pending_paste.is_none());
+                        entity.update(app, |view, cx| {
+                            view.smoke_stage = 5;
+                            cx.notify();
+                        });
                     });
                 }
                 _ => unreachable!(),
             }
+        }
+        if self.smoke
+            && self.smoke_stage == 5
+            && self.pending_paste.is_none()
+            && !self.paste_inflight
+        {
+            let active = self.model.active_document().unwrap();
+            assert_eq!(
+                self.model.editor().document(active).unwrap().text(),
+                format!("xyz{SMOKE_OPEN_TEXT}")
+            );
+            assert_eq!(
+                std::fs::read(&self.smoke_file.as_ref().unwrap().path).unwrap(),
+                b"external edit"
+            );
+            // The canceled platform request has returned; verify its stale
+            // result never edits the document before ending the fixture.
+            self.smoke_stage = 255;
+            window.on_next_frame(move |_, app| {
+                println!("PASS: GPUI native clipboard copy cut paste Unicode CRLF undo local fallback and cancel");
+                app.quit();
+            });
         }
         let tabs = self.model.tabs();
         self.scroll_remainders.retain(|view, _| {
@@ -1079,6 +1382,7 @@ impl Render for Desktop {
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.pending_close.is_none() && this.open_gate.phase == OpenPhase::Idle {
+                            this.cancel_paste();
                             let _ = this.model.activate(id);
                         }
                         this.focus.focus(window, cx);
@@ -1109,6 +1413,7 @@ impl Render for Desktop {
                             if this.pending_close.is_none()
                                 && this.open_gate.phase == OpenPhase::Idle
                             {
+                                this.cancel_paste();
                                 let _ = this.model.focus_view(view);
                             }
                             this.focus.focus(window, cx);
@@ -1348,7 +1653,7 @@ impl Render for Desktop {
             );
         }
         root.child(div().flex().flex_col().h(px(64.)).flex_shrink_0().bg(rgb(PANEL)).px_3().py_2().text_color(rgb(MUTED))
-            .child(format!("{status}   Ctrl+O open · Ctrl+S save · Ctrl+Z undo · Ctrl+Tab tab · Ctrl+\\ split · Ctrl+W close"))
+            .child(format!("{status}   Ctrl+O open · Ctrl+S save · Ctrl+C/X/V clipboard · Ctrl+Z undo · Ctrl+Tab tab · Ctrl+\\ split · Ctrl+W close"))
             .child(self.notice.clone()))
     }
 }
@@ -1417,5 +1722,46 @@ mod tests {
         assert_eq!(scroll_step(&mut remainder, -ROW_HEIGHT / 4.), 1);
         assert_eq!(scroll_step(&mut remainder, ROW_HEIGHT * 2.), -2);
         assert_eq!(scroll_step(&mut remainder, f32::INFINITY), 0);
+    }
+    #[test]
+    fn plain_clipboard_only_single_bounded_text() {
+        assert_eq!(
+            plain_clipboard(ClipboardItem::new_string("界\r\n🦀".into())).unwrap(),
+            "界\r\n🦀"
+        );
+        assert!(plain_clipboard(ClipboardItem::new_string(String::new())).is_err());
+        assert!(plain_clipboard(ClipboardItem::new_string(
+            "x".repeat(MAX_LOCAL_CLIPBOARD_BYTES + 1)
+        ))
+        .is_err());
+        assert!(plain_clipboard(ClipboardItem {
+            entries: vec!["a".to_owned().into(), "b".to_owned().into()]
+        })
+        .is_err());
+    }
+    #[test]
+    fn paste_target_detects_selection_revision_and_view_changes() {
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file("a", b"abc".to_vec());
+        fs.seed_file("b", b"def".to_vec());
+        let mut workspace = WorkspaceEditor::new();
+        let a = workspace.open_path(&fs, "a").unwrap();
+        let view = workspace.active_view().unwrap();
+        let original = PasteTarget::capture(&workspace).unwrap();
+        workspace
+            .dispatch(view, Command::Move(Movement::Right))
+            .unwrap();
+        assert_ne!(PasteTarget::capture(&workspace), Some(original));
+        workspace
+            .dispatch(view, Command::Move(Movement::DocStart))
+            .unwrap();
+        assert_eq!(PasteTarget::capture(&workspace), Some(original));
+        workspace
+            .dispatch(view, Command::Insert("x".into()))
+            .unwrap();
+        workspace.dispatch(view, Command::Undo).unwrap();
+        assert_ne!(PasteTarget::capture(&workspace), Some(original));
+        workspace.open_path(&fs, "b").unwrap();
+        assert_ne!(PasteTarget::capture(&workspace).unwrap().document, a);
     }
 }
