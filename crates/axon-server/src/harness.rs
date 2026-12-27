@@ -290,7 +290,7 @@ struct Fixture {
 
 impl Fixture {
     async fn start(grant: Option<Binding>, idle: Duration, text: &str) -> Self {
-        Self::start_inner(grant, idle, text, None).await
+        Self::start_inner(grant, idle, text, None, None).await
     }
 
     #[cfg(target_os = "linux")]
@@ -298,7 +298,7 @@ impl Fixture {
         let mut auth = AuthState::default();
         let ticket = auth.issue(IO_DEADLINE, grant_life).unwrap();
         (
-            Self::start_inner(Some(OWNER), IO_DEADLINE, TEXT, Some(auth)).await,
+            Self::start_inner(Some(OWNER), IO_DEADLINE, TEXT, Some(auth), None).await,
             ticket,
         )
     }
@@ -308,6 +308,7 @@ impl Fixture {
         idle: Duration,
         text: &str,
         auth: Option<AuthState>,
+        wasm: Option<Arc<Vec<u8>>>,
     ) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -323,9 +324,52 @@ impl Fixture {
             #[cfg(target_os = "linux")]
             pending: std::sync::atomic::AtomicBool::new(false),
         });
-        let app = Router::new()
-            .route("/fixture", get(upgrade))
-            .with_state(shared.clone());
+        let mut app = Router::new().route("/fixture", get(upgrade));
+        // Browser-only synthetic fixture. Static source and a trusted built
+        // WASM artifact, never a ticket or workspace bytes in HTML/HTTP.
+        if let Some(wasm) = wasm {
+            app = app
+                .route(
+                    "/",
+                    get(|| async {
+                        (
+                            [
+                                (header::CACHE_CONTROL, "no-store"),
+                                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                            ],
+                            include_str!("../../axon-web/remote-preview.html"),
+                        )
+                    }),
+                )
+                .route(
+                    "/remote-preview.mjs",
+                    get(|| async {
+                        (
+                            [
+                                (header::CACHE_CONTROL, "no-store"),
+                                (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                            ],
+                            include_str!("../../axon-web/remote-preview.mjs"),
+                        )
+                    }),
+                )
+                .route(
+                    "/remote.wasm",
+                    get(move || {
+                        let wasm = wasm.clone();
+                        async move {
+                            (
+                                [
+                                    (header::CACHE_CONTROL, "no-store"),
+                                    (header::CONTENT_TYPE, "application/wasm"),
+                                ],
+                                wasm.as_ref().clone(),
+                            )
+                        }
+                    }),
+                );
+        }
+        let app = app.with_state(shared.clone());
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -804,6 +848,104 @@ async fn actual_preauth_slot_and_active_expiry() {
     read_snapshot(&mut replica, &mut peer, MIN_FRAME, 4).await;
     assert_eq!(replica.confirmed().unwrap().text(), TEXT);
     assert_eq!(replica.confirmed().unwrap().revision(), 0);
+    close(&fixture, peer).await;
+    fixture.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires explicitly built WASM and installed sandboxed Chrome"]
+async fn actual_browser_authenticated_wasm_replica() {
+    use std::{
+        io::Write,
+        path::Path,
+        process::{Command, Stdio},
+        time::Instant,
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let artifact = root.join("target/wasm32-unknown-unknown/release/axon_web.wasm");
+    let metadata = std::fs::metadata(&artifact).expect("build pinned WASM first");
+    assert!(metadata.is_file() && metadata.len() <= 16 << 20);
+    let wasm = std::fs::read(artifact).unwrap();
+    let mut auth = AuthState::default();
+    let ticket = auth
+        .issue(Duration::from_secs(90), Duration::from_secs(90))
+        .unwrap();
+    let fixture = Fixture::start_inner(
+        Some(OWNER),
+        IO_DEADLINE,
+        TEXT,
+        Some(auth),
+        Some(Arc::new(wasm)),
+    )
+    .await;
+    let address = fixture.address;
+    let result = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new("node")
+            .arg("crates/axon-web/remote-browser.mjs")
+            .arg(format!("http://{address}"))
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("preinstalled Node");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(ticket.as_bytes())
+            .unwrap();
+        drop(ticket);
+        let deadline = Instant::now() + Duration::from_secs(50);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("browser runner deadline");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let result = child.wait_with_output().unwrap();
+        // Only the trusted runner's fixed outcome/stage; never peer traffic.
+        assert!(result.stdout.len() < 1024 && result.stderr.len() < 1024);
+        result
+    })
+    .await
+    .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(result.stdout.starts_with(
+        b"PASS: Chrome WebSocket auth/replay denial, WASM snapshot and keyboard edit"
+    ));
+    println!("{}", String::from_utf8_lossy(&result.stdout).trim());
+    fixture.wait_closed().await;
+    await_auth_slot(&fixture).await;
+
+    // New explicit local ticket, independent native replica reads authoritative
+    // state after the browser ACK. Browser DOM alone isn't evidence of commit.
+    let ticket = fixture
+        .shared
+        .auth
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .issue(IO_DEADLINE, IO_DEADLINE)
+        .unwrap();
+    let mut peer = fixture.peer().await;
+    send_ticket(&mut peer, ticket.as_bytes()).await;
+    let mut replica = Replica::new(OWNER);
+    read_snapshot(&mut replica, &mut peer, MIN_FRAME, 4).await;
+    assert_eq!(replica.confirmed().unwrap().text(), "fixture\r\n中🦀");
+    assert_eq!(replica.confirmed().unwrap().revision(), 1);
+    println!("PASS: independent authority re-read verified exact Unicode/CRLF at revision 1");
     close(&fixture, peer).await;
     fixture.shutdown().await;
 }
