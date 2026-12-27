@@ -1,5 +1,6 @@
 //! ACP v1 text-only mock client. No I/O, provider, authentication or execution
 //! is performed here. The transport owns fencing, deadlines and backpressure.
+pub mod context;
 mod wire;
 
 use serde_json::{json, Value};

@@ -102,3 +102,64 @@ enforce host isolation. M5.4 needs shared UI/command integration and remote
 adapter after M4. Keep those gates open and do not attach this mock to a real
 provider, process or user workspace until the safety boundary is approved and
 verified.
+
+## Explicit document context review (#60)
+
+The `context` module is a separate in-memory review gate for M5.2 and does
+not alter the mock ACP client's default-deny callback behavior.
+
+- The trusted editor selects an already-open authoritative `Document` and one
+  nonempty half-open byte range per document. Core range validation rejects
+  out-of-bounds, split UTF-8 scalar and split CRLF boundaries. No file search,
+  read or path resolution occurs. Preview copies only the selected bytes.
+- `Target` binds a symbolic external provider profile identifier and its
+  generation, workspace generation, agent session ID and local intended
+  turn ID. The caller must allocate fresh nonzero generations when mappings
+  or configurations change. No model names, executable selection, API keys,
+  endpoints or actual provider configuration are accepted by this module.
+- `ReviewPlan::prepare` provides exact prompt text, target and ordered
+  selected snippets including logical relative path, document ID, revision,
+  range and SHA-256 of the selected bytes. Its domain-separated length-prefixed
+  digest binds all these fields. The UI must display the exact reviewed text,
+  quoting untrusted content rather than interpreting it as commands.
+- The trusted local UI calls `approve` only after an explicit user action
+  covering that exact displayed digest. The digest is a consistency check,
+  not a credential or cryptographic proof that the user approved. The
+  resulting `Grant` is neither serializable nor clonable. Dropping it
+  refuses/withdraws approval; an attempted release consumes it even on error.
+  Ownership makes this grant one-shot, not a global replay registry. The
+  trusted UI must not synthesize another grant from a cached digest, and
+  must allocate and track unique turn IDs at the eventual dispatch boundary.
+- On `release`, supply the same intended target and prompt plus the current
+  ordered authoritative selections from a stable editor snapshot. All
+  document IDs, revisions, paths, ranges and exact selected bytes must
+  match; edits (even followed by undo), renamed/omitted/reordered selections
+  and target changes fail closed. Only after every entry passes is the
+  reviewed local bundle returned. No partial result, silent rebase,
+  new context lookup, or automatic resend.
+- A bundle contains only the immutable selected snippets, exact prompt
+  and relevant metadata in local memory. It is not wired into ACP prompt
+  sending: future trusted adapter work must recheck actual identity and
+  provider/profile generation at dispatch and enforce authorization itself.
+  The grant cannot authorize an agent callback, file write, terminal,
+  network request, or provider call. It does not prevent a recipient from
+  copying bytes after a legitimate disclosure.
+
+Bounds: at most 16 unique documents and 64 KiB combined selected UTF-8
+bytes, 64 KiB prompt, 1 KiB per logical path. Reject absolute/traversal/
+backslash/drive/stream/control/bidi and conservative ambiguous Windows
+names; reject duplicate document IDs and ASCII-case-equivalent paths.
+Logical paths are labels, not filesystem containment; no claim about
+symlinks, Unicode normalization or actual OS canonicalization. A
+workspace generation must also change when document identities are recycled.
+Revision checks plus selected-byte hashes are for context consistency, not
+a whole-document filesystem hash. Selection validation and hashing should
+be scheduled off render threads. No persistent audit record or real
+permission UI is implemented.
+
+Verify via `cargo test -p axon-agent --locked`, including compile-fail
+one-shot ownership example, revision/undo and substituted bytes, target
+and prompt changes, Unicode/CRLF, path/identity rejection and exact caps.
+Remaining #18 gates: integrate a trusted review UI and external provider
+configuration, verify actual runtime authorization, enforceable process
+sandbox and permission UX; no provider integration yet.
