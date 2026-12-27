@@ -52,3 +52,8 @@ pub use viewport::{
     sanitize_control_chars, CaretPosition, DocumentSession, EditorAction, InputEvent, QuitChoice,
     UiMode, Viewport, ViewportFrame, VisualLine, MIN_VISIBLE_DISCARD_COLS,
 };
+
+#[cfg(target_os = "linux")]
+mod recovery_ui;
+#[cfg(target_os = "linux")]
+pub use ratatui_view::run_viewer_with_recovery;

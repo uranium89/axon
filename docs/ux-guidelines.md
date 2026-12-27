@@ -207,3 +207,17 @@ patch. Esc rejects it; Ctrl+Z undoes a committed change in the editor.
 Read-only and stale documents are refused. Saving remains a separate normal
 editor action. The offline fixture exercises both acceptance and refusal;
 there is no provider credential or real model execution.
+
+### Opt-in terminal recovery (#104)
+
+Recovery is disabled by default. In the Linux single-document preview,
+the status bar leads with recovery pending/writing/verified revision or an
+explicit failure. A recovered record is reviewed before terminal mode,
+including source, size, SHA-256 and the original/current disk identity.
+Enter cancels; typing RESTORE independently opens unsaved text. Ctrl+S is
+still a normal conflict-checked save. The existing dirty-quit prompt remains
+the only discard action. File switching is explicitly disabled in this
+preview. A checkpoint is not a save; edits after the last verified revision
+can be lost in a crash. An externally deleted or renamed source needs a
+separate recovery-copy workflow; the checkpoint is retained, never silently
+opened at another path. See [journal documentation](recovery-journal.md).

@@ -71,6 +71,7 @@ struct ReplacePlanResult {
 pub struct OverlayController {
     pub kind: OverlayKind,
     pub(crate) session_epoch: u64,
+    pub(crate) allow_file_switch: bool,
     pub shortcuts: ShortcutConfig,
     pub workspace_root: PathBuf,
     pub picker_policy: PickerPolicy,
@@ -103,6 +104,7 @@ impl OverlayController {
         Self {
             kind: OverlayKind::None,
             session_epoch: 0,
+            allow_file_switch: true,
             shortcuts: ShortcutConfig::default(),
             workspace_root,
             picker_policy: PickerPolicy::default(),
@@ -501,6 +503,12 @@ impl OverlayController {
         session: &mut DocumentSession,
         fs: &dyn FileSystem,
     ) {
+        if !self.allow_file_switch {
+            session.status_message =
+                Some("File switching disabled in single-document recovery mode".into());
+            self.close();
+            return;
+        }
         if session.is_dirty() {
             let save_hint = self.shortcuts.label_for(BoundCommand::Save);
             session.status_message = Some(format!(

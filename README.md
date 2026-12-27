@@ -50,3 +50,11 @@ turn, **F10** reviews a recognized structured patch and **F11** separately
 confirms the exact reviewed patch in memory (Ctrl+Z undoes it). No automatic patch/save,
 provider authentication, registry pull or network access. See
 [offline profile and keyboard workflow](docs/ux-guidelines.md#opt-in-offline-agent-review-in-the-tui-98).
+
+### Opt-in crash recovery (Linux preview)
+
+`axon --recovery-dir /trusted/private/state /path/to/file.txt` enables a
+single-document local recovery journal, with background checkpoints and a
+separate confirmation before reopening recovered edits. The source is not
+automatically saved. Changed-on-disk conflicts retain both versions. See
+[recovery limitations and workflow](docs/recovery-journal.md).
