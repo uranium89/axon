@@ -19,6 +19,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 const DEMO: &str =
@@ -219,6 +220,76 @@ struct PointerDrag {
     anchor: usize,
 }
 
+struct SyntaxSnapshot {
+    document: DocumentId,
+    revision: Revision,
+    spans: Vec<axon_syntax::Span>,
+}
+fn syntax_color(role: axon_syntax::Role) -> u32 {
+    use axon_syntax::Role::*;
+    match role {
+        Keyword => 0xc8a5f5,
+        Type => 0x80d5d1,
+        Function => 0x8ecaff,
+        Comment => 0x9caa9c,
+        String => 0xb6da8b,
+        Number => 0xefc57a,
+    }
+}
+fn syntax_runs(
+    visual: &VisualLine,
+    line_start: usize,
+    raw_len: usize,
+    spans: &[axon_syntax::Span],
+) -> Vec<gpui::TextRun> {
+    let mut runs = Vec::new();
+    let mut at = 0;
+    let line_end = line_start.saturating_add(raw_len);
+    let push = |runs: &mut Vec<gpui::TextRun>, len: usize, color: u32| {
+        if len > 0 {
+            runs.push(gpui::TextRun {
+                len,
+                font: gpui::font("monospace"),
+                color: rgb(color).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
+    };
+    for span in &spans[spans.partition_point(|span| span.bytes.end <= line_start)..] {
+        if span.bytes.start >= line_end {
+            break;
+        }
+        let raw_a = span.bytes.start.saturating_sub(line_start);
+        let raw_b = span.bytes.end.saturating_sub(line_start).min(raw_len);
+        let Some((a, b)) = visual
+            .display_for_raw(raw_a)
+            .zip(visual.display_for_raw(raw_b))
+        else {
+            continue;
+        };
+        if a < at || a >= b {
+            continue;
+        }
+        push(&mut runs, a - at, TEXT);
+        push(&mut runs, b - a, syntax_color(span.role));
+        at = b;
+    }
+    push(&mut runs, visual.text.len() - at, TEXT);
+    if runs.is_empty() {
+        runs.push(gpui::TextRun {
+            len: 0,
+            font: gpui::font("monospace"),
+            color: rgb(TEXT).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+    runs
+}
+
 struct Desktop {
     model: WorkspaceEditor,
     demo_documents: BTreeSet<DocumentId>,
@@ -230,6 +301,10 @@ struct Desktop {
     paste_inflight: bool,
     rows: usize,
     row_hits: Rc<RefCell<BTreeMap<(ViewId, usize), RowHit>>>,
+    syntax_worker: Option<axon_syntax::Worker>,
+    syntax_cache: Option<SyntaxSnapshot>,
+    syntax_attempt: Option<(DocumentId, Revision, Instant)>,
+    syntax_timer_pending: bool,
     pointer_drag: Option<PointerDrag>,
     scroll_remainders: BTreeMap<ViewId, f32>,
     smoke_file: Option<SmokeFile>,
@@ -299,6 +374,10 @@ impl Desktop {
             paste_inflight: false,
             rows: 22,
             row_hits: Rc::new(RefCell::new(BTreeMap::new())),
+            syntax_worker: axon_syntax::Worker::start().ok(),
+            syntax_cache: None,
+            syntax_attempt: None,
+            syntax_timer_pending: false,
             pointer_drag: None,
             scroll_remainders: BTreeMap::new(),
             smoke_file: smoke.then(SmokeFile::create),
@@ -1145,6 +1224,80 @@ impl Desktop {
             .is_ok()
     }
 
+    fn refresh_syntax(&mut self, cx: &mut Context<Self>) {
+        let Some(document) = self.model.active_document() else {
+            self.syntax_cache = None;
+            self.syntax_attempt = None;
+            return;
+        };
+        let rust = self
+            .model
+            .tabs()
+            .iter()
+            .any(|tab| tab.document == document && tab.path.ends_with(".rs"));
+        let Ok(doc) = self.model.editor().document(document) else {
+            return;
+        };
+        let revision = doc.revision();
+        if !rust || doc.buffer().len_bytes() > axon_syntax::MAX_BYTES {
+            self.syntax_cache = None;
+            self.syntax_attempt = None;
+            return;
+        }
+        if self
+            .syntax_cache
+            .as_ref()
+            .is_some_and(|s| s.document == document && s.revision == revision)
+        {
+            return;
+        }
+        self.syntax_cache = None;
+        let Some(worker) = &mut self.syntax_worker else {
+            assert!(
+                !(self.smoke && self.first_frame),
+                "syntax worker did not start"
+            );
+            return;
+        };
+        if !self
+            .syntax_attempt
+            .is_some_and(|(id, rev, _)| id == document && rev == revision)
+        {
+            self.syntax_attempt = Some((document, revision, Instant::now()));
+        }
+        if let Some(spans) = worker.poll_ready(document.0, revision.get(), doc.buffer()) {
+            self.syntax_cache = Some(SyntaxSnapshot {
+                document,
+                revision,
+                spans: spans.to_vec(),
+            });
+            return;
+        }
+        if self
+            .syntax_attempt
+            .is_some_and(|(_, _, start)| start.elapsed() >= Duration::from_secs(2))
+        {
+            assert!(
+                !(self.smoke && self.first_frame),
+                "native Rust syntax result timed out"
+            );
+            return;
+        }
+        if self.syntax_timer_pending {
+            return;
+        }
+        self.syntax_timer_pending = true;
+        let timer = cx.background_executor().timer(Duration::from_millis(25));
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |view, cx| {
+                view.syntax_timer_pending = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn line_row(&self, view: ViewId, index: usize, line: &str) -> gpui::Div {
         let state = self.model.editor().view(view).expect("rendered view");
         let doc = self
@@ -1182,20 +1335,18 @@ impl Desktop {
         let revision = doc.revision();
         let hits = self.row_hits.clone();
         let smoke = self.smoke;
+        let spans = self
+            .syntax_cache
+            .as_ref()
+            .filter(|s| s.document == document && s.revision == revision)
+            .map_or(&[][..], |s| s.spans.as_slice());
+        let runs = syntax_runs(&visual, line_start, line.len(), spans);
         let content = gpui::canvas(
             move |_, window, _| {
-                let run = gpui::TextRun {
-                    len: visual.text.len(),
-                    font: gpui::font("monospace"),
-                    color: rgb(TEXT).into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
                 let layout = window.text_system().shape_line(
                     visual.text.clone().into(),
                     px(14.),
-                    &[run],
+                    &runs,
                     None,
                 );
                 (visual, layout)
@@ -1423,7 +1574,21 @@ impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.row_hits.borrow_mut().clear();
         self.resize_rows(f32::from(window.viewport_size().height));
-        if self.first_frame {
+        self.refresh_syntax(cx);
+        if self.first_frame && (!self.smoke || self.syntax_cache.is_some()) {
+            if self.smoke {
+                let syntax = self.syntax_cache.as_ref().unwrap();
+                let doc = self.model.editor().document(syntax.document).unwrap();
+                assert_eq!(doc.revision(), syntax.revision);
+                assert!(syntax
+                    .spans
+                    .iter()
+                    .any(|span| span.role == axon_syntax::Role::Keyword
+                        && doc
+                            .buffer()
+                            .slice(&span.bytes)
+                            .is_ok_and(|text| text == "fn")));
+            }
             self.first_frame = false;
             let focus = self.focus.clone();
             let smoke = self.smoke;
@@ -1431,6 +1596,7 @@ impl Render for Desktop {
             window.on_next_frame(move |window, app| {
                 focus.focus(window, app);
                 if smoke {
+                    println!("PASS: GPUI native Rust syntax spans from shared revision-bound worker rendered");
                     let entity = entity.clone();
                     window.on_next_frame(move |window, app| {
                         let entity = entity.upgrade().expect("desktop live entity");
@@ -1810,8 +1976,33 @@ impl Render for Desktop {
                     })
             });
             let tab = tabs.iter().find(|tab| Some(tab.document) == active);
+            let syntax_label = if tab.is_some_and(|tab| tab.path.ends_with(".rs")) {
+                if self
+                    .syntax_cache
+                    .as_ref()
+                    .is_some_and(|cache| Some(cache.document) == active)
+                {
+                    " · Rust syntax"
+                } else if self.syntax_worker.is_none() {
+                    " · Plain (syntax unavailable)"
+                } else if state
+                    .and_then(|v| self.model.editor().document(v.document).ok())
+                    .is_some_and(|doc| doc.buffer().len_bytes() > axon_syntax::MAX_BYTES)
+                {
+                    " · Plain (syntax size limit)"
+                } else if self
+                    .syntax_attempt
+                    .is_some_and(|(_, _, start)| start.elapsed() >= Duration::from_secs(2))
+                {
+                    " · Plain (syntax timed out)"
+                } else {
+                    " · Syntax loading…"
+                }
+            } else {
+                " · Plain text"
+            };
             format!(
-                "{}{} · {}",
+                "{}{} · {}{}",
                 pos.map(|p| format!("Ln {}, Col {}", p.line + 1, p.column + 1))
                     .unwrap_or_default(),
                 if tab.is_some_and(|t| t.readonly) {
@@ -1823,7 +2014,8 @@ impl Render for Desktop {
                     "RAM demo"
                 } else {
                     "Native file"
-                }
+                },
+                syntax_label
             )
         } else {
             "No document".into()
@@ -2130,5 +2322,23 @@ mod tests {
         assert_eq!(line.raw_for_display(2), 1);
         assert_eq!(line.raw_for_display(4), 2);
         assert!(line.display_for_raw(3).is_none());
+    }
+    #[test]
+    fn syntax_spans_map_across_visible_escapes_and_clip_to_line() {
+        let visual = VisualLine::new("a\t界");
+        let spans = [
+            axon_syntax::Span {
+                bytes: 9..12,
+                role: axon_syntax::Role::Comment,
+            },
+            axon_syntax::Span {
+                bytes: 12..18,
+                role: axon_syntax::Role::String,
+            },
+        ];
+        let runs = syntax_runs(&visual, 10, "a\t界".len(), &spans);
+        assert_eq!(runs.iter().map(|r| r.len).collect::<Vec<_>>(), vec![5, 3]);
+        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), visual.text.len());
+        assert_ne!(runs[0].color, runs[1].color);
     }
 }
