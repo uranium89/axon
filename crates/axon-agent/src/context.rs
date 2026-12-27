@@ -107,6 +107,39 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Capture an explicit range for a local preview without any target,
+    /// prompt, approval or grant. The returned entry cannot dispatch context.
+    pub fn preview(selection: &Selection<'_>) -> Result<Self, ContextError> {
+        Self::capture(selection, MAX_CONTEXT_BYTES)
+    }
+
+    fn capture(selection: &Selection<'_>, remaining: usize) -> Result<Self, ContextError> {
+        if !valid_path(selection.logical_path) {
+            return Err(ContextError::InvalidPath);
+        }
+        let range = &selection.range;
+        let buffer = selection.document.buffer();
+        if range.is_empty() || buffer.validate_range(range).is_err() {
+            return Err(ContextError::InvalidRange);
+        }
+        if range.end - range.start > remaining {
+            return Err(ContextError::Limit);
+        }
+        let content = buffer
+            .slice(range)
+            .map_err(|_| ContextError::InvalidRange)?
+            .to_string();
+        let hash = ContentHash::compute(content.as_bytes());
+        Ok(Self {
+            id: selection.document.id(),
+            revision: selection.document.revision(),
+            path: selection.logical_path.into(),
+            range: range.clone(),
+            content,
+            hash,
+        })
+    }
+
     pub fn id(&self) -> DocumentId {
         self.id
     }
@@ -165,29 +198,9 @@ impl ReviewPlan {
             }) {
                 return Err(ContextError::DuplicateSelection);
             }
-            let range = &selection.range;
-            let buffer = selection.document.buffer();
-            if range.is_empty() || buffer.validate_range(range).is_err() {
-                return Err(ContextError::InvalidRange);
-            }
-            let len = range.end - range.start;
-            if len > MAX_CONTEXT_BYTES - total {
-                return Err(ContextError::Limit);
-            }
-            total += len;
-            let content = buffer
-                .slice(range)
-                .map_err(|_| ContextError::InvalidRange)?
-                .to_string();
-            let hash = ContentHash::compute(content.as_bytes());
-            entries.push(Entry {
-                id: selection.document.id(),
-                revision: selection.document.revision(),
-                path: selection.logical_path.into(),
-                range: range.clone(),
-                content,
-                hash,
-            });
+            let entry = Entry::capture(selection, MAX_CONTEXT_BYTES - total)?;
+            total += entry.content.len();
+            entries.push(entry);
         }
         let digest = review_digest(&target, prompt, &entries);
         Ok(Self {
