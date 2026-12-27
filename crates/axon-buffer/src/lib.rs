@@ -17,6 +17,8 @@ pub enum RangeError {
     Reversed,
     InsideScalar,
     InsideCrlf,
+    /// Batch ranges overlap or are not in ascending original-coordinate order.
+    OverlappingRanges,
 }
 
 /// Validate a half-open UTF-8 byte range against bounds, scalar, and CRLF boundaries.
