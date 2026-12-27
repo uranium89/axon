@@ -10,7 +10,7 @@ Use a clean checkout of the reviewed commit, Python 3.11+, the repository's Rust
 python3 -B scripts/package_terminal.py
 ```
 
-The script builds the host release target, verifies every ZIP entry against its source, then launches the extracted executable. Find the ZIP and its .sha256 file under target/pilot. BUILD.json records the source commit, Rust version, target, lockfile digest and member hashes. The packaging step is stable for identical inputs. Different linkers, host libraries or compiler environments can change binary hashes.
+The script builds the host release target, verifies every ZIP entry against its source, then launches the extracted executable. Find the ZIP and its .sha256 file under target/pilot. BUILD.json records the source commit, Rust version, target, lockfile digest and member hashes, including Apache-2.0 LICENSE and the complete workspace THIRD_PARTY_NOTICES.txt. The packaging step is stable for identical inputs. Different linkers, host libraries or compiler environments can change binary hashes.
 
 For a transferred ZIP, confirm the exact commit and compare its SHA-256 with the trusted builder's record before extraction. A sidecar alone cannot authenticate a download. Stop on any mismatch. Use a new private folder containing only one ZIP and its sidecar.
 
@@ -43,11 +43,25 @@ Set-Location .\pilot
 | q | Exit read-only mode by quitting |
 | Ctrl+S, Ctrl+Q | Save, quit. With unsaved edits press Esc to keep editing |
 | Ctrl+Z, Ctrl+Y | Undo, redo |
+| Ctrl+C, Ctrl+X, Ctrl+V | Session-local copy, cut, paste (not system clipboard) |
 | Ctrl+P, F1 | File picker, command palette |
-| Ctrl+F, Ctrl+R | Search, replace |
+| Ctrl+F, Ctrl+R | Search, replace; F3 switches literal/regex in the overlay |
+| Y | Confirm the reviewed regex replacement; Enter alone never applies it |
 | Esc | Dismiss the active prompt or overlay |
 
-Omit --readonly to edit a copy. Use -- before a file beginning with a dash. Launch with --help for options. Shortcuts above assume default AXON_KEY_* settings.
+Omit --readonly to edit a copy. Use -- before a file beginning with a dash.
+Launch with --help for options and **actual** active AXON_KEY_* bindings;
+the palette lists them too. Ordinary editing is the default. Optional
+AXON_MODAL_NAV=1 starts NAV (h/j/k/l, 0/$; i enters INSERT, Esc returns
+NAV); the named status mode and topmost overlay own navigation.
+
+Use `axon .` to open a bounded workspace picker, and
+`axon --new /existing/parent/new.txt` to start a new unsaved buffer.
+Ctrl+S creates it without clobbering an existing target. Direct terminal
+files accept up to 128 MiB; the picker refuses opening above 8 MiB and
+keeps the previous session. Files above the syntax limit use plain text;
+initial lines over 1 MiB are refused rather than truncated. Complete
+.gitignore semantics and upfront filtering are not yet accepted.
 
 ## Optional Rust support
 
@@ -55,12 +69,18 @@ Leave AXON_LSP_BIN and AXON_LSP_ROOT unset for ordinary editing. For a trusted R
 
 ## Recovery and removal
 
-- Open failed? Check the file exists, is readable and contains UTF-8. Directory startup is unsupported.
-- Save conflict? Keep editing, preserve both versions separately and compare before saving again. Avoid discarding pending changes.
+- Open failed? Check the path, permissions, UTF-8, and the file/line size limits. Directory startup uses the workspace picker.
+- Save conflict? Keep editing, preserve both versions separately and compare
+  before saving again. Avoid discarding pending changes. The regular-file
+  compare-and-rename is not a cross-process atomic compare-and-swap.
+- Linux crash recovery is explicit: use `--recovery-dir <private-dir>` and
+  review the exact recovered revision before restoring, or export a reviewed
+  copy to a new path. See [recovery and limitations](recovery-journal.md).
+  Leave recovery and agent options disabled for ordinary editing.
 - No response to shortcuts? Check terminal key interception, flow control and remaps. Try another terminal. If a shell remains garbled after an abnormal exit, open a new session or use `stty sane` on Unix.
 - If the native loader or OS security policy blocks launch, record the OS, architecture and sanitized error. Use a compatible approved build. Keep platform protections enabled.
 - Quit and remove the extracted pilot folder to uninstall. Keep test documents separately.
 
 ## macOS owner checklist
 
-After owner approval and a private build for the correct CPU, compare the commit and SHA-256 using `shasum -a 256 -c axon-*.zip.sha256`. Extract into a fresh directory and follow the Unix launch steps. Keep Gatekeeper enabled. Record OS, CPU, terminal, keyboard layout, hash, launch result, Unicode rendering, resize, search, edit, conflict recovery and terminal restoration. Stop on security warnings or data loss. No Mac artifact or test is implied by the Linux and Windows workflow.
+Only after explicit owner approval and a private build for the correct CPU, compare the commit and SHA-256 using `shasum -a 256 -c axon-*.zip.sha256`. Extract into a fresh directory and follow the Unix launch steps. Keep Gatekeeper enabled. Record OS, CPU, terminal, keyboard layout, hash, launch result, Unicode rendering, resize, search, edit, conflict recovery and terminal restoration. Stop on security warnings or data loss. No Mac artifact or test is implied by the Linux and Windows workflow.
