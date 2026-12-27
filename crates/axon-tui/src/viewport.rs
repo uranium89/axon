@@ -241,6 +241,8 @@ pub struct DocumentSession {
     pub viewport: Viewport,
     pub ui_mode: UiMode,
     pub status_message: Option<String>,
+    pub(crate) requested_readonly: bool,
+    pub(crate) workspace_start: bool,
 }
 
 impl DocumentSession {
@@ -284,6 +286,73 @@ impl DocumentSession {
             viewport: Viewport::new(width, height, effective_readonly),
             ui_mode: UiMode::Normal,
             status_message: None,
+            requested_readonly,
+            workspace_start: false,
+        })
+    }
+
+    /// Clean non-editable placeholder; only selecting an existing workspace
+    /// file creates an editable session. No implicit path or file creation.
+    pub fn open_workspace(
+        root: String,
+        width: u16,
+        height: u16,
+        requested_readonly: bool,
+    ) -> Result<Self, PersistenceError> {
+        let mut session = Self::empty_session(root, HistoryLimits::default(), width, height)?;
+        session.saved.saved_revision = session
+            .editor
+            .document(session.document)
+            .ok()
+            .map(|d| d.revision());
+        session.viewport.readonly = true;
+        session.requested_readonly = requested_readonly;
+        session.workspace_start = true;
+        session.status_message =
+            Some("Workspace: choose a file (Ctrl+P) or quit; no document open".into());
+        Ok(session)
+    }
+
+    /// Explicit named empty buffer, marked unsaved until a conflict-checked
+    /// creation. The CLI validates existence/parent before constructing it.
+    pub fn new_unsaved(
+        path: String,
+        limits: HistoryLimits,
+        width: u16,
+        height: u16,
+    ) -> Result<Self, PersistenceError> {
+        let mut session = Self::empty_session(path, limits, width, height)?;
+        session.status_message = Some("New unsaved document; Ctrl+S creates the file".into());
+        Ok(session)
+    }
+
+    fn empty_session(
+        path: String,
+        limits: HistoryLimits,
+        width: u16,
+        height: u16,
+    ) -> Result<Self, PersistenceError> {
+        let mut editor = Editor::new();
+        let document = editor.open_document(String::new(), limits);
+        let view = editor.open_view(document).map_err(|_| {
+            PersistenceError::Edit(axon_core::EditError::InvalidRange(
+                axon_buffer::RangeError::OutOfBounds,
+            ))
+        })?;
+        Ok(Self {
+            editor,
+            document,
+            view,
+            saved: SavedState {
+                path,
+                base: BaseVersion::NewFile,
+                saved_revision: None,
+            },
+            viewport: Viewport::new(width, height, false),
+            ui_mode: UiMode::Normal,
+            status_message: None,
+            requested_readonly: false,
+            workspace_start: false,
         })
     }
 
@@ -326,8 +395,12 @@ impl DocumentSession {
     /// Attempt to save the document via [`save_to_fs`], preserving BOM/EOL and
     /// keeping dirty edits intact on conflict or any failure.
     pub fn save(&mut self, fs: &mut dyn FileSystem) -> Result<u64, String> {
-        if self.viewport.readonly {
-            let msg = "Read-only: save disabled".to_string();
+        if self.workspace_start || self.viewport.readonly {
+            let msg = if self.workspace_start {
+                "No document open; select a workspace file".to_string()
+            } else {
+                "Read-only: save disabled".to_string()
+            };
             self.status_message = Some(msg.clone());
             return Err(msg);
         }
@@ -494,7 +567,7 @@ impl DocumentSession {
     }
 
     fn dispatch_mutating(&mut self, command: Command) {
-        if self.viewport.readonly {
+        if self.workspace_start || self.viewport.readonly {
             self.status_message = Some("Read-only: edits disabled".to_string());
             return;
         }
@@ -1054,6 +1127,34 @@ pub fn sanitize_control_chars(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clean_workspace_placeholder_and_explicit_new_document_are_distinct() {
+        let mut fs = axon_platform::memory::MemoryFileSystem::new();
+        let mut workspace = DocumentSession::open_workspace("root".into(), 80, 24, false).unwrap();
+        assert!(!workspace.is_dirty());
+        assert!(workspace.viewport.readonly && !workspace.requested_readonly);
+        workspace.apply_action(EditorAction::Insert("no".into()), &mut fs);
+        assert!(workspace.save(&mut fs).is_err());
+        assert_eq!(
+            workspace
+                .editor
+                .document(workspace.document)
+                .unwrap()
+                .text(),
+            ""
+        );
+        assert!(fs.stat("root").unwrap().is_none());
+        let mut fresh =
+            DocumentSession::new_unsaved("root/new.txt".into(), HistoryLimits::default(), 80, 24)
+                .unwrap();
+        assert!(fresh.is_dirty() && !fresh.viewport.readonly);
+        fresh.apply_action(EditorAction::Insert("界".into()), &mut fs);
+        assert!(fs.stat("root/new.txt").unwrap().is_none());
+        fresh.save(&mut fs).unwrap();
+        assert!(!fresh.is_dirty());
+        assert_eq!(fs.load("root/new.txt", None).unwrap().decoded.text, "界");
+    }
+
     use super::*;
     use axon_platform::memory::MemoryFileSystem;
 
