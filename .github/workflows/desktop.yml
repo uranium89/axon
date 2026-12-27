@@ -65,3 +65,4 @@ jobs:
           grep 'PASS: GPUI native Rust syntax spans from shared revision-bound worker rendered' "$OUT" >> "$GITHUB_STEP_SUMMARY"
           grep 'PASS: GPUI native input handler synthetic Vietnamese preedit geometry commit undo cancel rejects stale callback' "$OUT" >> "$GITHUB_STEP_SUMMARY"
           grep 'PASS: GPUI font size and theme shortcuts repaint actual shaped rows without changing document or selection' "$OUT" >> "$GITHUB_STEP_SUMMARY"
+          grep 'PASS: GPUI real keyboard focus toolbar and tabs, editor text protected and indentation restored' "$OUT" >> "$GITHUB_STEP_SUMMARY"
