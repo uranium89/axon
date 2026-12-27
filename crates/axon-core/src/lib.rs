@@ -11,6 +11,7 @@ mod regex_search;
 mod review_coverage;
 mod search;
 mod selection;
+mod workspace;
 
 pub use axon_buffer::{
     LineCol, LineEnding, PositionEncoding, PositionError, RangeError, TextBuffer,
@@ -37,6 +38,9 @@ pub use search::{
     SearchError, SearchMatch, SearchOptions,
 };
 pub use selection::{byte_to_utf16_position, move_offset, Movement, Selection, SelectionSet};
+pub use workspace::{
+    CloseTab, PaneState, TabInfo, WorkspaceEditor, WorkspaceError, MAX_WORKSPACE_TABS,
+};
 
 #[cfg(test)]
 mod tests {
