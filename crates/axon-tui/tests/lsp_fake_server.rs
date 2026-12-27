@@ -218,3 +218,174 @@ while True:
     drop(lsp);
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn did_save_barrier_exact_shadow_only_after_success_and_negotiated() {
+    use axon_tui::EditorAction;
+    for supports_save in [true, false] {
+        let ws = temp_workspace("save");
+        let root = ws.join("workspace");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("main.rs");
+        let initial = "fn main() {}\r\n";
+        fs::write(&path, initial).unwrap();
+        let log = root.join("wire.jsonl");
+        let peer = ws.join("save_peer.py");
+        let script=r#"#!/usr/bin/env python3
+import json,sys
+def read():
+    n=None
+    while True:
+        line=sys.stdin.buffer.readline()
+        if not line:return None
+        if line in (b'\r\n',b'\n'):break
+        if line.lower().startswith(b'content-length:'):n=int(line.split(b':',1)[1])
+    return json.loads(sys.stdin.buffer.read(n)) if n is not None else None
+def send(obj):
+    b=json.dumps(obj).encode()
+    sys.stdout.buffer.write(('Content-Length: %d\r\n\r\n'%len(b)).encode()+b)
+    sys.stdout.buffer.flush()
+while True:
+    msg=read()
+    if msg is None:break
+    m=msg.get('method')
+    mid=msg.get('id')
+    if m=='initialize':
+        sync={'openClose':True,'change':1}
+        if SUPPORTS_SAVE:sync['save']={'includeText':True}
+        send({'jsonrpc':'2.0','id':mid,'result':{'capabilities':{'positionEncoding':'utf-8','textDocumentSync':sync}}})
+    elif m in ('textDocument/didOpen','textDocument/didChange','textDocument/didSave'):
+        with open('wire.jsonl','a',encoding='utf-8') as f:
+            f.write(json.dumps(msg,ensure_ascii=False)+'\n')
+            f.flush()
+    elif m=='shutdown':
+        send({'jsonrpc':'2.0','id':mid,'result':None})
+    elif m=='exit':break
+"#.replace("SUPPORTS_SAVE",if supports_save{"True"}else{"False"});
+        write_executable(&peer, &script);
+        let doc_str = path.to_str().unwrap().to_owned();
+        let mut mem = MemoryFileSystem::new();
+        mem.seed_file(&doc_str, initial.as_bytes().to_vec());
+        let mut session = DocumentSession::open_from_fs(
+            &mem,
+            &doc_str,
+            None,
+            HistoryLimits::default(),
+            80,
+            24,
+            false,
+        )
+        .unwrap();
+        let config = LspConfig::validated(peer, root, Duration::from_secs(3)).unwrap();
+        let mut lsp = LspController::new(Some(config));
+        lsp.start(&mut session);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !matches!(lsp.status, LspStatus::Ready { .. }) {
+            lsp.poll(&mut session);
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let read_events = || -> Vec<serde_json::Value> {
+            fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect()
+        };
+        // The initial clean buffer does not synthesize a save.
+        assert_eq!(
+            read_events()
+                .iter()
+                .filter(|m| m["method"] == "textDocument/didSave")
+                .count(),
+            0
+        );
+        session
+            .editor
+            .dispatch(session.view, Command::Insert("界".into()))
+            .unwrap();
+        lsp.sync_if_changed(&session);
+        session.apply_action(EditorAction::Save, &mut mem);
+        assert!(!session.is_dirty());
+        lsp.sync_if_changed(&session);
+        // New edits immediately after the first save may not cross its barrier.
+        session
+            .editor
+            .dispatch(session.view, Command::Insert("🦀".into()))
+            .unwrap();
+        lsp.sync_if_changed(&session);
+        session.apply_action(EditorAction::Save, &mut mem);
+        assert!(!session.is_dirty());
+        lsp.sync_if_changed(&session);
+        // Same-revision explicit save is still a real successful save.
+        session.apply_action(EditorAction::Save, &mut mem);
+        lsp.sync_if_changed(&session);
+        // External change + dirty edit: disk conflict, no didSave.
+        mem.seed_file(&doc_str, b"external\n".to_vec());
+        session
+            .editor
+            .dispatch(session.view, Command::Insert("Z".into()))
+            .unwrap();
+        assert!(session.save(&mut mem).is_err());
+        lsp.sync_if_changed(&session);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let events = loop {
+            lsp.poll(&mut session);
+            lsp.sync_if_changed(&session);
+            let events = read_events();
+            if events.iter().any(|m| {
+                m["method"] == "textDocument/didChange"
+                    && m["params"]["contentChanges"][0]["text"] == "界🦀Zfn main() {}\n"
+            }) {
+                break events;
+            }
+            assert!(Instant::now() < deadline, "wire events: {events:?}");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let saves: Vec<_> = events
+            .iter()
+            .filter(|m| m["method"] == "textDocument/didSave")
+            .collect();
+        if supports_save {
+            assert_eq!(saves.len(), 3, "{events:?}");
+            assert_eq!(saves[0]["params"]["text"], "界fn main() {}\n");
+            assert_eq!(saves[1]["params"]["text"], "界🦀fn main() {}\n");
+            assert_eq!(saves[2]["params"]["text"], "界🦀fn main() {}\n");
+            let first = events
+                .iter()
+                .position(|m| m["method"] == "textDocument/didSave")
+                .unwrap();
+            let later = events
+                .iter()
+                .position(|m| {
+                    m["method"] == "textDocument/didChange"
+                        && m["params"]["contentChanges"][0]["text"] == "界🦀fn main() {}\n"
+                })
+                .unwrap();
+            assert!(first < later, "save ordering barrier");
+            for save in saves {
+                assert_eq!(
+                    save["params"]["textDocument"]["uri"],
+                    events[0]["params"]["textDocument"]["uri"]
+                );
+            }
+        } else {
+            assert!(
+                saves.is_empty(),
+                "unsupported capability never receives save"
+            );
+        }
+        // An edit crossing the raw 1 MiB fence stops the worker before
+        // constructing or sending a large shadow.
+        session
+            .editor
+            .dispatch(session.view, Command::Insert("x".repeat(1024 * 1024 + 1)))
+            .unwrap();
+        lsp.sync_if_changed(&session);
+        assert!(matches!(lsp.status, LspStatus::Disconnected(_)));
+        assert!(lsp.current_pid().is_none());
+        lsp.stop();
+        drop(lsp);
+        let _ = fs::remove_dir_all(&ws);
+    }
+}
