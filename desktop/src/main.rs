@@ -2768,7 +2768,9 @@ impl Desktop {
         div()
             .id(format!("editor-line-{}-{}", view.0, index))
             .when_some(accessible_line, |row, label| {
-                row.role(gpui::Role::Label).aria_label(label)
+                // AccessKit Label names come from the value, not the label.
+                // Keep visible text readable to external AT-SPI consumers.
+                row.role(gpui::Role::Label).aria_value(label)
             })
             .flex()
             .h(px(row))
