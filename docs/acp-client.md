@@ -163,3 +163,62 @@ and prompt changes, Unicode/CRLF, path/identity rejection and exact caps.
 Remaining #18 gates: integrate a trusted review UI and external provider
 configuration, verify actual runtime authorization, enforceable process
 sandbox and permission UX; no provider integration yet.
+
+## Staged single-document patch review (#62)
+
+An approved context bundle only permits disclosure of reviewed text. It is
+not a write grant. For this mock-only M5.3 slice, the trusted editor can
+stage one proposed patch targeting an existing document in that bundle:
+
+1. The target/profile/workspace/session/turn and logical path must match
+   the released bundle, including current document ID, revision and exact
+   selected bytes. Accept only nonoverlapping original-coordinate
+   replacements fully contained in the selected byte range. Insertion at
+   either boundary is explicit; invalid scalar/CRLF boundaries, duplicate
+   starts (including two insertions at the same offset), empty/no-op
+   proposals and unselected documents are refused. The bounded proposal
+   contains at most 64 hunks and 64 KiB combined removed/inserted bytes.
+2. `PatchPlan` shows the exact ordered hunks (range, before and after) and
+   full before/after of the authorized selection, target, prompt, path
+   and revision. Its separate length-prefixed digest binds these exact
+   values. Staging never mutates the editor. The trusted local UI must
+   independently obtain the user's explicit write approval for this
+   preview; the digest is a consistency check, not authorization itself.
+3. `ApprovedPatch` is a move-only nonserializable in-process grant.
+   Dropping it refuses the patch; an apply attempt consumes it even on
+   mismatch. There is no auto-approval, implicit context rebase, or
+   automatic retry. Under exclusive editor access, recheck the intended
+   target, exact prompt, path, revision and selected bytes before passing
+   the approved hunks to the authoritative core.
+4. `Editor::apply_agent_edits_undoable` stages a clone of the document and
+   history, uses a fresh independent `Origin::Agent` undo group (including
+   avoiding raw history group-ID collision), and checks the group was
+   retained within the configured history budget. A disposable inverse
+   probe must immediately undo back to the exact original rope. Revision
+   exhaustion, core range failure or unavailable inverse rejects the
+   entire patch without mutating original text, revision, history or views.
+   On success publish the staged state once and map all attached views
+   through the original core ChangeSet. Normal history budget policy can
+   still evict older groups. No changes are saved to disk.
+5. Known pre-existing raw core issue [#63](https://github.com/uranium89/axon/issues/63):
+   a valid adjacent edit batch can create a transient CRLF during reverse
+   application and partially mutate raw core before returning an error.
+   This staged agent path protects the original editor in that case (a
+   regression test covers it), but does not claim to fix general raw
+   transactions. Prioritize the separate core fix before further features.
+
+Verification: scoped agent/core/protocol tests, exact Unicode/CRLF and view
+mapping, single undo/redo, stale edits even after undo, wrong/reordered/outside
+context, context-only versus separate write review, digest mismatch, byte/hunk
+bounds, invalid/ambiguous edits, existing group collision, zero/tiny history
+budget, and rollback on adjacent CRLF application failure. The compile-fail
+example checks one-shot ownership. The staging and inverse probes clone
+history and are intentionally not a per-frame/render-thread operation.
+
+This only applies one existing in-memory document; a user must separately
+approve each document. No multi-document atomicity, worktree diff parsing,
+host filesystem change, new/deleted file, actual OS sandbox, provider call,
+permission UI or save conflict proof is provided. These remain open under
+#18. Real adapters also need a safe path binding and persisted external
+version/dirty checks before file operations are permitted. Do not wire a live
+agent to the editor until those boundaries are implemented and tested.

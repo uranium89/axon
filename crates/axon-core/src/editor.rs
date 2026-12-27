@@ -141,6 +141,29 @@ impl Editor {
         Ok(changeset)
     }
 
+    /// Apply a separately approved in-memory agent patch as an independent
+    /// undoable group. This core API does not confer approval; trusted callers
+    /// must enforce their review and authorization before calling it.
+    /// No mutation or view mapping occurs if the staged change cannot be undone.
+    pub fn apply_agent_edits_undoable(
+        &mut self,
+        document: DocumentId,
+        expected: Revision,
+        edits: Vec<Edit>,
+    ) -> Result<ChangeSet, EditorError> {
+        let doc = self
+            .documents
+            .get(&document)
+            .ok_or(EditorError::UnknownDocument)?;
+        let previous = doc.history_stats();
+        let (staged, change) = doc.stage_agent_edits(expected, edits)?;
+        let stats = staged.history_stats();
+        self.documents.insert(document, staged);
+        self.sync_selection_history_after_apply(document, previous, stats, None);
+        self.map_views_for_steps(document, std::slice::from_ref(&change.changes), None);
+        Ok(change)
+    }
+
     /// Dispatch a high-level command targeting `view`.
     pub fn dispatch(
         &mut self,
