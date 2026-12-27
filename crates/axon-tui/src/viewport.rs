@@ -18,7 +18,7 @@ use axon_core::{
     HistoryLimits, LocalClipboard, Movement, PersistenceError, SavedState, Selection, ViewId,
     ViewSnapshot, DEFAULT_TAB_WIDTH,
 };
-use axon_platform::{Durability, FileSystem, SaveError, SymlinkPolicy};
+use axon_platform::{Durability, FileSystem, LoadError, SaveError, SymlinkPolicy};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -235,6 +235,13 @@ pub struct ViewportFrame {
     pub ui_mode: UiMode,
 }
 
+/// Maximum on-disk input admitted by the terminal's direct-open path.
+pub const MAX_TERMINAL_FILE_BYTES: u64 = 128 * 1024 * 1024;
+/// Limit for interactive picker opens on the terminal event loop.
+pub const MAX_PICKER_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Initial line limit: the renderer currently materializes visible whole lines.
+pub const MAX_INITIAL_LINE_BYTES: usize = 1024 * 1024;
+
 /// Session tying together the authoritative [`Editor`], its active view ID,
 /// persisted metadata, view-only [`Viewport`] state, and modal UI state.
 pub struct DocumentSession {
@@ -266,7 +273,24 @@ impl DocumentSession {
         height: u16,
         requested_readonly: bool,
     ) -> Result<Self, PersistenceError> {
-        let loaded = fs.load(path, max_bytes)?;
+        let cap = max_bytes
+            .unwrap_or(MAX_TERMINAL_FILE_BYTES)
+            .min(MAX_TERMINAL_FILE_BYTES);
+        let loaded = fs.load(path, Some(cap))?;
+        if loaded.decoded.text.split_inclusive('\n').any(|line| {
+            // Ropey's configured line separator is LF. A bare CR is
+            // content, not a separator; only strip actual LF/CRLF.
+            let content = line
+                .strip_suffix('\n')
+                .map_or(line, |prefix| prefix.strip_suffix('\r').unwrap_or(prefix));
+            content.len() > MAX_INITIAL_LINE_BYTES
+        }) {
+            return Err(LoadError::Io(
+                "line exceeds 1 MiB interactive render limit; split the file or use another tool"
+                    .into(),
+            )
+            .into());
+        }
         let effective_readonly = requested_readonly || loaded.version.readonly;
         let mut editor = Editor::new();
         let document = editor.open_document(loaded.decoded.text, limits);
@@ -689,6 +713,17 @@ impl DocumentSession {
             .view_snapshot(self.view, self.viewport.visible_line_range())?;
         let is_dirty = self.is_dirty();
         let caret = self.caret_position();
+        let large_hint;
+        let hint = if self
+            .editor
+            .document(self.document)
+            .is_ok_and(|doc| doc.buffer().len_bytes() > axon_syntax::MAX_BYTES)
+        {
+            large_hint = format!("Plain text (large file) | {hint}");
+            &large_hint
+        } else {
+            hint
+        };
         let mut frame =
             compose_frame_with_hint(&snapshot, &self.viewport, &self.saved.path, is_dirty, hint);
         frame.ui_mode = self.ui_mode;
@@ -1280,6 +1315,30 @@ mod tests {
         assert_eq!(vp.top_line, 0);
         vp.apply_input(InputEvent::Quit, 10);
         assert!(vp.should_quit);
+    }
+
+    #[test]
+    fn terminal_load_honors_explicit_limit_and_rejects_oversized_initial_line() {
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file("normal.txt", "界\r\nnext".as_bytes().to_vec());
+        let open = |fs: &MemoryFileSystem, path, cap| {
+            DocumentSession::open_from_fs(fs, path, cap, HistoryLimits::default(), 80, 5, false)
+        };
+        assert!(matches!(
+            open(&fs, "normal.txt", Some(2)),
+            Err(PersistenceError::Load(LoadError::TooLarge { limit: 2, .. }))
+        ));
+        assert!(open(&fs, "normal.txt", None).is_ok());
+        fs.seed_file("long.txt", vec![b'x'; MAX_INITIAL_LINE_BYTES + 1]);
+        // Bare CR does not divide a Rope line.
+        fs.seed_file("bare-cr.txt", vec![b'\r'; MAX_INITIAL_LINE_BYTES + 1]);
+        assert!(matches!(
+            open(&fs, "bare-cr.txt", None),
+            Err(PersistenceError::Load(LoadError::Io(_)))
+        ));
+        assert!(
+            matches!(open(&fs, "long.txt", None), Err(PersistenceError::Load(LoadError::Io(msg))) if msg.contains("1 MiB"))
+        );
     }
 
     #[test]
