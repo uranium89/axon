@@ -144,7 +144,9 @@ def exercise_agent(binary, directory, docker, image, namespaces, port,
                 key(b"\x1b")
                 until(lambda t:"Phase: Refused" in t and "Esc: return to editor" in t,"review refusal")
             else:
-                key(b"\x1b[20~")
+                # A duplicate F9 must not send a second prompt or replace
+                # the terminal result, even if the first phase is still visible.
+                key(b"\x1b[20~\x1b[20~" if mode=="normal" else b"\x1b[20~")
                 if mode=="normal":
                     until(lambda t:"Phase: Ended" in t and "chunk\\u{1b}" in t and "Esc: return to editor" in t,"approved turn and escaped output")
                 elif mode.startswith("patch"):
@@ -156,7 +158,8 @@ def exercise_agent(binary, directory, docker, image, namespaces, port,
                     key(b"\r\x1b[20~")
                     require(source.read_bytes()==original,"review did not save")
                     if mode=="patch":
-                        key(b"\x1b[23~")
+                        # Two F11 presses still apply exactly one transaction.
+                        key(b"\x1b[23~\x1b[23~")
                         until(lambda t:"Patch applied in memory" in t and "Esc: return to editor" in t,"independent RAM apply")
                     else:
                         key(b"\x1b")
