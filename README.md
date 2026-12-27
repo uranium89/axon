@@ -76,7 +76,9 @@ symlinks and missing parent directories are refused. Ordinary missing paths
 still produce an error; no implicit file creation.
 
 For large UTF-8 files, open the path directly: the terminal loader accepts
-up to 128 MiB, while the picker caps its synchronous opens at 8 MiB. Files
+up to 128 MiB, while the picker excludes files above 8 MiB and fully inspected binary or
+invalid UTF-8 inputs under a bounded 32 MiB background scan. Selected
+files are revalidated before loading. Files
 above the syntax capacity (512 KiB) display in plain text. Input lines above
 1 MiB are explicitly refused on initial open because the renderer currently
 materializes complete visible lines. These are input bounds, not a claim
