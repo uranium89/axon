@@ -9,16 +9,27 @@ use std::{
     path::{Path, PathBuf},
 };
 const MAX_PROFILE: u64 = 16 << 10;
+const PROFILE_VERSION: u16 = 1;
+
+fn legacy_v1() -> u16 {
+    // Do not change this when a future named schema is introduced.
+    1
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileError {
     Read,
     Invalid,
+    UnsupportedVersion,
     Factory,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OfflineProfile {
+    // Existing named, unversioned objects are precisely legacy v1.
+    // Only absence defaults; explicit null, strings and floats are invalid.
+    #[serde(default = "legacy_v1")]
+    schema_version: u16,
     name: String,
     docker: PathBuf,
     private_config: PathBuf,
@@ -51,7 +62,19 @@ impl OfflineProfile {
         {
             return Err(ProfileError::Invalid);
         }
+        // Serde's derive also accepts positional arrays for a struct.
+        // Profiles are a named JSON object contract, not an argv-like array.
+        if bytes
+            .iter()
+            .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+            != Some(&b'{')
+        {
+            return Err(ProfileError::Invalid);
+        }
         let profile: Self = serde_json::from_slice(&bytes).map_err(|_| ProfileError::Invalid)?;
+        if profile.schema_version != PROFILE_VERSION {
+            return Err(ProfileError::UnsupportedVersion);
+        }
         if profile.name.is_empty()
             || profile.name.len() > 64
             || !profile
@@ -120,6 +143,60 @@ mod tests {
             "image":format!("sha256:{}","a".repeat(64)),"entrypoint":"/probe","args":["acp"]});
         std::fs::write(&file, json.to_string()).unwrap();
         assert_eq!(OfflineProfile::load(&file).unwrap().name(), "offline");
+        let legacy_bytes = std::fs::read(&file).unwrap();
+        assert_eq!(OfflineProfile::load(&file).unwrap().schema_version, 1);
+        assert_eq!(std::fs::read(&file).unwrap(), legacy_bytes);
+
+        json["schema_version"] = serde_json::json!(1);
+        let explicit = format!(" \r\n{}\n", json);
+        std::fs::write(&file, &explicit).unwrap();
+        assert_eq!(OfflineProfile::load(&file).unwrap().name(), "offline");
+        assert_eq!(std::fs::read(&file).unwrap(), explicit.as_bytes());
+        for version in [0, 2, 65535] {
+            json["schema_version"] = serde_json::json!(version);
+            std::fs::write(&file, json.to_string()).unwrap();
+            assert!(matches!(
+                OfflineProfile::load(&file),
+                Err(ProfileError::UnsupportedVersion)
+            ));
+        }
+        for value in [
+            serde_json::json!(null),
+            serde_json::json!("1"),
+            serde_json::json!(1.0),
+            serde_json::json!(-1),
+            serde_json::json!(65536),
+            serde_json::json!(true),
+        ] {
+            json["schema_version"] = value;
+            std::fs::write(&file, json.to_string()).unwrap();
+            assert!(matches!(
+                OfflineProfile::load(&file),
+                Err(ProfileError::Invalid)
+            ));
+        }
+        json["schema_version"] = serde_json::json!(1);
+        let duplicate = format!("{{\"schema_version\":2,{}", &json.to_string()[1..]);
+        std::fs::write(&file, duplicate).unwrap();
+        assert!(matches!(
+            OfflineProfile::load(&file),
+            Err(ProfileError::Invalid)
+        ));
+        let positional = serde_json::json!([
+            1,
+            "offline",
+            "/usr/bin/docker",
+            cfg,
+            format!("sha256:{}", "a".repeat(64)),
+            "/probe",
+            ["acp"]
+        ]);
+        std::fs::write(&file, positional.to_string()).unwrap();
+        assert!(matches!(
+            OfflineProfile::load(&file),
+            Err(ProfileError::Invalid)
+        ));
+        std::fs::write(&file, json.to_string()).unwrap();
         let link = root.join("link");
         symlink(&file, &link).unwrap();
         assert!(matches!(
