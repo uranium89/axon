@@ -33,25 +33,30 @@ pub struct TerminalGuard<S: TerminalSession> {
 impl<S: TerminalSession> TerminalGuard<S> {
     /// Enter raw mode, alternate screen, bracketed paste, and hide the cursor.
     ///
-    /// If any step fails, all previously entered modes are rolled back before
-    /// returning the error alongside the session.
+    /// If any step fails, roll back that step too: control bytes might have
+    /// reached the terminal before a write/flush error. All prior modes are
+    /// also restored best-effort before returning the error and session.
     pub fn enter(mut session: S) -> Result<Self, (io::Error, S)> {
         if let Err(err) = session.enter_raw_mode() {
+            let _ = session.leave_raw_mode();
             return Err((err, session));
         }
 
         if let Err(err) = session.enter_alt_screen() {
+            let _ = session.leave_alt_screen();
             let _ = session.leave_raw_mode();
             return Err((err, session));
         }
 
         if let Err(err) = session.enable_bracketed_paste() {
+            let _ = session.disable_bracketed_paste();
             let _ = session.leave_alt_screen();
             let _ = session.leave_raw_mode();
             return Err((err, session));
         }
 
         if let Err(err) = session.hide_cursor() {
+            let _ = session.show_cursor();
             let _ = session.disable_bracketed_paste();
             let _ = session.leave_alt_screen();
             let _ = session.leave_raw_mode();
@@ -80,35 +85,36 @@ impl<S: TerminalSession> TerminalGuard<S> {
     /// Idempotently restore all active terminal modes in reverse order.
     ///
     /// Every active restoration step is attempted even if an earlier step
-    /// returns an I/O error.
+    /// returns an I/O error. A failed step stays active so an explicit retry
+    /// or Drop can make one more best-effort restoration attempt.
     pub fn restore(&mut self) -> Result<(), Vec<io::Error>> {
         let mut errors = Vec::new();
 
         if self.cursor_hidden {
-            self.cursor_hidden = false;
-            if let Err(err) = self.session.show_cursor() {
-                errors.push(err);
+            match self.session.show_cursor() {
+                Ok(()) => self.cursor_hidden = false,
+                Err(err) => errors.push(err),
             }
         }
 
         if self.bracketed_paste_active {
-            self.bracketed_paste_active = false;
-            if let Err(err) = self.session.disable_bracketed_paste() {
-                errors.push(err);
+            match self.session.disable_bracketed_paste() {
+                Ok(()) => self.bracketed_paste_active = false,
+                Err(err) => errors.push(err),
             }
         }
 
         if self.alt_screen_active {
-            self.alt_screen_active = false;
-            if let Err(err) = self.session.leave_alt_screen() {
-                errors.push(err);
+            match self.session.leave_alt_screen() {
+                Ok(()) => self.alt_screen_active = false,
+                Err(err) => errors.push(err),
             }
         }
 
         if self.raw_mode_active {
-            self.raw_mode_active = false;
-            if let Err(err) = self.session.leave_raw_mode() {
-                errors.push(err);
+            match self.session.leave_raw_mode() {
+                Ok(()) => self.raw_mode_active = false,
+                Err(err) => errors.push(err),
             }
         }
 
@@ -207,6 +213,22 @@ mod tests {
     }
 
     #[test]
+    fn attempts_raw_rollback_if_entry_reports_failure() {
+        let trace = Rc::new(RefCell::new(Trace {
+            calls: Vec::new(),
+            fail_on: Some("enter_raw_mode"),
+        }));
+        let result = TerminalGuard::enter(FakeSession {
+            trace: Rc::clone(&trace),
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            trace.borrow().calls,
+            vec!["enter_raw_mode", "leave_raw_mode"]
+        );
+    }
+
+    #[test]
     fn rolls_back_raw_mode_if_alt_screen_fails() {
         let trace = Rc::new(RefCell::new(Trace {
             calls: Vec::new(),
@@ -218,7 +240,12 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(
             trace.borrow().calls,
-            vec!["enter_raw_mode", "enter_alt_screen", "leave_raw_mode"]
+            vec![
+                "enter_raw_mode",
+                "enter_alt_screen",
+                "leave_alt_screen",
+                "leave_raw_mode"
+            ]
         );
     }
 
@@ -238,6 +265,7 @@ mod tests {
                 "enter_raw_mode",
                 "enter_alt_screen",
                 "enable_bracketed_paste",
+                "disable_bracketed_paste",
                 "leave_alt_screen",
                 "leave_raw_mode",
             ]
@@ -261,6 +289,7 @@ mod tests {
                 "enter_alt_screen",
                 "enable_bracketed_paste",
                 "hide_cursor",
+                "show_cursor",
                 "disable_bracketed_paste",
                 "leave_alt_screen",
                 "leave_raw_mode",
@@ -344,6 +373,7 @@ mod tests {
                 "disable_bracketed_paste",
                 "leave_alt_screen",
                 "leave_raw_mode",
+                "show_cursor",
             ]
         );
     }
