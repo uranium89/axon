@@ -286,3 +286,18 @@ edit and undo latency and RSS, verifies unchanged source after discard,
 and checks terminal restoration and clear errors for input limits.
 Measurements are a single synthetic run with uncontrolled filesystem cache;
 not a disk-cold percentile or a GPU/rendering benchmark.
+
+### Terminal lifecycle and failure recovery (E09)
+
+The real Crossterm guard rolls back potentially partial mode transitions
+(including the transition that reported a write or flush error). A failed
+restoration step stays pending for one best-effort retry on Drop, while
+other modes are restored without waiting for that step. The Linux PTY
+gate uses synthetic failures in an example-only real Crossterm backend
+and checks the inverse escape sequences and exact termios state on normal
+return, I/O error, panic unwind, partial setup, and restoration retry.
+Actual CLI checks missing, invalid, binary and non-root permission-denied
+open errors before terminal setup and shrink/expand with
+dirty UTF-8/CRLF edits, caret retention, quit cancellation and exact save.
+No guarantee is possible after SIGKILL, panic-abort or a permanently
+inaccessible terminal; Mac remains untested here.
