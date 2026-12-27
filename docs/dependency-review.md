@@ -106,3 +106,17 @@ This is a point-in-time database check, not proof of no vulnerabilities,
 not an audit of code or external artifacts and not a replacement for
 Dependabot or incident response. No credentials or source files sent.
 Keep release blockers #2, #13, #19 and #20 open.
+
+
+### Native desktop GPUI supplement (#161)
+
+Owner-approved official published GPUI/gpui_platform 0.3.0 are pinned in
+desktop/Cargo.lock, independently of the terminal/browser lock. The selected
+Linux dependency inventory and fail-closed audit script live in desktop/.
+443 actual normal/build packages were reviewed prior to the private native
+build. The lock includes target-specific/unselected records; the actual
+Linux tree did not select screen-capture crates. The unmodified option-ext
+MPL-2.0 file-level dependency and self_cell Apache-2.0 alternative are
+recorded in the desktop inventory, not a distribution legal signoff.
+Physical GPU, platform-native libraries/assets/notices, signing, brand and
+release review remain open. See [GPUI feasibility](gpui-feasibility.md).

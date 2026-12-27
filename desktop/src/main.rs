@@ -2,14 +2,17 @@
 //! owns all text, selections, undo, tabs, splits and persistence.
 use axon_core::{
     move_offset, CloseTab, Command, DocumentId, LineEnding, Movement, PositionEncoding, Revision,
-    Selection, ViewId, WorkspaceEditor,
+    Selection, ViewId, WorkspaceEditor, MAX_WORKSPACE_FILE_BYTES,
 };
-use axon_platform::{memory::MemoryFileSystem, native::NativeFileSystem};
+use axon_platform::{
+    memory::MemoryFileSystem, native::NativeFileSystem, FileSystem, LoadError, LoadedFile,
+};
 use gpui::{
     div, prelude::*, px, rgb, size, App, Bounds, Context, FocusHandle, KeyDownEvent, Keystroke,
-    Modifiers, PlatformInput, Window, WindowBounds, WindowOptions,
+    Modifiers, PathPromptOptions, PlatformInput, Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
+use std::{collections::BTreeSet, path::PathBuf};
 
 const DEMO: &str =
     "// Axon native desktop preview\nfn main() {\n    println!(\"Hello, Unicode: 界🦀\");\n}\n";
@@ -22,11 +25,73 @@ const ACCENT: u32 = 0x83c9ff;
 const FOCUSED: u32 = 0x1c3045;
 const SELECTED: u32 = 0x284b67;
 const ROWS: usize = 22;
+const OPEN_PATH_LIMIT: usize = 4096;
+const SMOKE_OPEN_TEXT: &str = "new desktop file\r\n界🦀\r\n";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenPhase {
+    Idle,
+    Entry,
+    Choosing,
+    Loading,
+}
+struct OpenGate {
+    generation: u64,
+    phase: OpenPhase,
+}
+impl OpenGate {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            phase: OpenPhase::Idle,
+        }
+    }
+    fn begin(&mut self, phase: OpenPhase) -> Option<u64> {
+        self.generation = self.generation.checked_add(1)?;
+        self.phase = phase;
+        Some(self.generation)
+    }
+    fn is_current(&self, generation: u64, phase: OpenPhase) -> bool {
+        self.generation == generation && self.phase == phase
+    }
+    fn cancel(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+        self.phase = OpenPhase::Idle;
+    }
+}
+struct SmokeFile {
+    dir: PathBuf,
+    path: PathBuf,
+}
+impl SmokeFile {
+    fn create() -> Self {
+        let dir = std::env::temp_dir().join(format!("axon-native-smoke-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("fresh synthetic fixture directory");
+        let path = dir.join("opened.rs");
+        std::fs::write(&path, SMOKE_OPEN_TEXT.as_bytes()).expect("synthetic UTF-8 fixture");
+        Self { dir, path }
+    }
+}
+impl Drop for SmokeFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+fn absolute_path(path: &str) -> Option<String> {
+    if path.trim().is_empty() || path.contains('\0') || path.len() > OPEN_PATH_LIMIT {
+        return None;
+    }
+    std::path::absolute(path).ok()?.to_str().map(str::to_owned)
+}
 
 struct Desktop {
     model: WorkspaceEditor,
     native: NativeFileSystem,
-    demo: Option<MemoryFileSystem>,
+    demo_documents: BTreeSet<DocumentId>,
+    open_gate: OpenGate,
+    open_text: String,
+    smoke_file: Option<SmokeFile>,
+    smoke_previous: Option<DocumentId>,
+    smoke_finished: bool,
     focus: FocusHandle,
     notice: String,
     pending_close: Option<(DocumentId, Revision)>,
@@ -37,7 +102,7 @@ impl Desktop {
     fn new(paths: &[String], smoke: bool, cx: &mut Context<Self>) -> Self {
         let mut model = WorkspaceEditor::new();
         let native = NativeFileSystem::new();
-        let mut demo = None;
+        let mut demo_documents = BTreeSet::new();
         let mut notice = String::new();
         if paths.is_empty() || smoke {
             let mut memory = MemoryFileSystem::new();
@@ -46,30 +111,42 @@ impl Desktop {
                 b"Second tab - local demo, never written to disk.\n".to_vec(),
             );
             memory.seed_file("demo.rs", DEMO.as_bytes().to_vec());
-            model
-                .open_path(&memory, "notes.txt")
-                .expect("synthetic tab");
-            model
-                .open_path(&memory, "demo.rs")
-                .expect("synthetic document");
+            demo_documents.insert(
+                model
+                    .open_path(&memory, "notes.txt")
+                    .expect("synthetic tab"),
+            );
+            demo_documents.insert(
+                model
+                    .open_path(&memory, "demo.rs")
+                    .expect("synthetic document"),
+            );
             if smoke {
                 let view = model.active_view().unwrap();
                 model
                     .dispatch(view, Command::Move(Movement::DocEnd))
                     .unwrap();
             }
-            demo = Some(memory);
         } else {
             for path in paths {
-                if let Err(error) = model.open_path(&native, path) {
-                    notice = format!("Open refused · {error:?}");
+                if let Some(path) = absolute_path(path) {
+                    if let Err(error) = model.open_path(&native, &path) {
+                        notice = format!("Open refused · {error:?}");
+                    }
+                } else {
+                    notice = "Open refused · invalid UTF-8 path".into();
                 }
             }
         }
         Self {
             model,
             native,
-            demo,
+            demo_documents,
+            open_gate: OpenGate::new(),
+            open_text: String::new(),
+            smoke_file: smoke.then(SmokeFile::create),
+            smoke_previous: None,
+            smoke_finished: false,
             focus: cx.focus_handle(),
             notice,
             pending_close: None,
@@ -78,11 +155,116 @@ impl Desktop {
         }
     }
 
+    fn begin_open(&mut self) {
+        if self.pending_close.is_some() || self.open_gate.phase != OpenPhase::Idle {
+            return;
+        }
+        if self.open_gate.begin(OpenPhase::Entry).is_some() {
+            self.open_text.clear();
+            self.notice = "Enter an explicit file path or Browse; Esc cancels".into();
+        }
+    }
+
+    fn cancel_open(&mut self) {
+        self.open_gate.cancel();
+        self.open_text.clear();
+        self.notice = "Open cancelled · existing tabs retained".into();
+    }
+
+    fn start_load(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(path) = absolute_path(&path) else {
+            self.open_gate.phase = OpenPhase::Entry;
+            self.notice = "Invalid or empty file path".into();
+            return;
+        };
+        if self.model.activate_open_path(&path).is_some() {
+            self.open_gate.cancel();
+            self.notice = "Activated already-open tab · edits retained".into();
+            return;
+        }
+        let Some(generation) = self.open_gate.begin(OpenPhase::Loading) else {
+            self.cancel_open();
+            return;
+        };
+        self.open_text = path.clone();
+        self.notice = "Loading bounded UTF-8 file · Esc cancels result".into();
+        let task = cx.background_executor().spawn(async move {
+            NativeFileSystem::new().load(&path, Some(MAX_WORKSPACE_FILE_BYTES as u64))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.finish_load(generation, result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn finish_load(&mut self, generation: u64, result: Result<LoadedFile, LoadError>) {
+        if !self.open_gate.is_current(generation, OpenPhase::Loading) {
+            return;
+        }
+        self.open_gate.cancel();
+        self.notice = match result {
+            Ok(loaded) => match self.model.accept_loaded(loaded) {
+                Ok(_) => "Opened · existing tabs and dirty buffers retained".into(),
+                Err(error) => format!("Open refused · {error:?}"),
+            },
+            Err(error) => format!("Open refused · {error:?}"),
+        };
+        self.open_text.clear();
+    }
+
+    fn browse(&mut self, cx: &mut Context<Self>) {
+        if self.open_gate.phase != OpenPhase::Entry {
+            return;
+        }
+        let Some(epoch) = self.open_gate.begin(OpenPhase::Choosing) else {
+            return;
+        };
+        self.notice = "Waiting for native file chooser · Esc cancels result".into();
+        let answer = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open UTF-8 file".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |view, cx| {
+                if !view.open_gate.is_current(epoch, OpenPhase::Choosing) {
+                    return;
+                }
+                match answer {
+                    Ok(Ok(Some(paths))) if paths.len() == 1 => {
+                        if let Some(path) = paths[0].to_str() {
+                            view.start_load(path.to_owned(), cx);
+                        } else {
+                            view.open_gate.phase = OpenPhase::Entry;
+                            view.notice = "Non-UTF-8 path refused · enter a path".into();
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        view.open_gate.phase = OpenPhase::Entry;
+                        view.notice = "Chooser cancelled · enter a path or Esc".into();
+                    }
+                    _ => {
+                        view.open_gate.phase = OpenPhase::Entry;
+                        view.notice = "Native chooser unavailable · enter a path instead".into();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn save_active(&mut self) {
         let Some(document) = self.model.active_document() else {
             return;
         };
-        if self.demo.is_some() {
+        if self.demo_documents.contains(&document) {
             self.notice = "Demo is memory-only; no disk save".into();
             return;
         }
@@ -97,7 +279,10 @@ impl Desktop {
             return;
         };
         match self.model.request_close(document) {
-            Ok(CloseTab::Closed) => self.notice = "Tab closed".into(),
+            Ok(CloseTab::Closed) => {
+                self.demo_documents.remove(&document);
+                self.notice = "Tab closed".into();
+            }
             Ok(CloseTab::NeedsConfirmation { document, revision }) => {
                 self.pending_close = Some((document, revision));
                 self.notice =
@@ -117,7 +302,10 @@ impl Desktop {
             return;
         };
         self.notice = match self.model.confirm_discard(document, revision) {
-            Ok(()) => "Discarded reviewed revision · tab closed".into(),
+            Ok(()) => {
+                self.demo_documents.remove(&document);
+                "Discarded reviewed revision · tab closed".into()
+            }
             Err(error) => format!("Close refused · edits retained · {error:?}"),
         };
     }
@@ -126,7 +314,7 @@ impl Desktop {
         let Some((document, revision)) = self.pending_close else {
             return;
         };
-        if self.demo.is_some() {
+        if self.demo_documents.contains(&document) {
             self.notice = "Demo is memory-only · Keep editing or Discard".into();
             return;
         }
@@ -211,7 +399,38 @@ impl Desktop {
         let k = &event.keystroke;
         let m = k.modifiers;
         let control = m.control && !m.alt && !m.platform;
-        let handled = if self.pending_close.is_some() {
+        let handled = if self.open_gate.phase != OpenPhase::Idle {
+            if k.key == "escape" {
+                self.cancel_open();
+                true
+            } else if self.open_gate.phase == OpenPhase::Entry {
+                match k.key.as_str() {
+                    "enter" => {
+                        self.start_load(self.open_text.clone(), cx);
+                        true
+                    }
+                    "backspace" => {
+                        self.open_text.pop();
+                        true
+                    }
+                    _ if !m.control && !m.alt && !m.platform => {
+                        if let Some(text) = &k.key_char {
+                            if !text.chars().any(char::is_control)
+                                && self.open_text.len() + text.len() <= OPEN_PATH_LIMIT
+                            {
+                                self.open_text.push_str(text);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        } else if self.pending_close.is_some() {
             if k.key == "escape" {
                 self.cancel_close();
                 true
@@ -226,6 +445,10 @@ impl Desktop {
             }
         } else if control {
             match k.key.as_str() {
+                "o" => {
+                    self.begin_open();
+                    true
+                }
                 "s" => {
                     self.save_active();
                     true
@@ -461,12 +684,51 @@ impl Render for Desktop {
                         assert_eq!(entity.read(app).model.editor().document(entity.read(app).model.active_document().unwrap()).unwrap().text(), DEMO);
                         window.dispatch_event(key("\\", None, true), app);
                         assert_eq!(entity.read(app).model.tabs().iter().find(|t| Some(t.document)==entity.read(app).model.active_document()).unwrap().panes.len(), 2);
-                        window.on_next_frame(move |_, app| {
-                            println!("PASS: GPUI native frame and focused synthetic keyboard edit/undo/split");
-                            app.quit();
+                        println!("PASS: GPUI native frame and focused synthetic keyboard edit/undo/split");
+                        window.dispatch_event(key("o", None, true), app);
+                        assert_eq!(entity.read(app).open_gate.phase, OpenPhase::Entry);
+                        window.dispatch_event(key("escape", None, false), app);
+                        assert_eq!(entity.read(app).open_gate.phase, OpenPhase::Idle);
+                        window.dispatch_event(key("o", None, true), app);
+                        let path = entity.read(app).smoke_file.as_ref().unwrap().path.to_str().unwrap().to_owned();
+                        entity.update(app, |view, cx| {
+                            view.smoke_previous = view.model.active_document();
+                            cx.notify();
                         });
+                        window.dispatch_event(key("x", Some(&path), false), app);
+                        window.dispatch_event(key("enter", None, false), app);
                     });
                 }
+            });
+        }
+        if self.smoke
+            && !self.smoke_finished
+            && self.smoke_previous.is_some()
+            && self.open_gate.phase == OpenPhase::Idle
+        {
+            let previous = self.smoke_previous.unwrap();
+            let active = self.model.active_document().expect("opened file active");
+            assert_ne!(active, previous);
+            assert_eq!(
+                self.model.editor().document(active).unwrap().text(),
+                SMOKE_OPEN_TEXT
+            );
+            assert!(
+                self.model
+                    .tabs()
+                    .iter()
+                    .find(|tab| tab.document == previous)
+                    .unwrap()
+                    .dirty
+            );
+            assert_eq!(
+                std::fs::read(&self.smoke_file.as_ref().unwrap().path).unwrap(),
+                SMOKE_OPEN_TEXT.as_bytes()
+            );
+            self.smoke_finished = true;
+            window.on_next_frame(move |_, app| {
+                println!("PASS: GPUI Open File keyboard cancel and async exact UTF-8/CRLF open; prior dirty tab retained");
+                app.quit();
             });
         }
         let tabs = self.model.tabs();
@@ -496,7 +758,7 @@ impl Render for Desktop {
                     .bg(rgb(if Some(id) == active { FOCUSED } else { PANEL }))
                     .child(label)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.pending_close.is_none() {
+                        if this.pending_close.is_none() && this.open_gate.phase == OpenPhase::Idle {
                             let _ = this.model.activate(id);
                         }
                         this.focus.focus(window, cx);
@@ -524,7 +786,9 @@ impl Render for Desktop {
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
-                            if this.pending_close.is_none() {
+                            if this.pending_close.is_none()
+                                && this.open_gate.phase == OpenPhase::Idle
+                            {
                                 let _ = this.model.focus_view(view);
                             }
                             this.focus.focus(window, cx);
@@ -574,7 +838,7 @@ impl Render for Desktop {
                 } else {
                     ""
                 },
-                if self.demo.is_some() {
+                if active.is_some_and(|document| self.demo_documents.contains(&document)) {
                     "RAM demo"
                 } else {
                     "Native file"
@@ -598,10 +862,92 @@ impl Render for Desktop {
                     .h(px(42.))
                     .px_4()
                     .bg(rgb(PANEL))
-                    .child("Axon  ·  Native desktop preview"),
+                    .child("Axon  ·  Native desktop preview")
+                    .child(
+                        div()
+                            .id("open-file")
+                            .px_3()
+                            .py_2()
+                            .bg(rgb(BORDER))
+                            .cursor_pointer()
+                            .child("Open [Ctrl+O]")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.begin_open();
+                                this.focus.focus(window, cx);
+                                cx.notify();
+                            })),
+                    ),
             )
             .child(tab_bar)
             .child(panes);
+        if self.open_gate.phase != OpenPhase::Idle {
+            let mut overlay = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .bg(rgb(FOCUSED))
+                .child("Open UTF-8 file · explicit path")
+                .child(div().border_1().border_color(rgb(ACCENT)).p_2().child(
+                    if self.open_text.is_empty() {
+                        "Type a path…".into()
+                    } else {
+                        visible(&self.open_text)
+                    },
+                ));
+            let mut actions = div().flex().gap_2().items_center();
+            if self.open_gate.phase == OpenPhase::Entry {
+                actions = actions
+                    .child(
+                        div()
+                            .id("open-enter")
+                            .px_3()
+                            .py_2()
+                            .bg(rgb(BORDER))
+                            .cursor_pointer()
+                            .child("Open [Enter]")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_load(this.open_text.clone(), cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("open-browse")
+                            .px_3()
+                            .py_2()
+                            .bg(rgb(BORDER))
+                            .cursor_pointer()
+                            .child("Browse…")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.browse(cx);
+                                cx.notify();
+                            })),
+                    );
+            } else {
+                actions = actions.child(if self.open_gate.phase == OpenPhase::Loading {
+                    "Loading…"
+                } else {
+                    "Waiting for file chooser…"
+                });
+            }
+            actions = actions.child(
+                div()
+                    .id("open-cancel")
+                    .px_3()
+                    .py_2()
+                    .bg(rgb(BORDER))
+                    .cursor_pointer()
+                    .child("Cancel [Esc]")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.cancel_open();
+                        this.focus.focus(window, cx);
+                        cx.notify();
+                    })),
+            );
+            overlay = overlay.child(actions);
+            root = root.child(overlay);
+        }
         if self.pending_close.is_some() {
             root = root.child(
                 div()
@@ -654,7 +1000,7 @@ impl Render for Desktop {
             );
         }
         root.child(div().flex().flex_col().bg(rgb(PANEL)).px_3().py_2().text_color(rgb(MUTED))
-            .child(format!("{status}   Ctrl+S save · Ctrl+Z undo · Ctrl+Tab tab · Ctrl+\\ split · Ctrl+W close"))
+            .child(format!("{status}   Ctrl+O open · Ctrl+S save · Ctrl+Z undo · Ctrl+Tab tab · Ctrl+\\ split · Ctrl+W close"))
             .child(self.notice.clone()))
     }
 }
@@ -691,4 +1037,22 @@ fn main() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn open_generation_fences_cancel_and_new_requests() {
+        let mut gate = OpenGate::new();
+        let a = gate.begin(OpenPhase::Loading).unwrap();
+        assert!(gate.is_current(a, OpenPhase::Loading));
+        gate.cancel();
+        assert!(!gate.is_current(a, OpenPhase::Loading));
+        let b = gate.begin(OpenPhase::Choosing).unwrap();
+        assert!(gate.is_current(b, OpenPhase::Choosing));
+        let c = gate.begin(OpenPhase::Loading).unwrap();
+        assert!(!gate.is_current(b, OpenPhase::Choosing));
+        assert!(gate.is_current(c, OpenPhase::Loading));
+    }
 }

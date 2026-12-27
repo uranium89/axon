@@ -36,6 +36,8 @@ jobs:
           pkg-config --modversion fontconfig wayland-client xkbcommon xcb xkbcommon-x11
       - name: Build standalone native GPUI app
         run: CARGO_NET_OFFLINE=true cargo build --manifest-path desktop/Cargo.toml --locked --offline
+      - name: Desktop state machine unit tests
+        run: CARGO_NET_OFFLINE=true cargo test --manifest-path desktop/Cargo.toml --locked --offline --bin axon-gpui
       - name: Actual native software-rendered Xvfb window and synthetic keyboard events
         shell: bash
         run: |
@@ -54,3 +56,4 @@ jobs:
           OUT="$RUNNER_TEMP/axon-desktop-smoke.log"
           xvfb-run -a -s '-screen 0 1280x800x24' timeout 60s desktop/target/debug/axon-gpui --smoke | tee "$OUT"
           grep 'PASS: GPUI native frame and focused synthetic keyboard edit/undo/split' "$OUT" >> "$GITHUB_STEP_SUMMARY"
+          grep 'PASS: GPUI Open File keyboard cancel and async exact UTF-8/CRLF open; prior dirty tab retained' "$OUT" >> "$GITHUB_STEP_SUMMARY"

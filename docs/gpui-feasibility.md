@@ -1,8 +1,26 @@
 # AX-001 · GPUI feasibility decision
 
-**Defer adoption.** Research pin as of 2026-12-27: [standalone GPUI 0.3.0 at dae5f99965b8da7f845223060411f6ad9058de72](https://github.com/zed-industries/gpui/tree/dae5f99965b8da7f845223060411f6ad9058de72). This is a candidate for an isolated spike only. No checkout, dependency installation, GPUI compilation, gallery launch or GPU test was performed. No change to Axon's Rust 1.101.0 pin or WASM core. Keep #2 open.
+**Native Linux private preview adopted; full acceptance remains open.**
+Owner prioritized desktop and approved GPUI 0.3.0/native build dependencies
+on 2026-12-27. [PR #161](https://github.com/uranium89/axon/pull/161)
+uses the official published 0.3.0 release, upstream tag
+[531fd5df2f7fb9c6f8406f885c5254dfa5755ba9](https://github.com/zed-industries/gpui/tree/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9),
+in a separate desktop workspace with its own lock and 443 reviewed
+Linux normal/build packages. [CI run 52104869978](https://github.com/uranium89/axon/actions/runs/52104869978)
+passed actual native build and Xvfb/software Vulkan post-frame focused
+synthetic keyboard edit/undo/split; exact binary SHA-256
+c16503e1f07ea765966ee83e67fd83180e06fd70cba8335f8c510a6acc2b2d7e.
+The configured software ICD was lvp_icd.json. This does NOT demonstrate
+physical GPU, native IME, screen-reader, HiDPI, Windows/macOS window or
+threaded GPUI browser acceptance. Axon Rust remains 1.101.0; root
+CLI/WASM dependency graph remains independent. Keep #2 and #16 open.
 
-## Proposed approval scope
+The earlier research pin dae5f99965b8da7f845223060411f6ad9058de72 and
+upstream gallery/driver investigation below are historical candidate
+research, not the selected native published lock or a new approval.
+Browser GPUI gallery is secondary to the desktop product focus.
+
+## Historical proposed gallery/checkout scope (not the native release lock)
 
 Review these inputs before any fetch or installation. Use separate disposable workspaces for native and gallery tests. Never change the global Rust default. Do not accept a moving branch or unlocked build.
 
@@ -21,7 +39,7 @@ All four git sources observed in the upstream lock, with declarations from the p
 
 The [upstream README](https://github.com/zed-industries/gpui/blob/dae5f99965b8da7f845223060411f6ad9058de72/README.md) separates example artwork from code. The dragon SVG is CC BY-SA 3.0 and the Lucide Grip fixture has ISC/MIT attribution. IBM Plex Sans and Lilex license files specify OFL-1.1 with Plex a reserved name. Review test fonts separately. Do not bundle these assets in Axon. Review gallery assets before sharing captures or builds.
 
-## Native prerequisites and experiment
+## Historical native prerequisites and future physical-device experiment
 
 [Linux setup](https://github.com/zed-industries/gpui/blob/dae5f99965b8da7f845223060411f6ad9058de72/docs/src/platforms/linux.md) needs X11 or Wayland and a compatible Vulkan or OpenGL driver. This Debian 13 amd64 Cloud host has build-essential 12.12, pkgconf 1.8.1-4 and libvulkan1 1.4.309.0-1, but no /dev/dri. The following pkg-config modules were unavailable. Candidate Debian versions from package metadata are for an approved GPU host matching this distribution. Package licensing below is indicative upstream family only. Verify Debian copyright files, binary hashes and exact dependency resolution on the selected host first.
 
