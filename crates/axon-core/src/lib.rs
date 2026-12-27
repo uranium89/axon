@@ -8,6 +8,7 @@ mod document;
 mod editor;
 mod persistence;
 mod regex_search;
+mod review_coverage;
 mod search;
 mod selection;
 
@@ -30,6 +31,7 @@ pub use persistence::{
 pub use regex_search::{
     find_regex_matches, plan_regex_replace_all, RegexSearchError, MAX_REGEX_INPUT_BYTES,
 };
+pub use review_coverage::ReviewCoverage;
 pub use search::{
     find_matches, plan_replace_all, replace_all_in_document, CancelToken, ReplaceAllError,
     SearchError, SearchMatch, SearchOptions,
