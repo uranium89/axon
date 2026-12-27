@@ -1,0 +1,59 @@
+# Local recovery journal integrity (M6)
+
+Recovery is explicitly opt-in. The native journal adapter is not currently
+wired to automatic terminal checkpoints, restore dialogs, or deployment.
+It never opens or writes a recorded source path.
+
+## Record format and limits
+
+`AXONREC3` uses the existing little-endian V2 header layout: 8-byte magic,
+u64 timestamp, tagged 32-byte base SHA-256, tagged u64 base length, u32 key
+and path lengths, u64 payload length, then exact key, path, and UTF-8 bytes.
+The final 32 bytes are SHA-256 of **all preceding bytes**, including the
+metadata. This detects accidental corruption, not forgery by the owner.
+The key must match the requested filename. Key (128 bytes), path (4096 bytes)
+and payload (128 MiB) are bounded; directory listing stops after 4096 entries; malformed tags, inconsistent base metadata,
+invalid UTF-8/NUL, trailing bytes and truncated records fail closed.
+BOM/CRLF are preserved byte-for-byte. Checkpoint returns the payload hash
+as before; the on-disk trailer is the full record hash.
+
+V1/V2 only checked the payload and cannot be trusted to restore the original
+target or base identity. Normal load reports `LegacyUnverified`; it does not
+delete or upgrade the old record. The explicit `load_legacy_payload` API
+checks structure/key/payload checksum and returns **only** payload bytes.
+An importing UI must ask the owner to choose a new target; do not reuse
+unverified metadata. Corrupt/legacy records cannot be silently replaced
+by checkpoint calls. Explicit clear is a separate operation.
+
+## Storage and threat limits
+
+On Unix a new directory is created at mode 0700 (parent must exist).
+Existing directories must already be owner-owned, mode 0700; no chmod of
+existing directories, symlinks or other paths. Open a pinned no-follow
+directory descriptor and check its identity before operations. Use
+descriptor-relative non-follow I/O, owner-only regular single-link
+checkpoint files, exclusive temporary creation, file sync, atomic rename,
+and directory sync. A partial temporary file is not a valid checkpoint.
+An error before rename retains the previous checkpoint; after rename or
+removal, a failed durability/identity check is explicitly
+`MutationUnverified` (re-read; do not blindly retry or restore).
+No cross-process same-owner writer lock is provided yet; use a single owner
+writer and trusted parent directories. This is not protection against a
+malicious same-user process.
+
+Windows uses owner-selected trusted private ACL directories, reparse-point
+rejection and path/creation-time checks, bounded reads and replacement after
+file sync. It does not yet enforce ACL ownership/single-link identity or
+directory-handle relative operations; do not present it as equivalent to the
+Unix isolation guarantee. Windows-specific secure opt-in UI is gated on that
+work. No public network or automatic transmission. macOS runtime checks are
+not claimed until owner testing.
+
+## Validation
+
+Tests mutate each byte and truncate every offset of a synthetic record;
+exercise oversized sparse file refusal, malformed fields with recomputed
+checksums, legacy salvage, key mismatch, temporary partial records,
+replacement refusal, Unix link/FIFO/directory replacement and permissions,
+and real native core restore after reopen with external source conflict.
+No real user data or automatic source write is used.

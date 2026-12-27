@@ -15,16 +15,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::sha256::Sha256;
 use crate::{
-    check_expected, inspect_utf8, validate_path, validate_recovery_key, Clock, ContentHash,
-    Durability, ExpectedState, FileSystem, FileVersion, FsError, LoadError, LoadedFile,
-    RecoveryEntry, RecoveryError, RecoveryJournal, SaveError, SaveOutcome, SaveRequest,
+    check_expected, inspect_utf8, validate_path, Clock, ContentHash, Durability, ExpectedState,
+    FileSystem, FileVersion, FsError, LoadError, LoadedFile, SaveError, SaveOutcome, SaveRequest,
     SymlinkPolicy,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-const JOURNAL_MAGIC: &[u8; 8] = b"AXONREC1";
-const JOURNAL_MAGIC_V2: &[u8; 8] = b"AXONREC2";
+mod journal;
+#[cfg(test)]
+use crate::{RecoveryEntry, RecoveryError, RecoveryJournal};
+pub use journal::{LegacyPayload, NativeRecoveryJournal, MAX_RECOVERY_BYTES};
 
 /// Native system clock returning milliseconds since the Unix epoch.
 #[derive(Debug, Default, Clone, Copy)]
@@ -192,246 +193,6 @@ impl FileSystem for NativeFileSystem {
     }
 }
 
-/// Native crash-recovery journal storing atomic checkpoints inside a state directory.
-#[derive(Debug)]
-pub struct NativeRecoveryJournal {
-    dir: PathBuf,
-}
-
-impl NativeRecoveryJournal {
-    /// Open or create a workspace recovery directory (mode `0o700` on Unix).
-    pub fn open(dir: impl Into<PathBuf>) -> Result<Self, RecoveryError> {
-        let dir = dir.into();
-        if !dir.exists() {
-            fs::create_dir_all(&dir).map_err(map_recovery_io)?;
-        }
-        set_private_dir_mode(&dir)?;
-        Ok(Self { dir })
-    }
-
-    fn entry_path(&self, doc_key: &str) -> Result<PathBuf, RecoveryError> {
-        validate_recovery_key(doc_key)?;
-        Ok(self.dir.join(format!("{doc_key}.axonrec")))
-    }
-}
-
-impl RecoveryJournal for NativeRecoveryJournal {
-    fn checkpoint(&mut self, entry: &RecoveryEntry) -> Result<ContentHash, RecoveryError> {
-        let dest = self.entry_path(&entry.doc_key)?;
-        let encoded = encode_recovery_entry(entry)?;
-        let hash = ContentHash::compute(&entry.bytes);
-
-        let (temp_path, mut temp_file) =
-            create_private_temp_file(&self.dir).map_err(map_recovery_io)?;
-        let guard = TempGuard::new(temp_path.clone());
-        temp_file.write_all(&encoded).map_err(map_recovery_io)?;
-        temp_file.flush().map_err(map_recovery_io)?;
-        temp_file.sync_all().map_err(map_recovery_io)?;
-        drop(temp_file);
-
-        fs::rename(&temp_path, &dest).map_err(map_recovery_io)?;
-        guard.defuse();
-        sync_parent_dir(&self.dir);
-        Ok(hash)
-    }
-
-    fn load(&self, doc_key: &str) -> Result<Option<RecoveryEntry>, RecoveryError> {
-        let path = self.entry_path(doc_key)?;
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(map_recovery_io(err)),
-        };
-        decode_recovery_entry(&bytes).map(Some)
-    }
-
-    fn clear(&mut self, doc_key: &str) -> Result<(), RecoveryError> {
-        let path = self.entry_path(doc_key)?;
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(map_recovery_io(err)),
-        }
-    }
-
-    fn list_keys(&self) -> Result<Vec<String>, RecoveryError> {
-        let mut keys = Vec::new();
-        for item in fs::read_dir(&self.dir).map_err(map_recovery_io)? {
-            let entry = item.map_err(map_recovery_io)?;
-            let name = entry.file_name();
-            if let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".axonrec")) {
-                if validate_recovery_key(stem).is_ok() {
-                    keys.push(stem.to_owned());
-                }
-            }
-        }
-        keys.sort();
-        Ok(keys)
-    }
-}
-
-fn encode_recovery_entry(entry: &RecoveryEntry) -> Result<Vec<u8>, RecoveryError> {
-    let key_bytes = entry.doc_key.as_bytes();
-    let path_bytes = entry.target_path.as_bytes();
-    let key_len = u32::try_from(key_bytes.len())
-        .map_err(|_| RecoveryError::InvalidKey("key too large".into()))?;
-    let path_len = u32::try_from(path_bytes.len())
-        .map_err(|_| RecoveryError::Io("target path too large".into()))?;
-    let data_len = u64::try_from(entry.bytes.len())
-        .map_err(|_| RecoveryError::Io("recovery payload too large".into()))?;
-
-    let payload_hash = ContentHash::compute(&entry.bytes);
-    let mut out = Vec::with_capacity(
-        8 + 8
-            + 1
-            + 32
-            + 1
-            + 8
-            + 4
-            + 4
-            + 8
-            + key_bytes.len()
-            + path_bytes.len()
-            + entry.bytes.len()
-            + 32,
-    );
-    out.extend_from_slice(JOURNAL_MAGIC_V2);
-    out.extend_from_slice(&entry.created_at_ms.to_le_bytes());
-    match entry.base_hash {
-        Some(h) => {
-            out.push(1);
-            out.extend_from_slice(h.as_bytes());
-        }
-        None => {
-            out.push(0);
-            out.extend_from_slice(&[0u8; 32]);
-        }
-    }
-    match entry.base_len {
-        Some(len) => {
-            out.push(1);
-            out.extend_from_slice(&len.to_le_bytes());
-        }
-        None => {
-            out.push(0);
-            out.extend_from_slice(&0u64.to_le_bytes());
-        }
-    }
-    out.extend_from_slice(&key_len.to_le_bytes());
-    out.extend_from_slice(&path_len.to_le_bytes());
-    out.extend_from_slice(&data_len.to_le_bytes());
-    out.extend_from_slice(key_bytes);
-    out.extend_from_slice(path_bytes);
-    out.extend_from_slice(&entry.bytes);
-    out.extend_from_slice(payload_hash.as_bytes());
-    Ok(out)
-}
-
-fn decode_recovery_entry(bytes: &[u8]) -> Result<RecoveryEntry, RecoveryError> {
-    const V1_HEADER_LEN: usize = 8 + 8 + 1 + 32 + 4 + 4 + 8;
-    const V2_HEADER_LEN: usize = 8 + 8 + 1 + 32 + 1 + 8 + 4 + 4 + 8;
-    const TRAILER_LEN: usize = 32;
-    if bytes.len() < V1_HEADER_LEN + TRAILER_LEN {
-        return Err(RecoveryError::Corrupt("truncated recovery record".into()));
-    }
-    let is_v2 = match &bytes[..8] {
-        m if m == JOURNAL_MAGIC_V2 => true,
-        m if m == JOURNAL_MAGIC => false,
-        _ => return Err(RecoveryError::Corrupt("invalid recovery magic".into())),
-    };
-    let header_len = if is_v2 { V2_HEADER_LEN } else { V1_HEADER_LEN };
-    if bytes.len() < header_len + TRAILER_LEN {
-        return Err(RecoveryError::Corrupt("truncated recovery record".into()));
-    }
-    let created_at_ms = u64::from_le_bytes(
-        bytes[8..16]
-            .try_into()
-            .map_err(|_| RecoveryError::Corrupt("bad timestamp".into()))?,
-    );
-    let has_base = bytes[16];
-    let base_hash = match has_base {
-        0 => None,
-        1 => {
-            let raw: [u8; 32] = bytes[17..49]
-                .try_into()
-                .map_err(|_| RecoveryError::Corrupt("bad base hash".into()))?;
-            Some(ContentHash::from_bytes(raw))
-        }
-        _ => return Err(RecoveryError::Corrupt("bad base hash tag".into())),
-    };
-    let (base_len, lengths_offset) = if is_v2 {
-        let has_len = bytes[49];
-        let parsed = match has_len {
-            0 => None,
-            1 => {
-                Some(u64::from_le_bytes(bytes[50..58].try_into().map_err(
-                    |_| RecoveryError::Corrupt("bad base length".into()),
-                )?))
-            }
-            _ => return Err(RecoveryError::Corrupt("bad base length tag".into())),
-        };
-        (parsed, 58)
-    } else {
-        (None, 49)
-    };
-    let key_len = u32::from_le_bytes(
-        bytes[lengths_offset..lengths_offset + 4]
-            .try_into()
-            .map_err(|_| RecoveryError::Corrupt("bad key length".into()))?,
-    ) as usize;
-    let path_len = u32::from_le_bytes(
-        bytes[lengths_offset + 4..lengths_offset + 8]
-            .try_into()
-            .map_err(|_| RecoveryError::Corrupt("bad path length".into()))?,
-    ) as usize;
-    let data_len = usize::try_from(u64::from_le_bytes(
-        bytes[lengths_offset + 8..lengths_offset + 16]
-            .try_into()
-            .map_err(|_| RecoveryError::Corrupt("bad payload length".into()))?,
-    ))
-    .map_err(|_| RecoveryError::Corrupt("payload length overflow".into()))?;
-
-    let expected_total = header_len
-        .checked_add(key_len)
-        .and_then(|n| n.checked_add(path_len))
-        .and_then(|n| n.checked_add(data_len))
-        .and_then(|n| n.checked_add(TRAILER_LEN))
-        .ok_or_else(|| RecoveryError::Corrupt("record length overflow".into()))?;
-    if bytes.len() != expected_total {
-        return Err(RecoveryError::Corrupt(
-            "unexpected recovery record length".into(),
-        ));
-    }
-
-    let key_end = header_len + key_len;
-    let path_end = key_end + path_len;
-    let data_end = path_end + data_len;
-
-    let doc_key = std::str::from_utf8(&bytes[header_len..key_end])
-        .map_err(|_| RecoveryError::Corrupt("invalid UTF-8 in key".into()))?
-        .to_owned();
-    validate_recovery_key(&doc_key)?;
-    let target_path = std::str::from_utf8(&bytes[key_end..path_end])
-        .map_err(|_| RecoveryError::Corrupt("invalid UTF-8 in target path".into()))?
-        .to_owned();
-    let payload = bytes[path_end..data_end].to_vec();
-    let stored_hash: [u8; 32] = bytes[data_end..data_end + 32]
-        .try_into()
-        .map_err(|_| RecoveryError::Corrupt("bad checksum".into()))?;
-    if ContentHash::compute(&payload) != ContentHash::from_bytes(stored_hash) {
-        return Err(RecoveryError::Corrupt("payload checksum mismatch".into()));
-    }
-
-    Ok(RecoveryEntry {
-        doc_key,
-        target_path,
-        base_hash,
-        base_len,
-        bytes: payload,
-        created_at_ms,
-    })
-}
-
 fn resolve_save_target(path: &Path, policy: SymlinkPolicy) -> Result<PathBuf, SaveError> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => match policy {
@@ -533,41 +294,6 @@ fn create_temp_file(
     ))
 }
 
-fn create_private_temp_file(dir: &Path) -> io::Result<(PathBuf, File)> {
-    let pid = std::process::id();
-    for _ in 0..64 {
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!(".axon-rec-tmp-{pid}-{seq}"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&candidate) {
-            Ok(file) => return Ok((candidate, file)),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate unique recovery temporary file",
-    ))
-}
-
-#[cfg(unix)]
-fn set_private_dir_mode(dir: &Path) -> Result<(), RecoveryError> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(map_recovery_io)
-}
-
-#[cfg(not(unix))]
-fn set_private_dir_mode(_dir: &Path) -> Result<(), RecoveryError> {
-    Ok(())
-}
-
 #[cfg(unix)]
 fn sync_parent_dir(dir: &Path) {
     if let Ok(handle) = File::open(dir) {
@@ -606,13 +332,6 @@ fn map_save_io(err: io::Error) -> SaveError {
     match err.kind() {
         io::ErrorKind::PermissionDenied => SaveError::PermissionDenied(err.to_string()),
         _ => SaveError::Io(err.to_string()),
-    }
-}
-
-fn map_recovery_io(err: io::Error) -> RecoveryError {
-    match err.kind() {
-        io::ErrorKind::PermissionDenied => RecoveryError::PermissionDenied(err.to_string()),
-        _ => RecoveryError::Io(err.to_string()),
     }
 }
 
@@ -927,62 +646,5 @@ mod tests {
 
         journal.clear("main.rs-01").unwrap();
         assert_eq!(journal.load("main.rs-01").unwrap(), None);
-    }
-
-    #[test]
-    fn native_recovery_v1_legacy_decode_and_v2_bounds_checks() {
-        // Real AXONREC1 v1 serialized fixture (no base_len field).
-        let doc_key = "legacy-v1";
-        let target_path = "/repo/src/old.rs";
-        let payload = b"recovered v1 bytes";
-        let base_hash = ContentHash::compute(b"orig");
-        let payload_hash = ContentHash::compute(payload);
-        let mut v1 = Vec::new();
-        v1.extend_from_slice(JOURNAL_MAGIC);
-        v1.extend_from_slice(&123_456u64.to_le_bytes());
-        v1.push(1);
-        v1.extend_from_slice(base_hash.as_bytes());
-        v1.extend_from_slice(&(doc_key.len() as u32).to_le_bytes());
-        v1.extend_from_slice(&(target_path.len() as u32).to_le_bytes());
-        v1.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-        v1.extend_from_slice(doc_key.as_bytes());
-        v1.extend_from_slice(target_path.as_bytes());
-        v1.extend_from_slice(payload);
-        v1.extend_from_slice(payload_hash.as_bytes());
-
-        let decoded = decode_recovery_entry(&v1).unwrap();
-        assert_eq!(decoded.doc_key, doc_key);
-        assert_eq!(decoded.target_path, target_path);
-        assert_eq!(decoded.base_hash, Some(base_hash));
-        assert_eq!(decoded.base_len, None);
-        assert_eq!(decoded.bytes, payload);
-        assert_eq!(decoded.created_at_ms, 123_456);
-
-        // AXONREC2 bad base_len tag rejected.
-        let v2_entry = RecoveryEntry {
-            doc_key: "v2-check".into(),
-            target_path: "/repo/a.rs".into(),
-            base_hash: Some(base_hash),
-            base_len: Some(4),
-            bytes: b"new".to_vec(),
-            created_at_ms: 9,
-        };
-        let mut bad_tag = encode_recovery_entry(&v2_entry).unwrap();
-        bad_tag[49] = 2;
-        assert!(matches!(
-            decode_recovery_entry(&bad_tag),
-            Err(RecoveryError::Corrupt(_))
-        ));
-
-        // AXONREC2 truncated header / record length rejected.
-        let valid_v2 = encode_recovery_entry(&v2_entry).unwrap();
-        assert!(matches!(
-            decode_recovery_entry(&valid_v2[..70]),
-            Err(RecoveryError::Corrupt(_))
-        ));
-        assert!(matches!(
-            decode_recovery_entry(&valid_v2[..valid_v2.len() - 1]),
-            Err(RecoveryError::Corrupt(_))
-        ));
     }
 }
