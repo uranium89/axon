@@ -937,6 +937,145 @@ async fn actual_lost_ack_reconnect_keeps_draft_and_replays_identical_bytes() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn actual_authenticated_500_edits_with_five_lost_acks() {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    const EDITS: usize = 500;
+    const LOSS_COUNT: usize = 5;
+    let (fixture, ticket) = Fixture::authenticated(Duration::from_secs(10)).await;
+    let mut peer = fixture.peer().await;
+    send_ticket(&mut peer, ticket.as_bytes()).await;
+    drop(ticket);
+    let mut replica = Replica::new(OWNER);
+    read_snapshot(&mut replica, &mut peer, MIN_FRAME, 64).await;
+    let mut oracle = TEXT.to_owned();
+    let replacements = [
+        "中",
+        "🧪",
+        "",
+        "e\u{301}",
+        "\r\n",
+        "α",
+        "界",
+        "x\nY",
+        "🧑\u{200d}💻",
+    ];
+    let mut normal_us = Vec::with_capacity(EDITS - LOSS_COUNT);
+    let mut recovery_us = Vec::with_capacity(LOSS_COUNT);
+    let started = Instant::now();
+
+    for index in 0..EDITS {
+        assert_eq!(replica.confirmed().unwrap().text(), oracle);
+        assert_eq!(replica.confirmed().unwrap().revision(), index as u64);
+        let end = oracle.len() - "🦀".len();
+        let replacement = replacements[index % replacements.len()];
+        // String is the independent scalar/CRLF boundary oracle; the
+        // prefix and terminal emoji remain unchanged through every edit.
+        assert_ne!(&oracle[9..end], replacement);
+        oracle.replace_range(9..end, replacement);
+        replica.set_draft(oracle.clone()).unwrap();
+        let sent = replica.edit(9..end, replacement).unwrap();
+        let latency = Instant::now();
+        if index % 100 == 49 {
+            // Exactly five deliberately lost application ACKs, AFTER
+            // actual authority commit. This is not simulated IP loss.
+            fixture
+                .shared
+                .observed_exact_retry
+                .store(false, Ordering::Release);
+            fixture.shared.drop_ack_once.store(true, Ordering::Release);
+            peer.send(PeerMessage::Binary(sent.clone().into()))
+                .await
+                .unwrap();
+            assert_closed_without_data(&fixture, peer).await;
+            await_auth_slot(&fixture).await;
+            assert!(!fixture.shared.drop_ack_once.load(Ordering::Acquire));
+            assert_eq!(
+                fixture.shared.dropped_frame.lock().unwrap().as_deref(),
+                Some(sent.as_slice())
+            );
+            replica.disconnect();
+            assert_eq!(replica.confirmed().unwrap().revision(), index as u64);
+            assert_eq!(replica.draft(), oracle);
+
+            // Local typing during the disconnect must never replace the
+            // original serialized pending edit or be sent by its retry.
+            let later = format!("{oracle} local-only");
+            replica.set_draft(later.clone()).unwrap();
+            let fresh = fixture
+                .shared
+                .auth
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .issue(IO_DEADLINE, Duration::from_secs(10))
+                .unwrap();
+            peer = fixture.peer().await;
+            send_ticket(&mut peer, fresh.as_bytes()).await;
+            drop(fresh);
+            read_snapshot(&mut replica, &mut peer, MIN_FRAME, 64).await;
+            assert_eq!(replica.state(), ReplicaState::RetryAvailable);
+            assert_eq!(replica.confirmed().unwrap().revision(), (index + 1) as u64);
+            assert_eq!(replica.confirmed().unwrap().text(), oracle);
+            assert_eq!(replica.draft(), later);
+            let retry = replica.retry().unwrap();
+            assert_eq!(retry, sent);
+            replica.receive(&exchange(&mut peer, retry).await).unwrap();
+            assert!(fixture.shared.observed_exact_retry.load(Ordering::Acquire));
+            assert_eq!(replica.draft(), later);
+            assert!(replica.dirty());
+            // Explicitly discard this synthetic unsent suffix; subsequent
+            // generated edits continue from the independently tracked text.
+            replica.set_draft(oracle.clone()).unwrap();
+            recovery_us.push(latency.elapsed().as_micros());
+        } else {
+            replica.receive(&exchange(&mut peer, sent).await).unwrap();
+            normal_us.push(latency.elapsed().as_micros());
+        }
+        assert_eq!(replica.state(), ReplicaState::Ready);
+        assert_eq!(replica.confirmed().unwrap().revision(), (index + 1) as u64);
+        assert_eq!(replica.confirmed().unwrap().text(), oracle);
+        assert_eq!(replica.draft(), oracle);
+        assert!(!replica.dirty());
+    }
+    assert_eq!(normal_us.len(), EDITS - LOSS_COUNT);
+    assert_eq!(recovery_us.len(), LOSS_COUNT);
+    let elapsed = started.elapsed().as_millis();
+    close(&fixture, peer).await;
+    await_auth_slot(&fixture).await;
+    let fresh = fixture
+        .shared
+        .auth
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .issue(IO_DEADLINE, Duration::from_secs(10))
+        .unwrap();
+    let mut peer = fixture.peer().await;
+    send_ticket(&mut peer, fresh.as_bytes()).await;
+    let mut independent = Replica::new(OWNER);
+    read_snapshot(&mut independent, &mut peer, MIN_FRAME, 64).await;
+    assert_eq!(independent.confirmed().unwrap().revision(), EDITS as u64);
+    assert_eq!(independent.confirmed().unwrap().text(), oracle);
+    assert_eq!(independent.draft(), oracle);
+    assert!(!independent.dirty());
+    close(&fixture, peer).await;
+    fixture.shutdown().await;
+
+    normal_us.sort_unstable();
+    recovery_us.sort_unstable();
+    let percentile = |values: &[u128], pct: usize| values[(values.len() * pct).div_ceil(100) - 1];
+    println!("PASS: authenticated loopback {EDITS} edits, {LOSS_COUNT} dropped committed ACKs, identical retries, independent revision {EDITS}");
+    println!("PERF: native loopback unshaped application ACK samples={} p50_us={} p95_us={} p99_us={}; recovery samples={} min_us={} max_us={}; elapsed_ms={elapsed}",
+        normal_us.len(), percentile(&normal_us, 50), percentile(&normal_us, 95), percentile(&normal_us, 99),
+        recovery_us.len(), recovery_us[0], recovery_us[recovery_us.len() - 1]);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 #[ignore = "requires explicitly built WASM and installed sandboxed Chrome"]
 async fn actual_browser_authenticated_wasm_replica() {
     browser_case(false, false, false).await;

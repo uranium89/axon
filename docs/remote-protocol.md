@@ -576,3 +576,19 @@ then removes synthetic bidi/invisible/C1 characters, astral variation
 selector, quotes and backslashes, requires the preview to parse back to the
 exact raw text in both directions, and confirms independent final revision
 3 without altering the underlying UTF-8.
+
+## Native authenticated edit/replay stress
+
+The real native WebSocket fixture exercises 500 deterministic small
+insert/delete/replace transactions using a separate String oracle, including
+CRLF, combining scalars, supplementary-plane/ZWJ text and a stable suffix.
+Five committed application ACKs (every 100th starting at edit 50) are
+deliberately dropped. A fresh scoped ticket and verified snapshot precede
+each explicit byte-identical retry; further local-only typing stays dirty,
+then the synthetic suffix is explicitly discarded before the next oracle
+edit. Every raw result and revision is checked, and a newly authenticated
+independent replica must read revision 500 and exact final bytes. The test
+prints 495 normal application ACK samples (p50/p95/p99) and five recovery
+samples (min/max), and workload elapsed time, without logging text/tickets.
+It is an unshaped local loopback functional stress test, **not** a WAN,
+TLS, 1% IP packet-loss, or fixed reference-machine latency benchmark.
