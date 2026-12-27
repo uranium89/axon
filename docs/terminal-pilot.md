@@ -1,6 +1,6 @@
 # Axon private terminal pilot
 
-Use a disposable copy of an existing UTF-8 file in a real terminal. These unsigned native builds are for internal evaluation. Do not redistribute them. No admin access, installer or background service is needed.
+Use a disposable copy of an existing UTF-8 file in a real terminal. These unsigned native builds are for internal evaluation. Do not redistribute them. No admin access, installer or background service is needed. The LSP and recovery guides are included in the pilot ZIP. Other optional source links (such as agent-isolation.md) refer to the source checkout at the commit recorded in BUILD.json.
 
 ## Build and verify
 
@@ -62,13 +62,28 @@ Use `axon .` to open a bounded workspace picker, and
 `axon --new /existing/parent/new.txt` to start a new unsaved buffer.
 Ctrl+S creates it without clobbering an existing target. Direct terminal
 files accept up to 128 MiB; the picker refuses opening above 8 MiB and
-keeps the previous session. Files above the syntax limit use plain text;
-initial lines over 1 MiB are refused rather than truncated. Complete
-.gitignore semantics and upfront filtering are not yet accepted.
+keeps the previous session. The bounded picker probes each candidate's
+full contents for valid UTF-8/no NUL within its 8 MiB per-file and
+32 MiB aggregate validation budgets, excludes ineligible files before
+display, reports skipped/partial results and revalidates on selection.
+Unix uses scoped root-relative no-follow reads; Windows reparse/concurrent
+parent replacement limitations remain documented. Files above the syntax
+limit use plain text; initial lines over 1 MiB are refused rather than
+truncated. Complete .gitignore semantics are not yet accepted.
 
 ## Optional Rust support
 
 Leave AXON_LSP_BIN and AXON_LSP_ROOT unset for ordinary editing. For a trusted Rust project only, set both to absolute paths in the launching shell. The former must name a trusted server executable outside the latter, which must contain the file. F6 starts or stops it, F7 restarts, F12 jumps within the document and F2 opens completion. The child runs with your environment and privileges. See [LSP boundaries](lsp-client.md). Do not enable it on untrusted projects.
+
+## Optional offline agent
+
+For ordinary terminal pilots, leave agent mode disabled. The Linux-only
+offline preview requires an explicitly owner-selected profile, a trusted
+already-local isolated image and deliberate review; it neither discovers
+provider credentials nor contacts a model. New named JSON profiles use
+integer schema_version 1; unversioned v1 profiles remain accepted.
+See [offline profile and migration](agent-isolation.md). Unsupported or
+invalid versions refuse before editor/worker startup.
 
 ## Recovery and removal
 

@@ -2,7 +2,7 @@
 
 **Decision pending; not release-ready.** No public release or package
 distribution is authorized. This evidence review is based on main
-`58d46983431ec9cb0a8c159358eeddfacfac53e3` (2026-12-27, Rust 1.101.0).
+`81ebc0d097f58c7dd70c6daf243ac5ca5e0f85f5` (2026-12-27, Rust 1.101.0).
 The rows below aggregate earlier independently tested PR heads; they do
 not claim one complete acceptance run on the packaging candidate.
 
@@ -35,12 +35,12 @@ is claimed. A successful private ZIP smoke is not public release approval.
 | E02 | [#114](https://github.com/uranium89/axon/pull/114): session-local Unicode/CRLF clipboard, cut/paste, undo, read-only and file switches. Core/buffer Unicode tests also run. | No OS clipboard dependency or interoperability claim; human pilot. |
 | E03 | [#111](https://github.com/uranium89/axon/pull/111): literal/regex, bounded background work, strict capture preview, confirmation and one undo, actual Linux PTY. | Human pilot, regex bounds and unsupported matches documented. |
 | E04 | [#105](https://github.com/uranium89/axon/pull/105), [#107](https://github.com/uranium89/axon/pull/107): Linux opt-in checkpoint/crash/restart, conflict refusal, explicit reviewed copy and no-clobber export. Existing regular-file saves preserve edits on conflict. | Existing compare-then-rename can race an uncooperative external writer in its narrow documented interval; no guarantee of cross-process CAS. Windows/macOS journal UX and human workflows not established. |
-| E05 | [#109](https://github.com/uranium89/axon/pull/109), [#118](https://github.com/uranium89/axon/pull/118): contained/cancellable picker with traversal bounds, 8 MiB open cap and refusal retains session; binary and invalid UTF-8 refused on open. | [#121](https://github.com/uranium89/axon/issues/121): ignore rules and upfront binary/oversize exclusion; dependency approval pending. |
+| E05 | [#109](https://github.com/uranium89/axon/pull/109), [#125](https://github.com/uranium89/axon/pull/125): actual picker excludes oversized, invalid UTF-8, late NUL and symlink candidates upfront; bounded full-file/aggregate scan, skipped/partial status and revalidation. Unix scoped no-follow reads; prior session retained on refusal. | [#121](https://github.com/uranium89/axon/issues/121): complete .gitignore semantics pending dependency approval; human and Windows concurrent-parent-race gates remain. |
 | E06 | [#123](https://github.com/uranium89/axon/pull/123): actual default/modal typing, navigation, active remaps/help/palette, overlay focus, read-only, undo and reset on file switch. | Human keyboard-only pilot; not full Vim emulation. |
 | E07 | [#49](https://github.com/uranium89/axon/pull/49): Rust Tree-sitter highlighting and stale result discard, plain text fallback. | [#113](https://github.com/uranium89/axon/issues/113): TypeScript/TSX, JSON, YAML grammars and license/ABI/CI pending approval. |
 | E08 | [#50](https://github.com/uranium89/axon/pull/50): opt-in rust-analyzer actual same-file diagnostics/definition/completion/lifecycle work; [#116](https://github.com/uranium89/axon/pull/116): actual terminal Save / Save+quit wire tests against negotiated fake LSP with exact LF shadow. | Fresh full live analyzer workflow on the current candidate, cross-file/project behavior beyond documented scope, human pilot. No automatic startup. |
 | E09 | [#120](https://github.com/uranium89/axon/pull/120): actual Linux PTY normal, I/O error, panic unwind, partial mode entry and retry, permission/UTF-8/binary/missing errors before setup, actual resize/dirty/caret and save. | SIGKILL/panic-abort or an inaccessible device cannot guarantee immediate restore; interactive Windows/macOS smoke pending. |
-| E10 | [#118](https://github.com/uranium89/axon/pull/118), [#123](https://github.com/uranium89/axon/pull/123): exact 100 MiB release CLI UTF-8/CRLF, plain text, visible edit/undo, unchanged hash, restoration and explicit input limits. | Single-sample measurements below are not the cold native-SSD p95 gate; initially oversized lines refused, subsequently edited very long lines still a limit. |
+| E10 | [#118](https://github.com/uranium89/axon/pull/118), [#125](https://github.com/uranium89/axon/pull/125), [#131](https://github.com/uranium89/axon/pull/131): exact 100 MiB release CLI UTF-8/CRLF, plain text, visible edit/undo, unchanged hash, restoration, input limits, 30 fresh processes per fixture. | Repeated hosted measurements are not the cold native-SSD/fixed-hardware p95 gate; initially oversized lines refused, subsequently edited very long lines still a limit. |
 
 ## Performance evidence and gates
 
@@ -57,9 +57,26 @@ or controlled regression benchmark. The [earlier startup sample](benchmarks/m0-t
 had p95 217.446 ms above the 150 ms initial gate. The later
 [paired TUI measurement](benchmarks/startup-pair.md) uses a different warm/uncontrolled
 fixture and does not establish disk-cold or actual GPU shaping performance.
-Keep [#15](https://github.com/uranium89/axon/issues/15) open; record repeated
-startup/input/10 MiB RSS/100 MiB SSD samples on a fixed reference machine,
-including p50/p95/p99, exact candidate and conditions, before sign-off.
+The [repeated terminal benchmark #131](https://github.com/uranium89/axon/pull/131)
+used 30 fresh release processes per size (120 total) on a hosted AMD EPYC
+7763, four available CPUs, 36×120 terminal, uncontrolled filesystem cache.
+[Run 52092465994](https://github.com/uranium89/axon/actions/runs/52092465994)
+tested merge-ref tree equal to PR head
+`7635f218d121af09a8f23c05e1eb7080c13a615e`, and recorded raw samples,
+host and binary hash. Observed nearest-rank p95:
+
+| Fixture | First usable frame | Edit-to-visible | Undo-to-visible | Idle RSS | Peak through undo |
+|---|---:|---:|---:|---:|---:|
+| 0 MiB | 2.19 ms | 0.78 ms | 0.40 ms | 5124 KiB | 5300 KiB |
+| 1 MiB | 12.28 ms | 1.74 ms | 0.82 ms | 6424 KiB | 6528 KiB |
+| 10 MiB | 93.25 ms | 1.80 ms | 0.78 ms | 17060 KiB | 25616 KiB |
+| 100 MiB | 907.25 ms | 1.58 ms | 1.00 ms | 123244 KiB | 224020 KiB |
+
+These observed process/frame results are not the core-only edit budget,
+cold page-cache result, fixed reference machine, or actual GPU benchmark.
+Do not infer performance of unrelated candidates/platforms. Keep
+[#15](https://github.com/uranium89/axon/issues/15) open for matched hardware,
+cold SSD and real shaping/renderer validation.
 
 ## Human gates
 
