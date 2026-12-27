@@ -1,0 +1,35 @@
+name: Pinned OpenCode offline handshake
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/opencode-offline.yml'
+      - 'scripts/opencode_offline/**'
+      - 'crates/axon-agent/examples/opencode_offline_probe.rs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opencode-offline-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verified-offline-handshake:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate archive and isolation policy without downloads
+        run: python3 -B -m unittest discover -s scripts/opencode_offline -p 'test_*.py' -v
+      - name: Test and build trusted Axon ACP probe with pinned toolchain
+        run: |
+          cargo test -p axon-agent --example opencode_offline_probe --locked
+          cargo build -p axon-agent --example opencode_offline_probe --locked
+      - name: Verify exact official binary and run offline handshake
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/opencode_offline/run.py target/debug/examples/opencode_offline_probe

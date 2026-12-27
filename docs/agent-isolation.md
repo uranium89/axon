@@ -75,3 +75,68 @@ execution guard correctly rejects the Dot cloud (no container run was
 attempted there). Actual isolation and teardown evidence must come from
 the exact CI run; the tests cannot be marked passed based on local
 compilation or configuration checks alone.
+
+## Approved pinned OpenCode compatibility fixture (#76)
+
+The owner approved an **offline handshake only** on 2026-12-27. The exact
+[immutable v2.6.7 release](https://github.com/anomalyco/opencode/releases/tag/v2.6.7)
+lists `opencode-linux-x64.tar.gz` (124 MB) and signed release attestation
+in its [assets](https://github.com/anomalyco/opencode/releases/expanded_assets/v2.6.7).
+Pinned archive SHA-256:
+`528ca8f31e1260ac12e3a1898227637fec5254fd0286f0b56dbe740b8ba87217`.
+The [tagged source license](https://github.com/anomalyco/opencode/blob/v2.6.7/LICENSE)
+is MIT; this is a local test of a third-party release, not distribution
+clearance for its bundled components. No binary is committed or
+distributed by this repository.
+
+The separate workflow `.github/workflows/opencode-offline.yml` uses the
+disposable Ubuntu runner with the same isolation approach proved in #72,
+and no push-triggered downloads. The preinstalled official GitHub CLI
+must be >=2.93.0 (the
+[credential-header advisory](https://github.com/advisories/GHSA-8xvp-7hj6-mcj9)
+was patched there). A clean empty CLI config and scrubbed environment
+carry no user or provider tokens. The initial anonymous verification
+failed before downloading because gh requires authentication; the owner
+approved the workflow's short-lived contents-read token solely for
+release/asset verification. The host removes it from its process
+environment and passes it only to the two patched gh verification
+subprocesses, never curl, Docker, the Rust probe or the container.
+Verify the signed release first, then download the exact public asset
+over HTTPS with explicit size/time bounds, compare its pinned hash, and use
+[`gh release verify-asset`](https://cli.github.com/manual/gh_release_verify-asset)
+before extraction. Verification failure stops the test, including an
+authentication requirement; there is no unsigned fallback. This public
+supply-chain verification happens on the runner, before starting any
+network-isolated process.
+
+The archive reader bounds entry count/member/total expanded size,
+rejects traversal, absolute/duplicate paths, links and special entries,
+selects exactly one regular ELF named `opencode`, never uses unrestricted
+tar extraction or executes on the host. Other files are not executed or
+included. Preinstalled `readelf` inspects the x86-64 interpreter and
+explicit NEEDED transitive libraries without launching the target;
+the scratch image includes only selected existing system library bytes,
+original synthetic identity data and the verified executable. The
+container root/workspace are read-only, network mode none, numeric
+nonroot, no capabilities/new privileges, private namespaces, empty
+workspace, isolated scratch XDG/HOME, no host home/socket or auth, no
+port publishing. The OpenCode fixture has a separate bounded profile
+(1 GiB memory/swap, 128 PIDs, one CPU, 64 MiB noexec scratch, 256 fds,
+rotated local 1 MiB logs, zero core size). This larger profile is not a
+measured production resource recommendation. A version-only isolated
+process must report 2.6.7, then a separate container runs `opencode acp`.
+
+The host's own compiled Axon `StdioClient` drives Docker attach pipes,
+sends only initialize and session/new for the empty workspace; no
+authenticate, prompt, provider configuration or model call. It reports
+v1 initialization, session ID readiness or an explicit auth-required
+limit; unexpected responses fail. Raw messages and stderr are not
+printed. The probe closes its owned stdin after the handshake, keeps the
+borrowed stdout pipe live for a bounded 1 MiB discard-only drain, and
+checks the Docker attachment exit. The outer supervisor enforces 90s,
+kills the exact container if needed, checks stopped state and explicit
+container exit code, and removes only owned test resources. No image
+push, artifact upload, host installation, credential sharing or real
+workspace is involved. Production session/auth, permission UX, safe
+provider egress, actual approved prompt, process supervision on another
+host and distribution still require separate proof/authorization.
