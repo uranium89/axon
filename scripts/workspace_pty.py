@@ -32,7 +32,7 @@ def run(binary):
         with Terminal(binary,root,(empty,)) as t:
             t.until(lambda s,r:"Workspace is empty" in s,"empty directory picker")
             t.key(b"\x1b")
-            t.until(lambda s,r:"no document open" in s,"clean placeholder after cancel")
+            t.until(lambda s,r:"no document open" in s and "Open file (Enter open, Esc cancel)" not in s,"clean placeholder after cancel")
             t.key(b"Z\x13")
             t.until(lambda s,r:"No document open" in s,"placeholder cannot be saved")
             t.key(b"\x11");t.graceful()
