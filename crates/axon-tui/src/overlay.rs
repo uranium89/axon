@@ -19,9 +19,10 @@ use crate::search_ui::{
 };
 use crate::viewport::{
     expand_and_clip_line, sanitize_control_chars, DocumentSession, EditorAction,
+    MAX_PICKER_FILE_BYTES,
 };
 use axon_core::{CancelToken, Command, DocumentId, HistoryLimits, Revision, Selection, TextBuffer};
-use axon_platform::FileSystem;
+use axon_platform::{FileSystem, LoadError};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -610,7 +611,7 @@ impl OverlayController {
         match DocumentSession::open_from_fs(
             fs,
             &path_str,
-            None,
+            Some(MAX_PICKER_FILE_BYTES),
             HistoryLimits::default(),
             width,
             height,
@@ -621,6 +622,11 @@ impl OverlayController {
                 next.local_clipboard = std::mem::take(&mut session.local_clipboard);
                 *session = next;
                 self.session_epoch = self.session_epoch.wrapping_add(1);
+                self.close();
+            }
+            Err(axon_core::PersistenceError::Load(LoadError::TooLarge { .. })) => {
+                session.status_message =
+                    Some("Large file: open directly with axon PATH (picker limit 8 MiB)".into());
                 self.close();
             }
             Err(err) => {
