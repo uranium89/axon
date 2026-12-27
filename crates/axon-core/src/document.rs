@@ -112,6 +112,7 @@ pub enum EditError {
     InvalidRange(RangeError),
     OverlappingEdits,
     RevisionExhausted,
+    UndoUnavailable,
     NothingToUndo,
     NothingToRedo,
 }
@@ -270,6 +271,56 @@ impl Document {
             undo_group: group,
         };
         Ok(self.apply(tx)?.after_revision)
+    }
+
+    /// Stage an agent change on an isolated in-memory copy. The original
+    /// document and history remain untouched even if core edit/undo validation
+    /// fails. Only the editor may publish the staged document and map views.
+    pub(crate) fn stage_agent_edits(
+        &self,
+        expected: Revision,
+        edits: Vec<Edit>,
+    ) -> Result<(Self, ChangeSet), EditError> {
+        if self.revision != expected {
+            return Err(EditError::Stale);
+        }
+        // Reserve room for the next revision and an immediate undo.
+        if expected.get() >= u64::MAX - 1 {
+            return Err(EditError::RevisionExhausted);
+        }
+        let mut staged = self.clone();
+        let mut group = staged.next_undo_group();
+        // Raw transactions can supply group IDs. Never merge this separately
+        // reviewed patch into an existing agent group with a colliding ID.
+        if staged
+            .undo_stack
+            .last()
+            .is_some_and(|entry| entry.origin == Origin::Agent && entry.undo_group == group)
+        {
+            group = staged.next_undo_group();
+        }
+        let change = staged.apply(Transaction {
+            document: self.id,
+            expected_revision: expected,
+            edits,
+            origin: Origin::Agent,
+            undo_group: group,
+        })?;
+        if !staged
+            .undo_stack
+            .last()
+            .is_some_and(|entry| entry.origin == Origin::Agent && entry.undo_group == group)
+        {
+            return Err(EditError::UndoUnavailable);
+        }
+        // Verify the retained inverse actually restores exact bytes. The
+        // probe is discarded; published history retains the original revision.
+        let mut probe = staged.clone();
+        probe.undo().map_err(|_| EditError::UndoUnavailable)?;
+        if probe.buffer.rope() != self.buffer.rope() {
+            return Err(EditError::UndoUnavailable);
+        }
+        Ok((staged, change))
     }
 
     /// Validate and apply a revision-checked batch of non-overlapping edits atomically.
