@@ -1,9 +1,11 @@
 # ACP v1 mock lifecycle (#58, part of #18)
 
-`axon-agent` is a **headless, mock-only** client state machine. It returns
-JSON-RPC bytes and consumes complete mock peer messages. It does not start an
-agent, contact a provider, access a file, open a socket, authenticate a user,
-or apply changes. Nothing in this crate makes a real agent safe to run.
+The original `axon-agent` headless client state machine returns JSON-RPC
+bytes and consumes complete peer messages. It does not start an agent,
+contact a provider, access a file, open a socket, authenticate a user, or
+apply changes. The bounded caller-owned stdio framing is described below;
+actual external execution is still not integrated. Nothing in this crate
+alone makes a real agent safe to run.
 There is no model ID, credential storage, UI, provider cost, or new external
 dependency. Serde and serde_json already exist in the locked workspace.
 
@@ -270,3 +272,68 @@ undo budget on the later target (preserve every original), stale later
 user edit, unknown/invalid/duplicate raw core target, mixed manifests,
 changed paths/target/prompt, per-document and batch review ordering, and
 all batch limits. #18 remains open for the unimplemented gates.
+
+## Bounded newline stream adapter (#74)
+
+The ACP v1 [transport specification](https://agentclientprotocol.com/protocol/v1/transports)
+and [OpenCode ACP guide](https://opencode.ai/docs/cli/acp/) use
+newline-delimited UTF-8 JSON-RPC over stdio. `axon_agent::stdio` now
+accepts caller-owned `Read`/`Write` endpoints: `LineReader`,
+`LineWriter` and `StdioClient`. No executable is selected or launched.
+No provider is contacted. The existing Client remains the sole protocol
+state machine; the host must select and authorize a real isolated
+process separately.
+
+The reader uses a fixed 8 KiB prefetch buffer and amortized, capped
+payload growth rather than an unbounded line reader. One LF ends a
+single frame; the delimiter is removed, a preceding CR remains JSON
+whitespace and is counted. Exactly 1 MiB of payload fits; additional
+bytes are refused before allocating them. Empty, invalid UTF-8,
+unterminated EOF and I/O errors poison the line reader, without scanning
+for a later message or delivering a partial payload. The strict existing
+JSON decoder still validates the envelope and duplicate keys after
+framing. The writer validates UTF-8, nonempty size and no raw LF before
+writing; escaped newline text is supported. It writes all payload bytes
+and delimiter and flushes, treating any partial/zero write or flush
+failure as terminal, never retrying the frame.
+
+`StdioClient` owns a fresh Client and both endpoints. There is no
+application queue, no arbitrary transport send exposed, and one
+`receive_one` per call. Each direction has a lifetime cap of 8,192
+frames and 16 MiB including delimiters, even for ignored/foreign traffic
+or callback responses; the remaining byte budget narrows the read
+limit before buffering. Exhaustion seals the connection, even if a
+peer would next send EOF. Local input/state validation that has not
+generated a frame does not damage an otherwise usable connection.
+A successfully generated request followed by failed write cannot be
+retried on that connection. Stale/foreign responses are consumed and
+ignored, and the existing fixed callback denial is sent immediately.
+Malformed/fatal protocol errors preserve their terminal classification.
+EOF, fatal framing/traffic failure, explicit close and correlated
+timeout drop both owned endpoints and fence session/requests. Stale
+timeouts cannot affect current state; partial output is retained only
+as incomplete evidence on failure. No automatic reconnect, replay,
+authentication, filesystem permission, provider or command execution.
+
+These APIs are synchronous blocking worker primitives, not async UI
+calls. The process/worker supervisor must independently enforce real
+wall-clock deadlines, cancellation, bounded stderr, rate limits and
+child termination; borrowing this adapter cannot interrupt a blocked
+system call. Ownership of actual pipe ends (not borrowed/shared
+handles) is necessary for close to signal EOF. A transport shutdown is
+not a guarantee that an arbitrary subprocess exited. #72 tested a
+synthetic isolated process separately, not a real OpenCode runtime.
+No production launcher, real auth/session, real provider or user
+credential is included here.
+
+Native anonymous OS pipe tests use an in-process synthetic peer with
+fragmented UTF-8 writes through actual pipes; initialize/session,
+stale/foreign replies, streamed text, permission denial, cancellation
+acknowledgement and peer EOF are exercised. Other tests cover exact
+boundary/infinite oversized stream, empty/truncated/invalid UTF-8,
+read errors, short/zero/partial writes, flush errors, raw delimiter
+injection, fatal duplicate keys, frame/byte limits, stale deadlines and
+endpoint drop, and interrupted partial output. Native tests require no
+external process or network. The generic adapter compiles on WASM
+(the native pipe test is cfg-excluded there); compile does not prove
+a browser transport. No new dependency or Cargo.lock change.
