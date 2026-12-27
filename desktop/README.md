@@ -61,3 +61,12 @@ original document, view, selection and revision. Ctrl+Shift+V pastes the
 latest copied/cut in-memory recovery copy even if platform clipboard writes
 were unavailable. No image or path import and no background clipboard polling.
 The native Xvfb smoke exercises Unicode/CRLF copy, cut, paste, undo and fallback.
+
+Mouse selection uses the actual single shaped line and paint bounds, with a
+reversible map of escaped/tab-expanded display text onto raw UTF-8 offsets.
+Hits snap to valid grapheme boundaries and cannot edit a stale revision;
+click positions the caret, drag extends selection across visible rows, and
+Shift-click extends the existing anchor. The native smoke verifies CJK/emoji
+and CRLF selection without changing raw text. Drag auto-scroll, mixed-direction
+selection geometry, horizontal navigation, IME and hardware/HiDPI validation
+remain follow-up work.
