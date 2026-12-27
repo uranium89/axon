@@ -314,6 +314,18 @@ def probe(directory, supervisor, factory):
 
             baseline = factory_ids()
             factory_baseline = baseline
+            # Fixed diagnostic for the original synthetic image only; omit
+            # all environment values and raw metadata from CI output.
+            meta = json.loads(docker.run("image", "inspect", image))[0]
+            config = meta.get("Config")
+            print("Factory synthetic image shape:", {
+                "exact_id": meta.get("Id") == image,
+                "linux": meta.get("Os") == "linux",
+                "config_object": isinstance(config, dict),
+                "env_field": isinstance(config, dict) and "Env" in config,
+                "volumes_field": isinstance(config, dict) and "Volumes" in config,
+                "ports_field": isinstance(config, dict) and "ExposedPorts" in config,
+            }, flush=True)
             result = subprocess.run(factory_args(image, "normal"), env=env,
                                     capture_output=True, timeout=45, check=False)
             require(result.returncode == 0 and result.stdout.startswith(
