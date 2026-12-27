@@ -278,6 +278,7 @@ impl Grant {
             target: self.plan.target,
             prompt: self.plan.prompt,
             entries: self.plan.entries,
+            review_digest: self.plan.digest,
         })
     }
 }
@@ -288,9 +289,16 @@ pub struct ContextBundle {
     target: Target,
     prompt: String,
     entries: Vec<Entry>,
+    review_digest: ContentHash,
 }
 
 impl ContextBundle {
+    /// Identity of the complete ordered reviewed context manifest. This is
+    /// consistency metadata, not proof of authorization or a replay token.
+    pub fn review_digest(&self) -> ContentHash {
+        self.review_digest
+    }
+
     pub fn target(&self) -> &Target {
         &self.target
     }
