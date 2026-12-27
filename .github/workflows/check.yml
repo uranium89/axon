@@ -178,10 +178,12 @@ jobs:
           cargo test "${TARGET_ARGS[@]}" --locked
           cargo clippy "${TARGET_ARGS[@]}" --all-targets --locked -- -D warnings
 
-      - name: Actual terminal recovery, workspace, regex, clipboard and LSP PTY
+      - name: Actual terminal lifecycle, recovery, workspace, regex, clipboard and LSP PTY
         if: matrix.os == 'ubuntu-latest' && (needs.changes.outputs.mode == 'full' || contains(fromJSON(needs.changes.outputs.affected_crates_json), 'axon-cli'))
         run: |
           cargo build -p axon-cli --locked
+          cargo build -p axon-tui --example terminal_guard_probe --locked
+          python3 -B scripts/terminal_lifecycle_pty.py target/debug/axon-cli target/debug/examples/terminal_guard_probe
           python3 -B scripts/recovery_pty.py target/debug/axon-cli
           python3 -B scripts/workspace_pty.py target/debug/axon-cli
           python3 -B scripts/regex_pty.py target/debug/axon-cli
