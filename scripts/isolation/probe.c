@@ -118,6 +118,36 @@ int main(int argc, char **argv) {
         fflush(stdout);
         for (;;) pause();
     }
+
+    if (strcmp(argv[1], "supervisor-hang") == 0) {
+        char line[4096];
+        require(fgets(line, sizeof(line), stdin) != NULL
+                && strstr(line, "\"method\":\"initialize\"") != NULL,
+                "blocked worker initialize request");
+        pid_t child = fork();
+        require(child >= 0, "spawn synthetic descendant");
+        if (child == 0) for (;;) pause();
+        fputs("READY\n", stderr);
+        fflush(stderr);
+        /* No ACP reply: the actual Rust worker blocks on stdout. */
+        for (;;) pause();
+    }
+    if (strcmp(argv[1], "supervisor-normal") == 0) {
+        char line[4096];
+        require(fgets(line, sizeof(line), stdin) != NULL
+                && strstr(line, "\"method\":\"initialize\"") != NULL,
+                "initialize request");
+        puts("{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{},\"authMethods\":[]}}");
+        fflush(stdout);
+        require(fgets(line, sizeof(line), stdin) != NULL
+                && strstr(line, "\"method\":\"session/new\"") != NULL,
+                "session request");
+        puts("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"sessionId\":\"synthetic\"}}");
+        fflush(stdout);
+        require(fgets(line, sizeof(line), stdin) == NULL && feof(stdin),
+                "stdin closed after handshake");
+        return 0;
+    }
     require(strcmp(argv[1], "check") == 0, "known fixture mode");
 
     int fd = open("/workspace/input", O_RDONLY | O_CLOEXEC);
