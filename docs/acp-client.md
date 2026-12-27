@@ -1,0 +1,104 @@
+# ACP v1 mock lifecycle (#58, part of #18)
+
+`axon-agent` is a **headless, mock-only** client state machine. It returns
+JSON-RPC bytes and consumes complete mock peer messages. It does not start an
+agent, contact a provider, access a file, open a socket, authenticate a user,
+or apply changes. Nothing in this crate makes a real agent safe to run.
+There is no model ID, credential storage, UI, provider cost, or new external
+dependency. Serde and serde_json already exist in the locked workspace.
+
+## Lifecycle
+
+1. A fresh client sends `initialize` for ACP v1 with no optional client
+   capabilities; filesystem, terminals, elicitation and subagents are not
+   advertised. It requires the chosen v1 version and validates supported
+   capability types, retaining a bounded set of advertised protocol-driven
+   authentication method IDs only. Agent capabilities are metadata, not
+   automatically enabled features.
+2. `new_session` accepts an explicit virtual absolute POSIX fixture path
+   and an empty MCP list, not a real workspace binding. The mock peer returns
+   an opaque bounded session ID. If a corresponding reply reports the
+   authentication-required code `-32000`, expose that state. Explicit
+   `authenticate` can generate a request only for an advertised agent method;
+   it never collects credentials, launches arbitrary login commands or
+   automatically retries a previous request. A successful mock response
+   restores the previous session-ready or initialized state.
+3. In Ready, only an explicit caller-provided bounded text prompt is
+   supported. No file discovery, context extraction, image, resource,
+   shell, MCP configuration or session loading occurs. There is one
+   outstanding request, with monotonically increasing numeric IDs. Matching
+   session messages append only visible agent text to the output buffer.
+   Thoughts, tool arguments, tools, unfamiliar update variants and non-text
+   content are not recorded. Treat returned text as untrusted display
+   data; a renderer must escape terminal control sequences.
+4. `cancel` emits the standard session notification and waits for the
+   original prompt response. No operation is declared stopped until that
+   response; a raced normal completion remains a normal completion.
+   Permission callbacks are always answered with the cancelled outcome,
+   immediately, including during cancellation. A callback for another
+   session receives invalid-params; file/terminal or other requests receive
+   method-not-found. There is no pending approval or grant path.
+5. Consume a correlated terminal stop reason or sanitized numeric RPC
+   error. Duplicate/stale IDs and foreign session updates cannot change
+   the current output or complete a turn. The adapter must preserve
+   ordered delivery within the connection: v1 update notifications carry
+   a session ID but do not necessarily carry a prompt request ID. Do not
+   reassign old messages to a newly created connection.
+6. On disconnect, correlated deadline expiry, malformed response or
+   resource cap, mark failed, invalidate the session and retain partial
+   output as incomplete evidence only. A stale timer cannot cancel a
+   later request. Restart requires a fresh Client and explicit input;
+   the crate neither resends prompts nor starts/terminates processes.
+
+## Bounds and verification
+
+One complete object per message, no batch, duplicate keys or extra envelope
+members. Payload size ≤ 1 MiB, ID/method string ≤ 128 UTF-8 bytes, virtual path
+≤ 4 KiB, prompt ≤ 64 KiB, output ≤ 256 KiB, current turn callbacks/updates ≤
+4,096, advertised auth methods ≤ 16. The serde recursion guard remains enabled.
+Never include arbitrary error payloads, method descriptions or credential-like
+metadata in diagnostics; only fixed local fault categories and numeric RPC
+codes are retained. Serialized response IDs are echoed only to their peer.
+
+These caps bound protocol inputs and retained output, not exact memory or CPU.
+A future adapter must cap bytes **before** buffering, bound queues and writes,
+enforce deadlines and rate limits for all traffic, fence old connections,
+close transport on a failed state, and verify actual process termination.
+No automatic process-isolation or cancellation guarantee is implied.
+
+```sh
+cargo test -p axon-agent --locked
+cargo clippy -p axon-agent --all-targets --locked -- -D warnings
+cargo check -p axon-agent --target wasm32-unknown-unknown --locked
+```
+
+Mock tests use explicit JSON-RPC request/result transcripts, including
+negotiation, unknown/malformed messages, nested duplicate keys, every truncation
+of a UTF-8 message, caps, session/ID correlation, cancellation, negative
+permission callbacks, stale timeouts, authentication-required and all stop
+reasons. No real OpenCode connection or provider calls were made.
+
+## Sources and remaining work
+
+Reviewed against the official ACP v1
+[initialization](https://agentclientprotocol.com/protocol/v1/initialization),
+[session setup](https://agentclientprotocol.com/protocol/v1/session-setup),
+[authentication](https://agentclientprotocol.com/protocol/v1/authentication),
+and [prompt lifecycle](https://agentclientprotocol.com/protocol/v1/prompt-turn)
+specifications on 2026-12-27. [OpenCode's ACP guide](https://opencode.ai/docs/cli/acp/)
+describes the external `opencode acp` invocation and its existing provider
+authentication. This mock validates the shared v1 message shape, not a claim of
+live interoperability or support for every ACP capability. Use an explicitly
+approved pinned OpenCode build and evaluate the official ACP SDK for the
+production adapter rather than silently extending the mock into a custom full
+protocol implementation.
+
+M5.1 still needs real opt-in OpenCode compatibility, transport framing and
+authenticated session lifecycle tests without exposing credentials. M5.2 needs
+an approved, revision-tagged context manifest and real permission UI. M5.3
+needs an enforceable OS sandbox/process controls and reviewable revision-safe
+diff application; ACLs, worktrees and ACP permission callbacks alone do not
+enforce host isolation. M5.4 needs shared UI/command integration and remote
+adapter after M4. Keep those gates open and do not attach this mock to a real
+provider, process or user workspace until the safety boundary is approved and
+verified.
