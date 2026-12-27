@@ -139,6 +139,25 @@ pub fn save_to_fs(
     symlink_policy: SymlinkPolicy,
     durability: Durability,
 ) -> Result<SaveOutcome, PersistenceError> {
+    save_bytes_to_fs(
+        fs,
+        doc.text().into_bytes(),
+        doc.revision(),
+        state,
+        symlink_policy,
+        durability,
+    )
+}
+
+/// Save an immutable revision snapshot using the same optimistic storage check.
+pub(crate) fn save_bytes_to_fs(
+    fs: &mut dyn FileSystem,
+    bytes: Vec<u8>,
+    revision: Revision,
+    state: &mut SavedState,
+    symlink_policy: SymlinkPolicy,
+    durability: Durability,
+) -> Result<SaveOutcome, PersistenceError> {
     let expected = match state.base {
         BaseVersion::Known(ver) => ExpectedState::Unchanged {
             hash: ver.hash,
@@ -163,7 +182,6 @@ pub fn save_to_fs(
             }
         },
     };
-    let bytes = doc.text().into_bytes();
     let request = SaveRequest {
         path: state.path.clone(),
         bytes,
@@ -173,7 +191,7 @@ pub fn save_to_fs(
     };
     let outcome = fs.save(&request)?;
     state.base = BaseVersion::Known(outcome.version);
-    state.saved_revision = Some(doc.revision());
+    state.saved_revision = Some(revision);
     Ok(outcome)
 }
 
