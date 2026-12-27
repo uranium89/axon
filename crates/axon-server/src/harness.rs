@@ -80,6 +80,10 @@ struct Shared {
     idle: Duration,
     closed: Notify,
     auth: Option<Mutex<AuthState>>,
+    // Trusted test-only fault injection, never an HTTP or wire option.
+    drop_ack_once: std::sync::atomic::AtomicBool,
+    dropped_frame: Mutex<Option<Vec<u8>>>,
+    observed_exact_retry: std::sync::atomic::AtomicBool,
     #[cfg(target_os = "linux")]
     pending: std::sync::atomic::AtomicBool,
 }
@@ -269,6 +273,26 @@ async fn dispatch(
         let Some(reply) = handle_frame(shared, lease, bytes, grant) else {
             return;
         };
+        // Lose one ACK only AFTER Authority committed the actual edit.
+        if matches!(
+            axon_protocol::Reply::decode(&reply, MAX_FRAME).map(|r| r.body),
+            Ok(axon_protocol::Outcome::Ack { .. })
+        ) {
+            if shared
+                .drop_ack_once
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                *shared.dropped_frame.lock().unwrap() = Some(bytes.to_vec());
+                return;
+            }
+            // Bounded synthetic test evidence: independently compare the
+            // exact serialized original and replay delivered to Authority.
+            if shared.dropped_frame.lock().unwrap().as_deref() == Some(bytes) {
+                shared
+                    .observed_exact_retry
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
         if reply.len() > MAX_FRAME
             || !matches!(
                 timeout(IO_DEADLINE, socket.send(Message::Binary(reply.into()))).await,
@@ -321,6 +345,9 @@ impl Fixture {
             idle,
             closed: Notify::new(),
             auth: auth.map(Mutex::new),
+            drop_ack_once: std::sync::atomic::AtomicBool::new(false),
+            dropped_frame: Mutex::new(None),
+            observed_exact_retry: std::sync::atomic::AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             pending: std::sync::atomic::AtomicBool::new(false),
         });
@@ -854,10 +881,78 @@ async fn actual_preauth_slot_and_active_expiry() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn actual_lost_ack_reconnect_keeps_draft_and_replays_identical_bytes() {
+    let (fixture, ticket) = Fixture::authenticated(Duration::from_secs(10)).await;
+    fixture
+        .shared
+        .drop_ack_once
+        .store(true, std::sync::atomic::Ordering::Release);
+    let mut peer = fixture.peer().await;
+    send_ticket(&mut peer, ticket.as_bytes()).await;
+    let mut replica = Replica::new(OWNER);
+    read_snapshot(&mut replica, &mut peer, MIN_FRAME, 4).await;
+    let draft = "fixture\r\n中🦀";
+    replica.set_draft(draft.into()).unwrap();
+    let sent = replica.edit(9..12, "中").unwrap();
+    peer.send(PeerMessage::Binary(sent.clone().into()))
+        .await
+        .unwrap();
+    assert_closed_without_data(&fixture, peer).await;
+    assert!(!fixture
+        .shared
+        .drop_ack_once
+        .load(std::sync::atomic::Ordering::Acquire));
+    replica.disconnect();
+    assert!(replica.dirty());
+    assert_eq!(replica.confirmed().unwrap().revision(), 0);
+    assert_eq!(replica.draft(), draft);
+
+    let ticket = fixture
+        .shared
+        .auth
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .issue(IO_DEADLINE, Duration::from_secs(10))
+        .unwrap();
+    let mut peer = fixture.peer().await;
+    send_ticket(&mut peer, ticket.as_bytes()).await;
+    read_snapshot(&mut replica, &mut peer, MIN_FRAME, 4).await;
+    assert_eq!(replica.state(), ReplicaState::RetryAvailable);
+    assert_eq!(replica.confirmed().unwrap().revision(), 1);
+    assert_eq!(replica.draft(), draft);
+    assert_eq!(replica.retry().unwrap(), sent);
+    replica.receive(&exchange(&mut peer, sent).await).unwrap();
+    assert_eq!(replica.confirmed().unwrap().revision(), 1);
+    assert_eq!(replica.confirmed().unwrap().text(), draft);
+    assert!(!replica.dirty());
+    assert!(fixture
+        .shared
+        .observed_exact_retry
+        .load(std::sync::atomic::Ordering::Acquire));
+    close(&fixture, peer).await;
+    fixture.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 #[ignore = "requires explicitly built WASM and installed sandboxed Chrome"]
 async fn actual_browser_authenticated_wasm_replica() {
+    browser_case(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires explicitly built WASM and installed sandboxed Chrome"]
+async fn actual_browser_reconnect_lost_ack() {
+    browser_case(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn browser_case(reconnect: bool) {
     use std::{
-        io::Write,
+        io::{BufRead, BufReader, Read, Write},
         path::Path,
         process::{Command, Stdio},
         time::Instant,
@@ -879,26 +974,70 @@ async fn actual_browser_authenticated_wasm_replica() {
         Some(Arc::new(wasm)),
     )
     .await;
+    fixture
+        .shared
+        .drop_ack_once
+        .store(reconnect, std::sync::atomic::Ordering::Release);
     let address = fixture.address;
-    let result = tokio::task::spawn_blocking(move || {
+    // The trusted test runner may request another explicitly issued ticket
+    // only by a fixed stdout marker. Actual ticket travels ONLY by stdin.
+    let (marked, ready) = tokio::sync::oneshot::channel::<()>();
+    let (handoff, fresh) = std::sync::mpsc::sync_channel::<Ticket>(1);
+    let runner = tokio::task::spawn_blocking(move || {
         let mut child = Command::new("node")
             .arg("crates/axon-web/remote-browser.mjs")
             .arg(format!("http://{address}"))
+            .arg(if reconnect { "reconnect" } else { "normal" })
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("preinstalled Node");
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(ticket.as_bytes())
-            .unwrap();
+        let mut stdin = child.stdin.take();
+        let writer = stdin.as_mut().unwrap();
+        writer.write_all(ticket.as_bytes()).unwrap();
+        writer.write_all(b"\n").unwrap();
         drop(ticket);
+        if !reconnect {
+            stdin = None;
+        }
+        let stdout = child.stdout.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout.take(1025));
+            let mut output = String::new();
+            let mut marked = Some(marked);
+            loop {
+                let start = output.len();
+                if reader.read_line(&mut output).unwrap() == 0 {
+                    break;
+                }
+                if output[start..].trim_end() == "AXON_NEEDS_FRESH_TICKET" {
+                    if let Some(tx) = marked.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                if output.len() > 1024 {
+                    break;
+                }
+            }
+            output
+        });
         let deadline = Instant::now() + Duration::from_secs(50);
         loop {
+            if let Some(writer) = stdin.as_mut() {
+                match fresh.try_recv() {
+                    Ok(ticket) => {
+                        let _ = writer
+                            .write_all(ticket.as_bytes())
+                            .and_then(|()| writer.write_all(b"\n"));
+                        // The trusted runner must still prove receipt/result.
+                        stdin = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => stdin = None,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => (),
+                }
+            }
             if child.try_wait().unwrap().is_some() {
                 break;
             }
@@ -910,26 +1049,63 @@ async fn actual_browser_authenticated_wasm_replica() {
             std::thread::sleep(Duration::from_millis(20));
         }
         let result = child.wait_with_output().unwrap();
-        // Only the trusted runner's fixed outcome/stage; never peer traffic.
-        assert!(result.stdout.len() < 1024 && result.stderr.len() < 1024);
-        result
-    })
-    .await
-    .unwrap();
+        let output = reader.join().unwrap();
+        assert!(output.len() < 1024 && result.stderr.len() < 1024);
+        (result, output)
+    });
+    let marked = if reconnect {
+        let marked = matches!(timeout(Duration::from_secs(25), ready).await, Ok(Ok(())));
+        if marked {
+            // Actual first connection closed after the committed ACK drop.
+            fixture.wait_closed().await;
+            assert!(!fixture
+                .shared
+                .drop_ack_once
+                .load(std::sync::atomic::Ordering::Acquire));
+            let ticket = fixture
+                .shared
+                .auth
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .issue(Duration::from_secs(30), Duration::from_secs(90))
+                .unwrap();
+            handoff.send(ticket).unwrap();
+        }
+        marked
+    } else {
+        true
+    };
+    drop(handoff);
+    let (result, output) = runner.await.unwrap();
     assert!(
-        result.status.success(),
+        result.status.success() && marked,
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert!(result.stdout.starts_with(
-        b"PASS: Chrome WebSocket auth/replay denial, WASM snapshot and keyboard edit"
-    ));
-    println!("{}", String::from_utf8_lossy(&result.stdout).trim());
+    if reconnect {
+        assert!(output.contains(
+            "PASS: Chrome lost ACK, fresh ticket, retained draft and explicit keyboard retry"
+        ));
+        assert!(fixture
+            .shared
+            .observed_exact_retry
+            .load(std::sync::atomic::Ordering::Acquire));
+        println!("PASS: actual Authority received byte-identical retained edit frame");
+    } else {
+        assert!(output.starts_with(
+            "PASS: Chrome WebSocket auth/replay denial, WASM snapshot and keyboard edit"
+        ));
+    }
+    // Fixed control marker is not a credential; log only PASS outcome.
+    for line in output.lines().filter(|line| line.starts_with("PASS:")) {
+        println!("{line}");
+    }
     fixture.wait_closed().await;
     await_auth_slot(&fixture).await;
-
-    // New explicit local ticket, independent native replica reads authoritative
-    // state after the browser ACK. Browser DOM alone isn't evidence of commit.
+    // Independent trusted native replica re-reads actual authority bytes, not
+    // merely browser DOM. Lost-ACK retry must NOT produce revision 2.
     let ticket = fixture
         .shared
         .auth
