@@ -2,10 +2,14 @@
 //! restore metadata. It is integrity checking, not authentication against the
 //! journal owner. Unix I/O is relative to a pinned owner-only directory.
 use super::TEMP_COUNTER;
+#[cfg(target_os = "linux")]
+mod copy;
 use crate::{
     validate_path, validate_recovery_key, ContentHash, RecoveryEntry, RecoveryError,
     RecoveryJournal,
 };
+#[cfg(target_os = "linux")]
+pub use copy::{RecoveryCopy, RecoveryCopyError};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},

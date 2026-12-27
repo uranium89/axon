@@ -26,6 +26,8 @@ mod journal;
 #[cfg(test)]
 use crate::{RecoveryEntry, RecoveryError, RecoveryJournal};
 pub use journal::{LegacyPayload, NativeRecoveryJournal, MAX_RECOVERY_BYTES};
+#[cfg(target_os = "linux")]
+pub use journal::{RecoveryCopy, RecoveryCopyError};
 
 /// Native system clock returning milliseconds since the Unix epoch.
 #[derive(Debug, Default, Clone, Copy)]

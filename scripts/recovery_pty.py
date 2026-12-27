@@ -128,6 +128,80 @@ def run(binary):
             require(not list(directory.glob("*.axonrec")),"verified save/discard cleared journal")
             require(source.read_bytes()==(b"external\r\n" if conflict else edited),"final exact source")
             print("PASS: actual crash/restart/refusal/restore/" + ("conflict/discard" if conflict else "save/clear"),flush=True)
+        # A dirty conflict can now leave normally without clearing its exact
+        # checkpoint, then export to a separately selected new path.
+        source.write_bytes(original)
+        with Terminal(binary,root,args) as t:
+            t.until(lambda s,r:"Recovery on" in s,"opt-in editor for keep")
+            t.key(b"\x1b[FX")
+            t.until(lambda s,r:"Recovery checkpoint" in s and "verified" in s,"verified before keep")
+            checkpoint=record(directory,source,edited)
+            source.write_bytes(b"external keep\r\n")
+            t.key(b"\x13")
+            t.until(lambda s,r:"Save conflict: file changed on disk" in s,"conflict before keep")
+            t.key(b"\x1b[15~") # F5 review
+            t.until(lambda s,r:"F4 keep checkpoint" in s,"independent keep review")
+            t.key(b"\x1b")
+            t.until(lambda s,r:"F4 keep checkpoint" not in s,"cancel keep review")
+            t.key(b"\x1b[15~")
+            t.until(lambda s,r:"F4 keep checkpoint" in s,"keep review again")
+            t.key(b"\x1bOS") # distinct F4 confirm
+            t.graceful()
+        require(record(directory,source,edited)==checkpoint and source.read_bytes()==b"external keep\r\n","keep quit retains both versions")
+        key="doc-"+hashlib.sha256(str(source.resolve()).encode()).hexdigest()
+        listed=subprocess.check_output([str(binary),"--recovery-list",str(directory)],text=True)
+        require(listed.strip()==key,"explicit list")
+        dest=root/"copy.txt"
+        copy=("--recovery-copy",directory,key,dest)
+        with Terminal(binary,root,copy) as t:
+            t.until(lambda s,r:"Type EXPORT" in r and hashlib.sha256(edited).hexdigest() in r,"copy review exact payload hash")
+            t.key(b"\r")
+            t.until(lambda s,r:"Export cancelled" in r,"cancel copy")
+            t.graceful()
+        require(not dest.exists() and record(directory,source,edited)==checkpoint,"copy refusal untouched")
+        # Race a new destination into existence after review; final link must
+        # refuse it without altering even a single byte.
+        with Terminal(binary,root,copy) as t:
+            t.until(lambda s,r:"Type EXPORT" in r,"race copy review")
+            dest.write_bytes(b"existing")
+            t.key(b"EXPORT\r")
+            t.until(lambda s,r:"DestinationExists" in r,"atomic no-clobber race")
+            t.graceful(1)
+        require(dest.read_bytes()==b"existing","existing copy preserved")
+        dest.unlink()
+        dest.symlink_to(root/"missing")
+        with Terminal(binary,root,copy) as t:
+            t.until(lambda s,r:"DestinationExists" in r,"dangling symlink refusal")
+            t.graceful(1)
+        require(dest.is_symlink() and not (root/"missing").exists(),"symlink untouched")
+        dest.unlink()
+        source.unlink()
+        with Terminal(binary,root,("--recovery-copy",directory,key,source)) as t:
+            t.until(lambda s,r:"InvalidDestination" in r,"missing original still not an export destination")
+            t.graceful(1)
+        with Terminal(binary,root,copy) as t:
+            t.until(lambda s,r:"Type EXPORT" in r,"deleted source copy review")
+            t.key(b"EXPORT\r")
+            t.until(lambda s,r:"Copy published" in r,"copy published")
+            t.graceful()
+        require(dest.read_bytes()==edited and not source.exists() and record(directory,source,edited)==checkpoint,"deleted-source export exact; journal retained")
+        # Use a synthetic V2 record: legacy payload hash but untrusted metadata.
+        journal=next(directory.glob("*.axonrec"))
+        legacy=b"AXONREC2"+checkpoint[8:-32]+hashlib.sha256(edited).digest()
+        journal.write_bytes(legacy)
+        old_dest=root/"legacy.txt"
+        with Terminal(binary,root,("--recovery-copy",directory,key,old_dest)) as t:
+            t.until(lambda s,r:"InvalidRecord" in r,"ordinary copy refuses legacy")
+            t.graceful(1)
+        with Terminal(binary,root,("--legacy-recovery-copy",directory,key,old_dest)) as t:
+            t.until(lambda s,r:"Type EXPORT" in r and "Legacy payload-only" in r and "Recorded original" not in r,"explicit legacy review")
+            t.key(b"EXPORT\r")
+            t.until(lambda s,r:"Copy published" in r,"legacy copy")
+            t.graceful()
+        require(old_dest.read_bytes()==edited and journal.read_bytes()==legacy and not source.exists(),"legacy payload copied unchanged, no original restore")
+        journal.unlink() # synthetic test's own file only
+        source.write_bytes(original)
+        print("PASS: conflicting keep/quit, explicit copy, race/symlink no-clobber, deleted source and legacy salvage",flush=True)
         with Terminal(binary,root,(source,)) as t:
             t.until(lambda s,r:"fixture.txt" in s,"default editor")
             require("Recovery on" not in t.screen.text(),"default recovery disabled")

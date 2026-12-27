@@ -786,6 +786,14 @@ fn run_loop(
             let ev = event::read()?;
             #[cfg(target_os = "linux")]
             {
+                if let Some(controller) = recovery.as_deref_mut() {
+                    let normal = !overlays.is_active()
+                        && !lsp_completion_open
+                        && session.ui_mode == UiMode::Normal;
+                    if controller.handle_keep_quit(&ev, session, normal) {
+                        continue;
+                    }
+                }
                 if agent.active() {
                     agent.handle(
                         &ev,

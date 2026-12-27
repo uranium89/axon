@@ -39,6 +39,8 @@ pub(crate) struct RecoveryController {
     changed: Instant,
     pending: bool,
     error: Option<String>,
+    keep_review: Option<Revision>,
+    keep_exit: bool,
 }
 impl RecoveryController {
     pub(crate) fn new(
@@ -108,6 +110,8 @@ impl RecoveryController {
             changed: Instant::now(),
             pending: false,
             error: None,
+            keep_review: None,
+            keep_exit: false,
         })
     }
     fn report(&mut self, r: ResultMessage) {
@@ -175,7 +179,73 @@ impl RecoveryController {
             });
         }
     }
+    fn eligible(&self, session: &DocumentSession) -> Option<Revision> {
+        if self.error.is_some()
+            || self.pending
+            || !self.present
+            || self.path != session.saved.path
+            || !session.is_dirty()
+            || session.viewport.width < 70
+            || session.viewport.height < 3
+        {
+            return None;
+        }
+        let rev = session.editor.document(session.document).ok()?.revision();
+        (self.ack == Some(rev)).then_some(rev)
+    }
+    /// Distinct F5 review/F4 confirm. While armed, only confirmation or Escape
+    /// is accepted; resize invalidates review and is handled by normal loop.
+    pub(crate) fn handle_keep_quit(
+        &mut self,
+        ev: &crossterm::event::Event,
+        session: &mut DocumentSession,
+        normal: bool,
+    ) -> bool {
+        use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+        if matches!(ev, Event::Resize(..)) {
+            self.keep_review = None;
+            return false;
+        }
+        if let Some(reviewed) = self.keep_review {
+            if let Event::Key(key) = ev {
+                if key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::NONE {
+                    match key.code {
+                        KeyCode::Esc => self.keep_review = None,
+                        KeyCode::F(4) => {
+                            self.keep_review = None;
+                            if self.eligible(session) == Some(reviewed) {
+                                self.keep_exit = true;
+                                session.viewport.should_quit = true;
+                            } else {
+                                session.status_message =
+                                    Some("Recovery changed; keep and quit refused".into());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return true;
+        }
+        if normal
+            && matches!(ev,Event::Key(key) if key.kind==KeyEventKind::Press && key.modifiers==KeyModifiers::NONE && key.code==KeyCode::F(5))
+        {
+            self.keep_review = self.eligible(session);
+            if self.keep_review.is_none() {
+                session.status_message =
+                    Some("Wait for latest verified dirty checkpoint and resize before F5".into());
+            }
+            return true;
+        }
+        false
+    }
     pub(crate) fn badge(&self) -> String {
+        if let Some(rev) = self.keep_review {
+            return format!(
+                "F4 keep checkpoint r{} & quit (no save) | Esc cancel",
+                rev.get()
+            );
+        }
         if self.error.is_some() {
             return "Recovery ERROR (checkpoint retained)".into();
         }
@@ -189,7 +259,7 @@ impl RecoveryController {
             {
                 return format!("Recovery pending (r{})", rev.get());
             }
-            return format!("Recovery checkpoint r{} verified", rev.get());
+            return format!("Recovery checkpoint r{} verified | F5 keep+quit", rev.get());
         }
         if self.observed.is_some_and(|(_, dirty)| dirty) {
             return "Recovery pending".into();
@@ -212,7 +282,7 @@ impl RecoveryController {
     /// allowed to clear (clean save or explicit dirty discard); errors retain.
     pub(crate) fn finish(&mut self, graceful: bool) -> io::Result<()> {
         self.wait_pending();
-        if graceful && self.present && self.error.is_none() {
+        if graceful && !self.keep_exit && self.present && self.error.is_none() {
             self.send(Work::Clear);
             self.wait_pending();
         }
@@ -286,6 +356,16 @@ mod tests {
             "A界\r\n".as_bytes()
         );
         assert!(worker.badge().contains("verified"));
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        assert!(worker.handle_keep_quit(&key(KeyCode::F(5)), &mut session, true));
+        assert!(worker.badge().contains("F4 keep"));
+        assert!(!worker.handle_keep_quit(&Event::Resize(30, 8), &mut session, true));
+        assert!(!worker.handle_keep_quit(&key(KeyCode::F(4)), &mut session, true));
+        assert!(!session.viewport.should_quit);
+        assert!(worker.handle_keep_quit(&key(KeyCode::F(5)), &mut session, true));
+        assert!(worker.handle_keep_quit(&key(KeyCode::Esc), &mut session, true));
+        assert!(!session.viewport.should_quit);
         session
             .editor
             .dispatch(session.view, Command::Insert("B".into()))

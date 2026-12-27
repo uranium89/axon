@@ -218,6 +218,6 @@ Enter cancels; typing RESTORE independently opens unsaved text. Ctrl+S is
 still a normal conflict-checked save. The existing dirty-quit prompt remains
 the only discard action. File switching is explicitly disabled in this
 preview. A checkpoint is not a save; edits after the last verified revision
-can be lost in a crash. An externally deleted or renamed source needs a
-separate recovery-copy workflow; the checkpoint is retained, never silently
-opened at another path. See [journal documentation](recovery-journal.md).
+can be lost in a crash. An externally deleted or renamed source is not silently opened at another
+path; use the separately reviewed recovery-copy workflow. F5 then F4 keeps
+a verified dirty checkpoint and quits without saving or clearing; Esc cancels. See [journal documentation](recovery-journal.md).
