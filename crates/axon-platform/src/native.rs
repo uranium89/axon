@@ -3,8 +3,8 @@
 //! Conflict checks compare SHA-256 content hash and byte length before creating
 //! the temporary file and again immediately before rename. Because standard
 //! Rust does not expose cross-platform `O_NOFOLLOW` + atomic compare-and-swap
-//! rename, a concurrent external writer could still race inside that final
-//! window; tests cover conflict detection, symlink rejection, permission
+//! rename for existing files, a concurrent external writer could still race inside that final
+//! window. New files use atomic no-clobber hard-link publication; tests cover conflict detection, symlink rejection, permission
 //! preservation, and failed temp-write/rename cleanup.
 
 use std::fs::{self, File, OpenOptions};
@@ -66,8 +66,8 @@ impl FileSystem for NativeFileSystem {
         let p = Path::new(path);
         match fs::metadata(p) {
             Ok(meta) => {
-                if meta.is_dir() {
-                    return Err(FsError::Io("path is a directory".into()));
+                if !meta.is_file() {
+                    return Err(FsError::Io("path must be a regular file".into()));
                 }
                 let (hash, len) = hash_file(p).map_err(map_fs_io)?;
                 Ok(Some(FileVersion {
@@ -88,6 +88,9 @@ impl FileSystem for NativeFileSystem {
         let meta = fs::metadata(p).map_err(map_load_io)?;
         if meta.is_dir() {
             return Err(LoadError::IsDirectory);
+        }
+        if !meta.is_file() {
+            return Err(LoadError::Io("path must be a regular file".into()));
         }
         let meta_len = meta.len();
         if let Some(limit) = max_bytes {
@@ -173,9 +176,18 @@ impl FileSystem for NativeFileSystem {
             return Err(SaveError::RenameFailed(msg));
         }
 
-        fs::rename(&temp_path, &target_path)
-            .map_err(|err| SaveError::RenameFailed(err.to_string()))?;
-        guard.defuse();
+        if request.expected == ExpectedState::Missing {
+            // A second stat cannot make rename no-clobber. Publish the synced
+            // same-directory regular inode by atomic hard-link creation; any
+            // concurrent entry (including a dangling symlink) wins, unchanged.
+            // Unsupported filesystems fail closed; do not fall back to rename.
+            publish_new(&temp_path, &target_path)?;
+            drop(guard); // remove our temporary name, not the new target
+        } else {
+            fs::rename(&temp_path, &target_path)
+                .map_err(|err| SaveError::RenameFailed(err.to_string()))?;
+            guard.defuse();
+        }
 
         if request.durability == Durability::SyncFileAndDir {
             sync_parent_dir(parent);
@@ -193,6 +205,16 @@ impl FileSystem for NativeFileSystem {
             bytes_written: version.len,
         })
     }
+}
+
+fn publish_new(temp: &Path, target: &Path) -> Result<(), SaveError> {
+    fs::hard_link(temp, target).map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            SaveError::RenameFailed("target appeared; new file not overwritten".into())
+        } else {
+            SaveError::RenameFailed(format!("atomic no-clobber creation unavailable: {err}"))
+        }
+    })
 }
 
 fn resolve_save_target(path: &Path, policy: SymlinkPolicy) -> Result<PathBuf, SaveError> {
@@ -225,6 +247,11 @@ fn inspect_target_and_check(
             }
             if meta.is_dir() {
                 return Err(SaveError::IsDirectory);
+            }
+            if !meta.is_file() {
+                return Err(SaveError::InvalidPath(
+                    "target must be a regular file".into(),
+                ));
             }
             let (hash, len) = hash_file(target_path).map_err(map_save_io)?;
             let actual = FileVersion {
@@ -395,6 +422,33 @@ mod tests {
                 .to_str()
                 .is_some_and(|n| n.starts_with(".axon-tmp-"))
         })
+    }
+
+    #[test]
+    fn atomic_new_publication_refuses_concurrent_entry_even_after_precheck() {
+        let dir = TempDir::new("no-clobber");
+        let target = dir.join("new.txt");
+        let temp = dir.join("synced-temp");
+        fs::write(&temp, b"draft").unwrap();
+        inspect_target_and_check(&target, ExpectedState::Missing).unwrap();
+        fs::write(&target, b"external").unwrap();
+        assert!(publish_new(&temp, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"external");
+        assert_eq!(fs::read(&temp).unwrap(), b"draft");
+        fs::remove_file(&target).unwrap();
+        publish_new(&temp, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"draft");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dangling = dir.join("dangling");
+            symlink(dir.join("missing"), &dangling).unwrap();
+            assert!(publish_new(&temp, &dangling).is_err());
+            assert!(fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
     }
 
     #[test]
