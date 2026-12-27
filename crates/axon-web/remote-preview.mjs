@@ -6,6 +6,7 @@ const status = message => { $("status").textContent = message; };
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", {fatal:true, ignoreBOM:true});
 const maxFrame = 1 << 20, maxDoc = 20 * maxFrame;
+let ownerMode = false;
 let wasm, socket = null, started = false, binding = null, offered = "";
 function put(bytes) {
   if (bytes.byteLength > maxFrame) throw Error("Input exceeds frame bound");
@@ -23,6 +24,7 @@ function call(op, a=0, b=0, bytes=null) {
 function updateActions() {
   const state = wasm?.axon_remote_state() ?? 0, dirty = !!wasm?.axon_remote_dirty();
   const open = socket?.readyState === WebSocket.OPEN;
+  $("disconnect").disabled = socket === null;
   $("apply").disabled = state !== 3 || dirty || !open;
   $("retry").disabled = state !== 5 || !open;
   $("keep").disabled = state !== 6 || !open;
@@ -71,7 +73,7 @@ function open(ticket) {
     try {
       current.send(ticket); ticket = "";
       // Hello is ordered after the ticket; the Replica is never reinitialized.
-      current.send(call(1,4096,4));
+      current.send(ownerMode ? call(1,maxFrame,65536) : call(1,4096,4));
       status("Verifying authorization and snapshot");
     } catch { ticket = ""; disconnected(current, "Disconnected or refused · local draft retained"); }
   };
@@ -117,6 +119,7 @@ window.axonOfferReconnect = (ticket, identity) => {
   return true;
 };
 window.axonClose = () => socket?.close();
+$("disconnect").addEventListener("click", () => socket?.close());
 $("reconnect").addEventListener("click", () => {
   if ($("reconnect").disabled) return;
   const ticket = offered; offered = "";
@@ -165,8 +168,17 @@ $("edit").addEventListener("submit", event => {
     status("Invalid byte range · nothing sent"); return;
   }
   try {
-    const frame = call(6, Number($("start").value), Number($("end").value),
-                       encoder.encode($("replacement").value));
+    const rawStart = $("start").value, rawEnd = $("end").value;
+    if (![rawStart,rawEnd].every(x => /^(0|[1-9][0-9]*)$/.test(x))) throw Error("Invalid byte range");
+    const start = Number(rawStart), end = Number(rawEnd);
+    const replacement = encoder.encode($("replacement").value);
+    const confirmedSize = call(4).byteLength;
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || end > confirmedSize)
+      throw Error("Invalid byte range");
+    if (ownerMode && confirmedSize - (end-start) + replacement.byteLength > 128 * 1024) {
+      status("Preview limit 128 KiB · nothing sent"); return;
+    }
+    const frame = call(6, start, end, replacement);
     view(); transmit(frame);
   } catch {
     if (wasm.axon_remote_state() === 4) {
@@ -176,4 +188,17 @@ $("edit").addEventListener("submit", event => {
       status(wasm.axon_remote_dirty() ? "Edit unconfirmed · local draft retained" : "Invalid range · nothing sent");
     }
   }
+});
+
+// Owner-launched synthetic preview uses the server-chosen page binding.
+// No token is submitted to HTTP, stored, or copied to a URL.
+$("authorization").addEventListener("submit", async event => {
+  event.preventDefault();
+  const ticket = $("ticket").value;
+  $("ticket").value = "";
+  const owner = {session:document.querySelector("main").dataset.session,client:"3",doc:"7"};
+  if (!/^[0-9a-f]{64}$/.test(ticket)) { status("Enter a fresh local ticket"); return; }
+  ownerMode = true;
+  if (!started) await window.axonConnect(ticket, owner);
+  else if (!window.axonOfferReconnect(ticket, owner)) status("Fresh ticket refused · disconnect first");
 });
