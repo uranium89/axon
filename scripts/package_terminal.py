@@ -36,6 +36,23 @@ def archive(path, files):
             bundle.writestr(entry, data)
 
 
+def verify_manifest(files):
+    """Check the embedded member manifest independently of ZIP sidecar."""
+    require("BUILD.json" in files, "missing BUILD.json")
+    require({EXE, "LICENSE", "THIRD_PARTY_NOTICES.txt"}.issubset(files), "missing required members")
+    meta = json.loads(files["BUILD.json"])
+    require(isinstance(meta, dict), "invalid BUILD.json")
+    expected = {name: digest(data) for name, data in files.items() if name != "BUILD.json"}
+    require(meta.get("sha256") == expected, "BUILD.json member hash mismatch")
+    require(meta.get("profile") == "release", "wrong build profile")
+    for key, length in [("commit", 40), ("lock_sha256", 64), ("checkout_lock_sha256", 64)]:
+        value = meta.get(key)
+        require(isinstance(value, str) and len(value) == length
+                and all(ch in "0123456789abcdef" for ch in value), f"invalid {key}")
+    require(isinstance(meta.get("target"), str) and meta["target"], "missing target")
+    return meta
+
+
 def verify(path, checksum, files):
     require(checksum == f"{digest(path.read_bytes())}  {path.name}\n", "bad SHA-256")
     with zipfile.ZipFile(path) as bundle:
@@ -60,7 +77,19 @@ def smoke(binary):
             stream = run.stderr if code else run.stdout
             require(run.returncode == code and message in stream and b"\x1b" not in stream,
                     f"CLI smoke failed for {args}: {run!r}")
-        print("PASS extracted binary: help, version, argument error, missing file")
+        unsupported = Path(tmp) / "invalid.txt"
+        unsupported.write_bytes(b"\xff")
+        binary_file = Path(tmp) / "binary.txt"
+        binary_file.write_bytes(b"\x00")
+        for file, message in [(unsupported, b"not valid UTF-8"), (binary_file, b"appears to be binary")]:
+            run = subprocess.run([exe, file], cwd=tmp, capture_output=True, timeout=10)
+            require(run.returncode == 1 and message in run.stderr and b"\x1b" not in run.stdout,
+                    f"CLI input refusal failed for {file.name}")
+        env = dict(os.environ, AXON_KEY_SAVE="Ctrl+W", AXON_KEY_QUIT="F6", AXON_MODAL_NAV="1")
+        help_run = subprocess.run([exe, "--help"], cwd=tmp, env=env, capture_output=True, timeout=10)
+        require(help_run.returncode == 0 and all(x in help_run.stdout for x in [b"Ctrl+W", b"Ctrl+Q", b"[NAV]"])
+                and b"Ctrl+S" not in help_run.stdout, "extracted active help")
+        print("PASS extracted binary: help/remap, version, argument error, missing/invalid/binary file")
         if sys.platform == "linux":
             from pilot_pty import exercise
             exercise(exe)
@@ -73,15 +102,25 @@ def main():
     pin = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
     require(f"release: {pin}" in rust.splitlines(), "wrong Rust toolchain")
     host = next(line.split()[1] for line in rust.splitlines() if line.startswith("host: "))
+    # The canonical Git blob is platform independent. Windows checkout may
+    # translate LF to CRLF, so separately identify the actual on-disk input
+    # and ensure it is semantically the same locked package graph.
+    lock_git = subprocess.check_output(["git", "cat-file", "blob", "HEAD:Cargo.lock"], cwd=ROOT)
+    lock_checkout = (ROOT / "Cargo.lock").read_bytes()
+    require(tomllib.loads(lock_git.decode("utf-8")) == tomllib.loads(lock_checkout.decode("utf-8")),
+            "checkout Cargo.lock differs semantically from commit")
     target = ROOT / "target"
     subprocess.run(["cargo", "build", "--release", "--locked", "-p", "axon-cli",
                     "--target", host, "--target-dir", target], cwd=ROOT, check=True)
     binary = (target / host / "release" / ("axon-cli.exe" if os.name == "nt" else "axon-cli")).read_bytes()
     files = {EXE: binary, "LICENSE": (ROOT / "LICENSE").read_bytes(),
+             "THIRD_PARTY_NOTICES.txt": (ROOT / "THIRD_PARTY_NOTICES.txt").read_bytes(),
              "PILOT.md": (ROOT / "docs/terminal-pilot.md").read_bytes(),
-             "lsp-client.md": (ROOT / "docs/lsp-client.md").read_bytes()}
+             "lsp-client.md": (ROOT / "docs/lsp-client.md").read_bytes(),
+             "recovery-journal.md": (ROOT / "docs/recovery-journal.md").read_bytes()}
     metadata = dict(commit=source, target=host, rustc=rust, profile="release",
-                    lock_sha256=digest((ROOT / "Cargo.lock").read_bytes()),
+                    lock_sha256=digest(lock_git),
+                    checkout_lock_sha256=digest(lock_checkout),
                     sha256={name: digest(data) for name, data in files.items()})
     files["BUILD.json"] = (json.dumps(metadata, sort_keys=True, indent=2) + "\n").encode()
     OUT.mkdir(parents=True, exist_ok=True)
@@ -90,7 +129,17 @@ def main():
     checksum = f"{digest(path.read_bytes())}  {path.name}\n"
     sidecar = path.with_suffix(".zip.sha256")
     sidecar.write_bytes(checksum.encode())
-    smoke(verify(path, sidecar.read_bytes().decode(), files))
+    binary_verified = verify(path, sidecar.read_bytes().decode(), files)
+    with zipfile.ZipFile(path) as bundle:
+        verified_metadata = verify_manifest({name: bundle.read(name) for name in bundle.namelist()})
+    require(verified_metadata["commit"] == source and verified_metadata["target"] == host
+            and verified_metadata["lock_sha256"] == metadata["lock_sha256"]
+            and verified_metadata["checkout_lock_sha256"] == metadata["checkout_lock_sha256"],
+            "embedded source/target/lock provenance mismatch")
+    smoke(binary_verified)
+    print(f"PASS archive BUILD.json, exact commit/target/lock and {len(files)-1} member hashes including notices")
+    print(f"lock_sha256={metadata['lock_sha256']}")
+    print(f"checkout_lock_sha256={metadata['checkout_lock_sha256']}")
     print(checksum, end="")
     if os.getenv("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
