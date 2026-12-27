@@ -7,6 +7,7 @@
 
 use crate::guard::{TerminalGuard, TerminalSession};
 use crate::keymap::{BoundCommand, ShortcutConfig};
+use crate::modal::ModalNavigation;
 use crate::overlay::{OverlayController, OverlayKind, OverlayView};
 use crate::palette::filter_palette_with_config;
 use crate::picker::{filter_picker_entries, PickerScanState};
@@ -719,6 +720,7 @@ fn run_loop(
     let mut syntax_worker = None;
 
     let mut lsp_completion_open = false;
+    let mut modal = ModalNavigation::from_env();
 
     while !session.viewport.should_quit {
         overlays.poll_background(session);
@@ -741,6 +743,14 @@ fn run_loop(
             .map(|d| d.revision())
             .unwrap_or_else(|_| axon_core::Revision::new(0));
         let base_hint = overlays.shortcuts.status_hint(session.viewport.readonly);
+        let base_hint = match (session.workspace_start, modal) {
+            (false, ModalNavigation::Navigate) if !session.viewport.readonly => {
+                format!("[NAV] i insert | {base_hint}")
+            }
+            (false, ModalNavigation::Navigate) => format!("[NAV] | {base_hint}"),
+            (false, ModalNavigation::Insert) => format!("[INSERT] Esc nav | {base_hint}"),
+            _ => base_hint,
+        };
         #[cfg(target_os = "linux")]
         let base_hint = if agent.configured() {
             format!("F8 Agent | {base_hint}")
@@ -792,6 +802,19 @@ fn run_loop(
                     session.viewport.tab_width,
                 )
                 .0;
+            }
+        }
+        if !session.workspace_start && session.ui_mode == UiMode::Normal {
+            if let (Some(badge), Some(status)) = (modal.badge(), frame_data.status.as_mut()) {
+                if !status.contains(badge) {
+                    *status = crate::viewport::expand_and_clip_line(
+                        &format!("{badge} | {status}"),
+                        0,
+                        usize::from(frame_data.width),
+                        session.viewport.tab_width,
+                    )
+                    .0;
+                }
             }
         }
         let max_cols = usize::from(frame_data.width);
@@ -893,7 +916,7 @@ fn run_loop(
                 && session.ui_mode == UiMode::Normal
             {
                 if let Event::Key(key) = &ev {
-                    if key.kind == KeyEventKind::Press {
+                    if key.kind == KeyEventKind::Press && key.modifiers.is_empty() {
                         match key.code {
                             KeyCode::F(6) => {
                                 lsp.toggle(session);
@@ -918,6 +941,24 @@ fn run_loop(
             }
             let epoch = overlays.session_epoch;
             if !handle_overlay_event(&ev, overlays, session, fs) {
+                if session.ui_mode == UiMode::Normal && !session.workspace_start {
+                    let prior = modal;
+                    if let Some(action) = modal.handle(&ev, session.viewport.readonly) {
+                        if prior != modal {
+                            session.status_message = None;
+                        } else if prior == ModalNavigation::Navigate
+                            && matches!(ev, Event::Paste(_))
+                        {
+                            session.status_message = Some(if session.viewport.readonly {
+                                "Read-only: terminal paste disabled".into()
+                            } else {
+                                "NAV: terminal paste ignored; press i to insert".into()
+                            });
+                        }
+                        session.apply_action(action, fs);
+                        continue;
+                    }
+                }
                 let action = map_crossterm_event_with_keymap(
                     ev,
                     session.ui_mode,
@@ -930,6 +971,7 @@ fn run_loop(
                 // New editors can reuse both document and revision IDs.
                 lsp.stop();
                 syntax_worker = None;
+                modal.reset_for_document();
             }
         }
     }
