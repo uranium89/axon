@@ -255,3 +255,17 @@ Every regex replace opens a separate count and bounded exact sample preview
 frozen plan only if the document, revision, query, mode and replacement
 still match; Enter does not approve, Esc/N cancels. The operation remains
 one undo group. No disk save is implicit.
+
+### Private session clipboard (E02)
+
+Ctrl+C copies the current nonempty selection, Ctrl+X cuts it and Ctrl+V
+pastes the editor-local bytes. The palette lists all three; shortcuts may be
+rebound through `AXON_KEY_COPY`, `AXON_KEY_CUT`, `AXON_KEY_PASTE`
+(the protected default Ctrl+C is not assigned to other commands). Ctrl+Q
+quits, while Ctrl+C in a modal cancels or returns to editing. Empty/ambiguous
+multiple selections and selections above 1 MiB are refused; the preceding
+clipboard is retained. Read-only files may be copied but never cut/pasted.
+Cut and paste are one normal undo group each, with exact UTF-8/CRLF bytes.
+Clipboard stays local to the running editor across safe file switches, is
+not persisted or logged, and is not the system clipboard. External terminal
+bracketed paste remains explicit and does not replace the editor clipboard.
