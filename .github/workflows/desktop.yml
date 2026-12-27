@@ -62,3 +62,4 @@ jobs:
           grep 'PASS: GPUI native resize changed visible rows and retained manually scrolled dirty pane' "$OUT" >> "$GITHUB_STEP_SUMMARY"
           grep 'PASS: GPUI native clipboard copy cut paste Unicode CRLF undo local fallback and cancel' "$OUT" >> "$GITHUB_STEP_SUMMARY"
           grep 'PASS: GPUI shaped native mouse hit-test drag across Unicode CRLF and shift selection' "$OUT" >> "$GITHUB_STEP_SUMMARY"
+          grep 'PASS: GPUI native Rust syntax spans from shared revision-bound worker rendered' "$OUT" >> "$GITHUB_STEP_SUMMARY"
