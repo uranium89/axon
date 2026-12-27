@@ -87,6 +87,16 @@ def ime_gate(binary, root):
     command(gsettings + ["output-charset", "'unicode'"])
     assert command(["gsettings","get",SCHEMA,"input-method"]) == "'telex'"
     assert command(["gsettings","get",SCHEMA,"output-charset"]) == "'unicode'"
+    # Xvfb has a standard keyboard layout; Telex transforms ASCII keystrokes.
+    # IBus's engine CLI otherwise attempts the engine-specific setxkbmap
+    # operation after setting the engine, which fails on the isolated display.
+    # Official IBus use-system-keyboard-layout keeps the actual X11 keymap.
+    general = "org.freedesktop.ibus.general"
+    command(["gsettings","set",general,"use-system-keyboard-layout","true"])
+    assert command(["gsettings","get",general,"use-system-keyboard-layout"]) == "true"
+    keymap = command(["setxkbmap","-query"])
+    print("Isolated X11 keyboard layout:\n"+keymap,flush=True)
+    assert re.search(r"(?m)^layout:\s+us\s*$", keymap), keymap
     daemon = start(["ibus-daemon","--xim","--replace","--panel","disable"], root/"ibus.log")
     apps = []
     try:
@@ -142,17 +152,25 @@ class Atspi:
         # from our isolated synthetic app, never any user's application tree.
         return output
     def role(self,dest,path):
-        return tuple_value(self.call(dest,path,"org.a11y.atspi.Accessible.GetRoleName"))
+        # AccessKit 0.22 exposes GetRole, not the optional GetRoleName.
+        return self.call(dest,path,"org.a11y.atspi.Accessible.GetRole")
     def walk(self):
-        pending=[("org.a11y.atspi.Registry","/org/a11y/atspi/accessible/root")];seen=set();nodes=[]
+        pending=[("org.a11y.atspi.Registry","/org/a11y/atspi/accessible/root")];seen=set();nodes=[];self.errors=[]
         while pending and len(seen)<128:
             dest,path=pending.pop(0)
             if (dest,path) in seen or not dest or path.endswith("/null"):continue
             seen.add((dest,path))
+            # Child traversal must not depend on an optional property/method
+            # succeeding at the registry or application root.
             try:
-                name=self.name(dest,path);role=self.role(dest,path);children=self.children(dest,path)
-            except (RuntimeError,subprocess.TimeoutExpired):continue
-            nodes.append((dest,path,name,role));pending.extend(children)
+                children=self.children(dest,path);pending.extend(children)
+            except (RuntimeError,subprocess.TimeoutExpired) as exc:
+                self.errors.append((dest,path,"children",str(exc)))
+            try:
+                name=self.name(dest,path);role=self.role(dest,path)
+            except (RuntimeError,subprocess.TimeoutExpired) as exc:
+                self.errors.append((dest,path,"name/role",str(exc)));continue
+            nodes.append((dest,path,name,role))
         return nodes
 
 def atspi_gate(binary,root):
@@ -172,7 +190,12 @@ def atspi_gate(binary,root):
             nodes=at.walk();labels=[n[2] for n in nodes]
             if all(any(want in name for name in labels) for want in ["Axon editor","Editor controls","Open files","Open file","Synthetic AT-SPI"]):return nodes
             return None
-        nodes=wait_for(semantic_tree,30,"external AT-SPI tree with app/control/visible line labels")
+        try:
+            nodes=wait_for(semantic_tree,30,"external AT-SPI tree with app/control/visible line labels")
+        except RuntimeError:
+            print("AT-SPI last external tree:",at.walk(),flush=True)
+            print("AT-SPI traversal errors:",at.errors[:20],flush=True)
+            raise
         for _,_,name,role in nodes:print(f"AT-SPI {role}: {name}",flush=True)
         control=next(n for n in nodes if "Open file" in n[2] and "Open files" not in n[2])
         name=tuple_value(at.call(control[0],control[1],"org.a11y.atspi.Action.GetName","0"))
