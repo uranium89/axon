@@ -118,3 +118,14 @@ software Vulkan host and reports p50/p95/max plus process launch→ready. OS
 cache not flushed; not physical GPU, real disk-cold or Swift/Windows comparison.
 No user inputs, artifacts or uploads. Read-only package preflight can inform
 separate real OS IME and AT-SPI validation; it does not install these packages.
+
+Find in the active file: Ctrl+F, optionally prefilled with the current bounded
+selection. Literal case-sensitive Unicode query up to 256 UTF-8 bytes, one
+cancellable background rope scan; at most 4096 grapheme-aligned ranges, cap
+explicitly indicated. Enter/Shift+Enter navigates results, Ctrl+Enter retains
+the hit, Esc restores the pre-find selection and scroll. Ctrl+A, arrows,
+Home/End, Backspace/Delete and explicit paste edit only the query. A stale
+search result cannot alter the document/selection in a different revision or
+view. No replace-all, regex or full modal IME claim yet. Native synthetic
+keyboard smoke verifies rapid query changes/cancellation, Unicode exact match,
+Esc restoration and confirmed navigation with unchanged dirty text/disk.
