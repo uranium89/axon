@@ -8,10 +8,11 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 const origin = process.argv[2];
 if (!/^http:\/\/127\.0\.0\.1:[0-9]+$/.test(origin)) throw Error("Loopback required");
-const reconnect = process.argv[3] === "reconnect";
+const draftReconnect = process.argv[3] === "draft-reconnect";
+const reconnect = process.argv[3] === "reconnect" || draftReconnect;
 const owner = process.argv[3] === "owner";
 const performanceMode = process.argv[3] === "performance";
-const draftMode = process.argv[3] === "draft";
+const draftMode = process.argv[3] === "draft" || draftReconnect;
 const selectionCase = !reconnect && !owner && !performanceMode && !draftMode;
 if (!reconnect && !owner && !performanceMode && !draftMode && process.argv[3] !== "normal") throw Error("Unknown fixture case");
 const input = createInterface({input:process.stdin, terminal:false, crlfDelay:Infinity});
@@ -230,9 +231,60 @@ try {
       document.getElementById("review-inserted").textContent === ${literal(JSON.stringify(" local more"))} &&
       document.getElementById("confirmed").textContent === ${literal(original)}`);
     await press("send-draft-review");
-    await until('document.getElementById("status").textContent === "Memory confirmed · revision 1"');
-    if (!await evaluate(`document.getElementById("confirmed").textContent === ${literal(revised)} &&
-      document.getElementById("draft").textContent === ${literal(revised)}`)) throw Error("Exact reviewed draft missing");
+    if (draftReconnect) {
+      stage = "draft lost acknowledgment";
+      await until('document.getElementById("status").textContent.startsWith("Disconnected")');
+      if (!await evaluate(`document.getElementById("confirmed").textContent === ${literal(original)} &&
+        document.getElementById("draft").textContent === ${literal(revised)} &&
+        document.getElementById("review-draft").disabled && document.getElementById("retry").disabled`))
+        throw Error("Reviewed edit not retained on disconnect");
+      const later = revised + " later";
+      await appendText(" later");
+      await until(`document.getElementById("draft").textContent === ${literal(later)} &&
+        document.getElementById("confirmed").textContent === ${literal(original)} &&
+        document.getElementById("status").textContent.includes("nothing sent") &&
+        document.getElementById("review-draft").disabled`);
+      console.log("AXON_NEEDS_FRESH_TICKET");
+      stage = "draft fresh ticket";
+      let fresh = await readTicket();
+      const offered = await evaluate(`window.axonOfferReconnect(${literal(fresh)}, {session:"11",client:"3",doc:"7"})`);
+      fresh = "";
+      if (!offered || !await evaluate(`document.getElementById("status").textContent.startsWith("Fresh ticket available") &&
+        document.getElementById("draft").textContent === ${literal(later)} &&
+        document.getElementById("confirmed").textContent === ${literal(original)}`))
+        throw Error("Fresh ticket changed draft before deliberate reconnect");
+      stage = "draft deliberate reconnect";
+      await press("reconnect");
+      await until(`document.getElementById("status").textContent.startsWith("Retry available") &&
+        document.getElementById("confirmed").textContent === ${literal(revised)} &&
+        document.getElementById("draft").textContent === ${literal(later)} &&
+        document.getElementById("review-draft").disabled && !document.getElementById("retry").disabled`);
+      await sleep(200);
+      if (!await evaluate('document.getElementById("status").textContent.startsWith("Retry available")'))
+        throw Error("Unexpected automatic retry");
+      stage = "draft explicit original retry";
+      await press("retry");
+      await until(`document.getElementById("status").textContent === "Not confirmed · local draft retained" &&
+        document.getElementById("confirmed").textContent === ${literal(revised)} &&
+        document.getElementById("draft").textContent === ${literal(later)} &&
+        !document.getElementById("review-draft").disabled`);
+      stage = "later draft separate review";
+      await press("review-draft");
+      await until(`!document.getElementById("draft-review").hidden &&
+        document.getElementById("review-removed").textContent === ${literal(JSON.stringify(""))} &&
+        document.getElementById("review-inserted").textContent === ${literal(JSON.stringify(" later"))} &&
+        document.getElementById("review-range").textContent.includes("27..27") &&
+        document.getElementById("confirmed").textContent === ${literal(revised)}`);
+      await press("send-draft-review");
+      await until('document.getElementById("status").textContent === "Memory confirmed · revision 2"');
+      if (!await evaluate(`document.getElementById("confirmed").textContent === ${literal(later)} &&
+        document.getElementById("draft").textContent === ${literal(later)}`))
+        throw Error("Separate later draft missing");
+    } else {
+      await until('document.getElementById("status").textContent === "Memory confirmed · revision 1"');
+      if (!await evaluate(`document.getElementById("confirmed").textContent === ${literal(revised)} &&
+        document.getElementById("draft").textContent === ${literal(revised)}`)) throw Error("Exact reviewed draft missing");
+    }
   } else {
   stage = "keyboard focus";
   await devtools("Page.bringToFront", {}, sessionId);
@@ -351,8 +403,9 @@ try {
   await until('document.getElementById("status").textContent.startsWith("Disconnected")');
   if (!await denied(ticket)) throw Error("Consumed ticket exposed data");
   ticket = "";
-  console.log(reconnect
-    ? "PASS: Chrome lost ACK, fresh ticket, retained draft and explicit keyboard retry"
+  console.log(draftReconnect
+    ? "PASS: Chrome draft lost ACK, later typing, exact retry and separate reviewed send"
+    : reconnect ? "PASS: Chrome lost ACK, fresh ticket, retained draft and explicit keyboard retry"
     : draftMode ? "PASS: Chrome local draft, cancel review, explicit send and exact CRLF"
     : owner ? "PASS: Chrome owner-auth form and keyboard edit on runtime preview" : performanceMode ? "PASS: Chrome throttled authenticated snapshot and keyboard edit" : "PASS: Chrome WebSocket auth/replay denial, WASM snapshot and keyboard edit");
   if (selectionCase) console.log("PASS: actual keyboard UTF-16 selection mapped to exact UTF-8/CRLF range and text entry");
