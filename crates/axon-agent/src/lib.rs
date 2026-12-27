@@ -9,6 +9,7 @@ pub mod offline_profile;
 #[cfg(target_os = "linux")]
 pub mod offline_session;
 pub mod patch;
+pub mod proposal;
 pub mod stdio;
 #[cfg(target_os = "linux")]
 pub mod supervisor;

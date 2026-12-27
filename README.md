@@ -45,6 +45,8 @@ explicitly configure an already-local content-addressed image with
 `axon --offline-agent-config PROFILE PATH`. Select one nonempty editor range,
 press **F8** to compose, **Enter** to start local review, then inspect every
 review page and press **F9** to approve that exact selection. **Esc** refuses
-or cancels and waits for verified sandbox cleanup. No automatic patch/save,
+or cancels and waits for verified sandbox cleanup. After a clean completed
+turn, **F10** reviews a recognized structured patch and **F11** separately
+confirms the exact reviewed patch in memory (Ctrl+Z undoes it). No automatic patch/save,
 provider authentication, registry pull or network access. See
 [offline profile and keyboard workflow](docs/ux-guidelines.md#opt-in-offline-agent-review-in-the-tui-98).

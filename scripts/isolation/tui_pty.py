@@ -81,7 +81,7 @@ def exercise_agent(binary, directory, docker, image, namespaces, port,
             raise RuntimeError("TUI agent gate: " + stage)
     baseline = factory_ids()
     original = "PRIVATE_PREFIX|界\r\n🦀|PRIVATE_SUFFIX".encode()
-    for mode in ("normal", "refuse", "cancel"):
+    for mode in ("normal", "refuse", "cancel", "patch", "patch-refuse"):
         root = directory / ("tui-agent-" + uuid.uuid4().hex)
         root.mkdir()
         source = root / "fixture.txt"
@@ -130,6 +130,20 @@ def exercise_agent(binary, directory, docker, image, namespaces, port,
                 key(b"\x1b[20~")
                 if mode=="normal":
                     until(lambda t:"Phase: Ended" in t and "chunk\\u{1b}" in t and "Esc: return to editor" in t,"approved turn and escaped output")
+                elif mode.startswith("patch"):
+                    until(lambda t:"Phase: Ended" in t and "F10 review proposed patch" in t,"separate proposal available")
+                    require(factory_ids()==baseline and source.read_bytes()==original,"cleanup before patch review")
+                    key(b"\x1b[23~")  # F11 before F10 must never apply.
+                    key(b"\x1b[21~")
+                    until(lambda t:"F11 apply exact patch" in t and "Patch SHA-256:" in t and 'Selected before: "界' in t and 'Selected after: "中' in t,"exact patch review")
+                    key(b"\r\x1b[20~")
+                    require(source.read_bytes()==original,"review did not save")
+                    if mode=="patch":
+                        key(b"\x1b[23~")
+                        until(lambda t:"Patch applied in memory" in t and "Esc: return to editor" in t,"independent RAM apply")
+                    else:
+                        key(b"\x1b")
+                        until(lambda t:"Patch rejected; document unchanged" in t and "Esc: return to editor" in t,"reject exact patch")
                 else:
                     until(lambda t:"Phase: Running" in t and "partial" in t,"approved blocked stream")
                     new=factory_ids()-baseline
@@ -154,7 +168,16 @@ def exercise_agent(binary, directory, docker, image, namespaces, port,
             require(source.read_bytes()==original,"source untouched")
             key(b"\x1b")
             until(lambda t:"Offline agent ·" not in t,"return to editor")
+            if mode=="patch":
+                until(lambda t:"PRIVATE_PREFIX|中" in t,"applied editor text")
+                key(b"\x1a")
+                until(lambda t:"PRIVATE_PREFIX|界" in t,"undo exact editor text")
+            elif mode=="patch-refuse":
+                until(lambda t:"PRIVATE_PREFIX|界" in t,"rejected editor text")
             key(b"\x11")
+            if mode=="patch":
+                until(lambda t:"Unsaved:" in t and "[D]iscard" in t and "[S]ave" in t,"dirty undo requires explicit quit decision")
+                key(b"d")  # explicit discard, no disk save
             require(proc.wait(timeout=8)==0 and termios.tcgetattr(slave)==before,"clean editor quit and terminal restore")
             require(source.read_bytes()==original,"source unchanged at exit")
             print("PASS: actual TUI keyboard "+mode+"; exact selection, verified sandbox cleanup, source unchanged",flush=True)

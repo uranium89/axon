@@ -6,16 +6,18 @@ use crate::{
     viewport::{DocumentSession, EditorAction},
 };
 use axon_agent::{
-    context::{capture_entries, Entry, Selection},
+    context::{capture_entries, ContextBundle, Entry, Selection},
     offline_profile::OfflineProfile,
     offline_session::{escaped, OfflineSession, SessionPhase, SessionView},
+    patch::PatchPlan,
+    proposal::PatchProposal,
     supervisor::FactoryError,
 };
 use axon_platform::{ContentHash, FileSystem};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::{io, path::Path, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const PROMPT_LIMIT: usize = 4096;
 const MIN_COLS: usize = 50;
@@ -27,6 +29,9 @@ pub(crate) struct AgentPanel {
     prompt: String,
     selection_summary: String,
     worker: Option<OfflineSession>,
+    bundle: Option<ContextBundle>,
+    proposal: Option<PatchProposal>,
+    patch: Option<PatchPlan>,
     view: Option<SessionView>,
     notice: String,
     blocked: bool,
@@ -89,6 +94,23 @@ fn wrap(body: &str, cols: usize) -> Vec<String> {
     }
     rows
 }
+/// Quote exact patch text and make whitespace/zero-width scalars visible.
+fn patch_text(text: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in text.chars() {
+        if ch == '"' {
+            out.push_str("\\\"");
+        } else if ch == ' ' {
+            out.push_str("\\x20");
+        } else if ch.width().unwrap_or(0) == 0 || ch.is_whitespace() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push_str(&escaped(&ch.to_string()));
+        }
+    }
+    out.push('"');
+    out
+}
 impl AgentPanel {
     pub fn new(profile: Option<OfflineProfile>) -> Self {
         Self {
@@ -97,6 +119,9 @@ impl AgentPanel {
             prompt: String::new(),
             selection_summary: String::new(),
             worker: None,
+            bundle: None,
+            proposal: None,
+            patch: None,
             view: None,
             notice: String::new(),
             blocked: false,
@@ -147,6 +172,9 @@ impl AgentPanel {
         self.active = true;
         self.prompt.clear();
         self.view = None;
+        self.bundle = None;
+        self.proposal = None;
+        self.patch = None;
         self.notice.clear();
         self.reset_scroll();
     }
@@ -234,8 +262,16 @@ impl AgentPanel {
                 self.view = Some(view);
             }
             match result {
-                Ok(_) => {
-                    self.notice = "Sandbox cleanup verified; no automatic editor changes".into()
+                Ok(mut done) => {
+                    if done.proposal.is_some() {
+                        self.proposal = done.proposal.take();
+                        self.bundle = done.released.take();
+                        self.notice =
+                            "Patch proposal available; separate write review required".into();
+                    } else {
+                        self.notice =
+                            "Sandbox cleanup verified; no automatic editor changes".into();
+                    }
                 }
                 Err(error) => {
                     if let FactoryError::CleanupUnverified { ref lease } = error {
@@ -256,25 +292,96 @@ impl AgentPanel {
             }
             self.worker = None;
             self.dirty = true;
-            // No patch application. Released context is deliberately dropped.
+            // A candidate is retained only for an independent patch review.
         }
     }
+    fn active_digest(&self) -> Option<ContentHash> {
+        self.patch.as_ref().map(PatchPlan::digest).or_else(|| {
+            self.view
+                .as_ref()
+                .and_then(|v| v.review.as_ref().map(|r| r.digest))
+        })
+    }
+    fn start_patch_review(&mut self, session: &DocumentSession, workspace: &Path) {
+        if self.worker.is_some() || session.viewport.readonly || self.patch.is_some() {
+            self.notice = "Patch review unavailable (read-only or active worker)".into();
+            return;
+        }
+        let Some(proposal) = self.proposal.take() else {
+            return;
+        };
+        let Some(bundle) = self.bundle.as_ref() else {
+            return;
+        };
+        let Ok(path) = logical_label(Path::new(&session.saved.path), workspace) else {
+            self.bundle = None;
+            self.notice = "Patch refused: path changed".into();
+            return;
+        };
+        match proposal.stage(bundle, &session.editor, session.document, &path) {
+            Ok(plan) => {
+                self.patch = Some(plan);
+                self.notice = "Review exact before/after; file remains unchanged".into();
+                self.reset_scroll();
+            }
+            Err(error) => {
+                self.bundle = None;
+                self.notice = format!("Patch refused: {error:?}");
+                self.dirty = true;
+            }
+        }
+    }
+    fn apply_patch(&mut self, session: &mut DocumentSession, workspace: &Path) {
+        if self.patch.is_none() || !self.can_approve() {
+            self.notice = "Review every patch page before F11; unchanged".into();
+            return;
+        }
+        let plan = self.patch.take().unwrap();
+        let bundle = self.bundle.take();
+        let digest = self.reviewed_digest;
+        self.reset_scroll();
+        if session.viewport.readonly {
+            self.notice = "Read-only; patch rejected".into();
+            return;
+        }
+        let (Some(bundle), Some(digest)) = (bundle, digest) else {
+            return;
+        };
+        let Ok(path) = logical_label(Path::new(&session.saved.path), workspace) else {
+            self.notice = "Patch refused: path changed".into();
+            return;
+        };
+        if plan.document() != session.document {
+            self.notice = "Patch refused: document changed".into();
+            return;
+        }
+        match plan.approve(digest).and_then(|approved| {
+            approved.apply(&mut session.editor, bundle.target(), bundle.prompt(), &path)
+        }) {
+            Ok(_) => {
+                session.sync_caret_viewport();
+                self.notice = "Patch applied in memory · Undo available · file not saved".into();
+                session.status_message = Some("Agent patch applied in memory; Ctrl+Z undo".into());
+            }
+            Err(error) => self.notice = format!("Patch refused: {error:?}"),
+        }
+        self.dirty = true;
+    }
+
     fn can_approve(&self) -> bool {
         self.size.0 >= MIN_COLS
             && self.size.1 >= MIN_ROWS
             && self.seen_until >= self.cached_rows.len()
-            && self
-                .view
-                .as_ref()
-                .and_then(|v| v.review.as_ref())
-                .is_some_and(|r| Some(r.digest) == self.reviewed_digest)
-            && self
-                .view
-                .as_ref()
-                .is_some_and(|v| v.phase == SessionPhase::Reviewing)
+            && self.active_digest().is_some()
+            && self.active_digest() == self.reviewed_digest
+            && (self.patch.is_some()
+                || self
+                    .view
+                    .as_ref()
+                    .is_some_and(|v| v.phase == SessionPhase::Reviewing))
     }
     fn approve(&mut self, session: &DocumentSession, workspace: &Path) {
-        if !self.can_approve() {
+        if self.patch.is_some() || !self.can_approve() {
             self.notice = "Review every page (PgDn) before F9; nothing sent".into();
             return;
         }
@@ -301,6 +408,12 @@ impl AgentPanel {
         self.dirty = true;
     }
     fn dismiss(&mut self) {
+        if self.patch.take().is_some() {
+            self.bundle = None;
+            self.notice = "Patch rejected; document unchanged".into();
+            self.reset_scroll();
+            return;
+        }
         if let Some(worker) = self.worker.as_ref() {
             if self
                 .view
@@ -318,6 +431,9 @@ impl AgentPanel {
             }
         } else {
             self.active = false;
+            self.bundle = None;
+            self.proposal = None;
+            self.patch = None;
             self.prompt.clear();
             self.view = None;
             self.notice.clear();
@@ -399,6 +515,8 @@ impl AgentPanel {
         }
         match key.code {
             KeyCode::F(9) if press => self.approve(session, workspace),
+            KeyCode::F(10) if press => self.start_patch_review(session, workspace),
+            KeyCode::F(11) if press => self.apply_patch(session, workspace),
             KeyCode::Up => self.top = self.top.saturating_sub(1),
             KeyCode::Down => self.top = self.top.saturating_add(1),
             KeyCode::PageUp => {
@@ -431,20 +549,35 @@ impl AgentPanel {
                 selected_row: None,
             });
         }
-        let reviewing = self
-            .view
-            .as_ref()
-            .is_some_and(|v| v.phase == SessionPhase::Reviewing);
-        let digest = self
-            .view
-            .as_ref()
-            .and_then(|v| v.review.as_ref().map(|r| r.digest));
+        let patch_mode = self.patch.is_some();
+        let reviewing = patch_mode
+            || self
+                .view
+                .as_ref()
+                .is_some_and(|v| v.phase == SessionPhase::Reviewing);
+        let digest = self.active_digest();
         if reviewing && self.reviewed_digest != digest {
             self.reset_scroll();
             self.reviewed_digest = digest;
         }
         if self.dirty {
-            let text = if let Some(v) = self.view.as_ref() {
+            let text = if let Some(plan) = self.patch.as_ref() {
+                let hunks = plan
+                    .hunks()
+                    .iter()
+                    .map(|h| {
+                        format!(
+                            "Bytes {}..{}\n- {}\n+ {}",
+                            h.range().start,
+                            h.range().end,
+                            patch_text(h.before()),
+                            patch_text(h.after())
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("PATCH REVIEW: {} · rev {}\n{}\nSelected before: {}\nSelected after: {}\nPatch SHA-256: {}",escaped(plan.path()),plan.revision().get(),hunks,patch_text(plan.before()),patch_text(plan.after()),plan.digest())
+            } else if let Some(v) = self.view.as_ref() {
                 if let Some(review) = v.review.as_ref() {
                     format!(
                         "REVIEW: {}\nPrompt: {}\nSelected context:\n{}\nReview SHA-256: {}",
@@ -497,7 +630,13 @@ impl AgentPanel {
             self.seen_until = self.seen_until.max(end);
         }
         let mut output = self.cached_rows[self.top..end].to_vec();
-        let instruction = if reviewing {
+        let instruction = if patch_mode {
+            if self.can_approve() {
+                "F11 apply exact patch · Esc reject"
+            } else {
+                "PgDn through patch review · Esc reject"
+            }
+        } else if reviewing {
             if self.can_approve() {
                 "F9 approve exact review · Esc refuse"
             } else {
@@ -506,7 +645,11 @@ impl AgentPanel {
         } else if self.view.is_none() {
             "Enter: start review only · Esc close"
         } else if self.view.as_ref().is_some_and(|v| terminal(v.phase)) && self.worker.is_none() {
-            "Esc: return to editor"
+            if self.proposal.is_some() {
+                "F10 review proposed patch · Esc editor"
+            } else {
+                "Esc: return to editor"
+            }
         } else {
             "Esc: cancel · waiting for verified outcome"
         };
@@ -585,6 +728,91 @@ mod tests {
         assert!(!panel.can_approve());
         panel.build_view(80, 14);
         assert!(!panel.can_approve(), "layout change reset coverage");
+    }
+
+    #[test]
+    fn patch_text_makes_whitespace_and_zero_width_visible() {
+        assert_eq!(patch_text(" a\n\u{0301}\"\\"), r#""\x20a\n\u{301}\"\\""#);
+    }
+
+    #[test]
+    fn patch_review_separate_confirmation_and_readonly_refusal() {
+        use axon_agent::context::{ReviewPlan, Target};
+        let source = "PRIVATE_PREFIX|界\r\n🦀|PRIVATE_SUFFIX";
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file("work/fixture.txt", source.as_bytes().to_vec());
+        let mut session = DocumentSession::open_from_fs(
+            &fs,
+            "work/fixture.txt",
+            None,
+            HistoryLimits::default(),
+            80,
+            24,
+            false,
+        )
+        .unwrap();
+        session
+            .editor
+            .dispatch(
+                session.view,
+                Command::SetSelection(EditorSelection::new(15, 24)),
+            )
+            .unwrap();
+        let target = Target::new("offline-preview", 1, 1, "fixture", 1).unwrap();
+        let selections = [Selection {
+            document: session.editor.document(session.document).unwrap(),
+            logical_path: "fixture.txt",
+            range: 15..24,
+        }];
+        let review = ReviewPlan::prepare(target.clone(), "Change selected", &selections).unwrap();
+        let digest = review.digest();
+        let bundle = review
+            .approve(digest)
+            .unwrap()
+            .release(&target, "Change selected", &selections)
+            .unwrap();
+        let raw = r#"{"kind":"axon.patch.v1","path":"fixture.txt","revision":0,"edits":[{"startByte":15,"endByte":18,"replacement":"中"}]}"#;
+        let mut panel = AgentPanel::new(None);
+        panel.active = true;
+        panel.proposal = Some(PatchProposal::parse(raw, &bundle).unwrap());
+        panel.bundle = Some(bundle);
+        panel.view = Some(SessionView {
+            phase: SessionPhase::Ended,
+            review: None,
+            output: raw.into(),
+            end: None,
+            error: None,
+        });
+        panel.apply_patch(&mut session, Path::new("work"));
+        assert!(!session.is_dirty());
+        session.viewport.readonly = true;
+        panel.start_patch_review(&session, Path::new("work"));
+        assert!(panel.patch.is_none());
+        session.viewport.readonly = false;
+        panel.start_patch_review(&session, Path::new("work"));
+        assert!(panel.patch.is_some());
+        panel.build_view(50, 8);
+        assert!(!panel.can_approve());
+        panel.apply_patch(&mut session, Path::new("work"));
+        assert!(!session.is_dirty());
+        panel.build_view(120, 36);
+        assert!(panel.can_approve());
+        panel.approve(&session, Path::new("work"));
+        assert!(!session.is_dirty());
+        panel.apply_patch(&mut session, Path::new("work"));
+        assert!(session.is_dirty());
+        assert_eq!(
+            session.editor.document(session.document).unwrap().text(),
+            "PRIVATE_PREFIX|中\r\n🦀|PRIVATE_SUFFIX"
+        );
+        panel.apply_patch(&mut session, Path::new("work"));
+        session.apply_action(EditorAction::Undo, &mut fs);
+        // Monotonic revisions deliberately keep the buffer dirty until save.
+        assert!(session.is_dirty());
+        assert_eq!(
+            session.editor.document(session.document).unwrap().text(),
+            source
+        );
     }
 
     #[test]
