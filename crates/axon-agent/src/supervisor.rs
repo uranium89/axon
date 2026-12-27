@@ -7,6 +7,10 @@ use std::io::{self, Read};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -27,7 +31,21 @@ pub enum Failure {
     AttachmentExit,
     ContainerExit,
     TimedOut,
+    Cancelled,
     CleanupUnverified,
+}
+
+/// Explicit trusted-owner hard cancellation. No protocol callback can obtain
+/// this token; cancellation removes the exact owned sandbox independently.
+#[derive(Clone, Default)]
+pub struct Cancellation(Arc<AtomicBool>);
+impl Cancellation {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 fn lowercase_hex(value: &str, len: usize) -> bool {
@@ -253,6 +271,21 @@ impl DockerLease {
             + Send
             + 'static,
     {
+        self.run_cancellable(wall, Cancellation::default(), work)
+    }
+
+    pub fn run_cancellable<T, F>(
+        self,
+        wall: Duration,
+        cancellation: Cancellation,
+        work: F,
+    ) -> Result<T, Failure>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(StdioClient<&'a mut ChildStdout, ChildStdin>) -> Result<T, Failure>
+            + Send
+            + 'static,
+    {
         // Recheck already accepted ownership before touching the container.
         // Any unexpected state means exclusive ownership is not established.
         if self.inspect() != Ok(ContainerState::Created) {
@@ -261,6 +294,13 @@ impl DockerLease {
         if wall.is_zero() || wall > MAX_WALL {
             return Err(if self.remove_owned() {
                 Failure::InvalidLease
+            } else {
+                Failure::CleanupUnverified
+            });
+        }
+        if cancellation.is_cancelled() {
+            return Err(if self.remove_owned() {
+                Failure::Cancelled
             } else {
                 Failure::CleanupUnverified
             });
@@ -314,6 +354,9 @@ impl DockerLease {
         let mut result = None;
         let mut status: Option<ExitStatus> = None;
         let failure = loop {
+            if cancellation.is_cancelled() {
+                break Failure::Cancelled;
+            }
             if Instant::now() >= until {
                 break Failure::TimedOut;
             }
@@ -345,6 +388,7 @@ impl DockerLease {
             }
             thread::sleep(TICK);
         };
+        cancellation.cancel();
         // Remove first to close the real sandbox's pipes, then ensure the
         // attach process is reaped even if the daemon cannot be reached.
         let removed = self.remove_owned();
@@ -670,6 +714,11 @@ impl OfflineFactory {
             arguments: arguments.to_vec(),
         })
     }
+    /// Already owner-supplied exact local image and command for a review UI;
+    /// config directory and control socket are deliberately not included.
+    pub fn review_identity(&self) -> (&str, &str, &[String]) {
+        (&self.image, &self.entrypoint, &self.arguments)
+    }
     fn command(&self) -> Command {
         host_command(&self.docker, &self.config)
     }
@@ -807,10 +856,31 @@ impl OfflineFactory {
             + Send
             + 'static,
     {
+        self.run_cancellable(wall, Cancellation::default(), work)
+    }
+
+    pub fn run_cancellable<T, F>(
+        self,
+        wall: Duration,
+        cancellation: Cancellation,
+        work: F,
+    ) -> Result<T, FactoryError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(StdioClient<&'a mut ChildStdout, ChildStdin>) -> Result<T, Failure>
+            + Send
+            + 'static,
+    {
         if wall.is_zero() || wall > MAX_WALL {
             return Err(FactoryError::InvalidConfig);
         }
+        if cancellation.is_cancelled() {
+            return Err(FactoryError::Supervision(Failure::Cancelled));
+        }
         self.preflight()?;
+        if cancellation.is_cancelled() {
+            return Err(FactoryError::Supervision(Failure::Cancelled));
+        }
         let label = fresh_lease()?;
         let name = format!("axon-offline-{label}");
         let uncertain = || FactoryError::CleanupUnverified {
@@ -864,7 +934,7 @@ impl OfflineFactory {
                 })
             }
         };
-        let outcome = lease.run(wall, work);
+        let outcome = lease.run_cancellable(wall, cancellation, work);
         if matches!(outcome, Err(Failure::CleanupUnverified)) {
             return Err(uncertain());
         }
