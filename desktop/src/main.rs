@@ -1,5 +1,6 @@
 //! Original GPUI native desktop vertical slice. The shared workspace model
 //! owns all text, selections, undo, tabs, splits and persistence.
+mod ime;
 use axon_core::{
     move_offset, CloseTab, Command, CompletedWorkspaceSave, DocumentId, LineEnding, Movement,
     PositionEncoding, Revision, Selection, ViewId, WorkspaceEditor, MAX_LOCAL_CLIPBOARD_BYTES,
@@ -17,6 +18,7 @@ use gpui_platform::application;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
     path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
@@ -211,6 +213,7 @@ struct RowHit {
     line_start: usize,
     visual: VisualLine,
     layout: gpui::ShapedLine,
+    projection_epoch: Option<u64>,
 }
 #[derive(Clone, Copy)]
 struct PointerDrag {
@@ -290,6 +293,172 @@ fn syntax_runs(
     runs
 }
 
+/// An immutable bridge owner is captured at paint. A callback retained by the
+/// platform after changing pane or canceling composition cannot target a new buffer.
+struct NativeInputBridge {
+    owner: gpui::WeakEntity<Desktop>,
+    view: ViewId,
+    document: DocumentId,
+    epoch: u64,
+}
+impl NativeInputBridge {
+    fn with<T>(
+        &self,
+        cx: &mut App,
+        f: impl FnOnce(&mut Desktop, &mut Context<Desktop>) -> T,
+    ) -> Option<T> {
+        self.owner
+            .update(cx, |desktop, cx| {
+                if desktop.input_epoch == self.epoch
+                    && desktop.input_target == Some((self.view, self.document))
+                    && desktop.model.active_view() == Some(self.view)
+                    && desktop.model.active_document() == Some(self.document)
+                    && desktop.open_gate.phase == OpenPhase::Idle
+                    && desktop.pending_close.is_none()
+                {
+                    Some(f(desktop, cx))
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten()
+    }
+}
+impl gpui::InputHandler for NativeInputBridge {
+    fn selected_text_range(
+        &mut self,
+        ignore_disabled: bool,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Option<gpui::UTF16Selection> {
+        self.with(cx, |d, _| {
+            if !ignore_disabled && !d.input_editable() {
+                return None;
+            }
+            if let Some(c) = d.active_composition() {
+                return Some(gpui::UTF16Selection {
+                    range: c.selected.clone(),
+                    reversed: false,
+                });
+            }
+            let target = PasteTarget::capture(&d.model)?;
+            let doc = d.model.editor().document(target.document).ok()?;
+            Some(gpui::UTF16Selection {
+                range: ime::utf16_range(doc.buffer(), target.selection.range())?,
+                reversed: target.selection.anchor > target.selection.head,
+            })
+        })
+        .flatten()
+    }
+    fn marked_text_range(&mut self, _: &mut Window, cx: &mut App) -> Option<Range<usize>> {
+        self.with(cx, |d, _| d.active_composition().map(|c| c.marked.clone()))
+            .flatten()
+    }
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Option<String> {
+        *adjusted = None;
+        let text = self
+            .with(cx, |d, _| {
+                if !d.input_range_allowed(&range) {
+                    return None;
+                }
+                ime::text_for_range(d.input_buffer()?, range.clone())
+            })
+            .flatten()?;
+        *adjusted = Some(range);
+        Some(text)
+    }
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.with(cx, |d, cx| {
+            d.native_commit(range, text);
+            window.notify_text_input_changed(&d.focus);
+            cx.notify();
+        });
+    }
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selection: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.with(cx, |d, cx| {
+            d.native_mark(range, text, selection);
+            window.notify_text_input_changed(&d.focus);
+            cx.notify();
+        });
+    }
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
+        self.with(cx, |d, cx| {
+            if let Some(text) = d.active_composition().map(|c| c.text.clone()) {
+                d.native_commit(None, &text);
+            }
+            window.notify_text_input_changed(&d.focus);
+            cx.notify();
+        });
+    }
+    fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut App) {
+        self.with(cx, |d, cx| {
+            match plain_clipboard(item) {
+                Ok(text) => d.native_commit(None, &text),
+                Err(m) => d.notice = m.into(),
+            }
+            window.notify_text_input_changed(&d.focus);
+            cx.notify();
+        });
+    }
+    fn bounds_for_range(
+        &mut self,
+        range: Range<usize>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Option<Bounds<gpui::Pixels>> {
+        self.with(cx, |d, _| d.input_bounds(range)).flatten()
+    }
+    fn character_index_for_point(
+        &mut self,
+        point: gpui::Point<gpui::Pixels>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Option<usize> {
+        self.with(cx, |d, _| d.input_index_for_point(point))
+            .flatten()
+    }
+    fn set_selected_text_range(&mut self, range: Range<usize>, window: &mut Window, cx: &mut App) {
+        self.with(cx, |d, cx| {
+            d.native_selection(range);
+            window.notify_text_selection_changed(&d.focus);
+            cx.notify();
+        });
+    }
+    fn text_length_utf16(&mut self, _: &mut Window, cx: &mut App) -> Option<usize> {
+        self.with(cx, |d, _| d.input_buffer().map(|b| b.rope().len_utf16_cu()))
+            .flatten()
+    }
+    fn accepts_text_input(&mut self, _: &mut Window, cx: &mut App) -> bool {
+        self.with(cx, |d, _| d.input_editable()).unwrap_or(false)
+    }
+    fn prefers_ime_for_printable_keys(&mut self, _: &mut Window, cx: &mut App) -> bool {
+        self.with(cx, |d, _| d.input_editable()).unwrap_or(false)
+    }
+    fn text_input_editable_range(&mut self, _: &mut Window, cx: &mut App) -> Option<Range<usize>> {
+        self.with(cx, |d, _| d.native_editable_context()).flatten()
+    }
+}
+
 struct Desktop {
     model: WorkspaceEditor,
     demo_documents: BTreeSet<DocumentId>,
@@ -298,6 +467,10 @@ struct Desktop {
     local_clipboard: Option<String>,
     paste_epoch: u64,
     pending_paste: Option<(u64, PasteTarget)>,
+    composition: Option<(PasteTarget, ime::Composition)>,
+    composition_epoch: u64,
+    input_target: Option<(ViewId, DocumentId)>,
+    input_epoch: u64,
     paste_inflight: bool,
     rows: usize,
     row_hits: Rc<RefCell<BTreeMap<(ViewId, usize), RowHit>>>,
@@ -371,6 +544,10 @@ impl Desktop {
             local_clipboard: None,
             paste_epoch: 0,
             pending_paste: None,
+            composition: None,
+            composition_epoch: 0,
+            input_target: None,
+            input_epoch: 0,
             paste_inflight: false,
             rows: 22,
             row_hits: Rc::new(RefCell::new(BTreeMap::new())),
@@ -391,13 +568,280 @@ impl Desktop {
         }
     }
 
+    fn active_composition(&self) -> Option<&ime::Composition> {
+        self.composition
+            .as_ref()
+            .filter(|(target, _)| PasteTarget::capture(&self.model) == Some(*target))
+            .map(|(_, c)| c)
+    }
+    fn input_editable(&self) -> bool {
+        self.open_gate.phase == OpenPhase::Idle
+            && self.pending_close.is_none()
+            && self.model.active_document().is_some_and(|id| {
+                self.model
+                    .tabs()
+                    .iter()
+                    .any(|t| t.document == id && !t.readonly)
+            })
+    }
+    fn input_buffer(&self) -> Option<&axon_core::TextBuffer> {
+        if let Some(c) = self.active_composition() {
+            return Some(&c.projection);
+        }
+        let id = self.model.active_document()?;
+        Some(self.model.editor().document(id).ok()?.buffer())
+    }
+    fn native_editable_context(&self) -> Option<Range<usize>> {
+        let buffer = self.input_buffer()?;
+        let selection = if let Some(c) = self.active_composition() {
+            c.selected.clone()
+        } else {
+            let target = PasteTarget::capture(&self.model)?;
+            ime::utf16_range(buffer, target.selection.range())?
+        };
+        if selection.len() > ime::MAX_QUERY_UTF16 {
+            return Some(selection.start..selection.start);
+        }
+        let mut a = selection.start.saturating_sub(2048);
+        let mut b = selection
+            .end
+            .saturating_add(2048)
+            .min(buffer.rope().len_utf16_cu());
+        while a < selection.start && ime::utf16_to_byte(buffer, a).is_none() {
+            a += 1;
+        }
+        while b > selection.end && ime::utf16_to_byte(buffer, b).is_none() {
+            b -= 1;
+        }
+        if b - a > ime::MAX_QUERY_UTF16 {
+            return Some(selection);
+        }
+        Some(a..b)
+    }
+    fn input_range_allowed(&self, range: &Range<usize>) -> bool {
+        self.native_editable_context().is_some_and(|ctx| {
+            range.start >= ctx.start && range.end <= ctx.end && range.start <= range.end
+        })
+    }
+    fn refresh_input_target(&mut self) {
+        let next = self.model.active_view().zip(self.model.active_document());
+        if next != self.input_target {
+            self.composition = None;
+            self.input_epoch = self.input_epoch.saturating_add(1);
+            self.input_target = next;
+        }
+    }
+    fn cancel_composition(&mut self) -> bool {
+        if self.composition.take().is_some() {
+            self.input_epoch = self.input_epoch.saturating_add(1);
+            self.composition_epoch = self.composition_epoch.saturating_add(1);
+            self.notice = "Composition canceled · original text retained".into();
+            true
+        } else {
+            false
+        }
+    }
+    fn native_mark(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selection: Option<Range<usize>>,
+    ) {
+        self.cancel_paste();
+        self.pointer_drag = None;
+        if !self.input_editable() {
+            return;
+        }
+        if text.is_empty()
+            && (range.is_none()
+                || self.active_composition().is_some_and(|c| {
+                    c.replacement_text(range.clone(), text)
+                        .is_some_and(|(next, _)| next.is_empty())
+                }))
+        {
+            self.cancel_composition();
+            return;
+        }
+        let Some(target) = PasteTarget::capture(&self.model) else {
+            return;
+        };
+        if self.active_composition().is_none()
+            && range.as_ref().is_some_and(|r| !self.input_range_allowed(r))
+        {
+            self.notice = "Composition refused · outside native editable context".into();
+            return;
+        }
+        let Ok(doc) = self.model.editor().document(target.document) else {
+            return;
+        };
+        let next = if let Some(c) = self.active_composition() {
+            c.update(doc.buffer(), range, text, selection)
+        } else {
+            let raw = match range {
+                Some(range) => ime::raw_range(doc.buffer(), range),
+                None => Some(target.selection.range()),
+            };
+            raw.and_then(|raw| ime::Composition::new(doc.buffer(), raw, text.to_owned(), selection))
+        };
+        if let Some(c) = next {
+            self.composition = Some((target, c));
+            self.composition_epoch = self.composition_epoch.saturating_add(1);
+            self.notice = "Composing · Enter via input method commits, Esc cancels".into();
+            self.follow_caret();
+        } else {
+            self.notice =
+                "Composition refused · invalid range, line break or size; original retained".into();
+        }
+    }
+    fn native_commit(&mut self, range: Option<Range<usize>>, text: &str) {
+        if self.composition.is_some() && self.active_composition().is_none() {
+            self.cancel_composition();
+            return;
+        }
+        self.cancel_paste();
+        self.pointer_drag = None;
+        if !self.input_editable() {
+            return;
+        }
+        let Some(target) = PasteTarget::capture(&self.model) else {
+            return;
+        };
+        if self.active_composition().is_none()
+            && range.as_ref().is_some_and(|r| !self.input_range_allowed(r))
+        {
+            self.notice = "Native input refused · outside editable context".into();
+            return;
+        }
+        let (raw, replacement) = if let Some(c) = self.active_composition() {
+            let Some((next, _)) = c.replacement_text(range, text) else {
+                self.notice = "Composition commit refused · stale range".into();
+                return;
+            };
+            if next.is_empty() {
+                self.cancel_composition();
+                return;
+            }
+            (c.original_range.clone(), next)
+        } else {
+            let Ok(doc) = self.model.editor().document(target.document) else {
+                return;
+            };
+            if range.is_none() && text.is_empty() {
+                return;
+            }
+            let Some(raw) = range.map_or_else(
+                || Some(target.selection.range()),
+                |r| ime::raw_range(doc.buffer(), r),
+            ) else {
+                self.notice = "Input refused · invalid UTF-16 range".into();
+                return;
+            };
+            (raw, text.to_owned())
+        };
+        match self.model.replace_input_range(
+            target.view,
+            target.revision,
+            target.selection,
+            raw,
+            replacement,
+        ) {
+            Ok(()) => {
+                self.composition = None;
+                self.composition_epoch = self.composition_epoch.saturating_add(1);
+                self.notice = String::new();
+                self.follow_caret();
+            }
+            Err(e) => self.notice = format!("Input refused · {e:?}"),
+        }
+    }
+    fn native_selection(&mut self, range: Range<usize>) {
+        self.cancel_paste();
+        if let Some((target, c)) = &mut self.composition {
+            if PasteTarget::capture(&self.model) == Some(*target)
+                && range.start >= c.marked.start
+                && range.end <= c.marked.end
+                && ime::raw_range(&c.projection, range.clone()).is_some()
+            {
+                c.selected = range;
+                self.composition_epoch = self.composition_epoch.saturating_add(1);
+            }
+            return;
+        }
+        let Some(view) = self.model.active_view() else {
+            return;
+        };
+        let Some(buffer) = self.input_buffer() else {
+            return;
+        };
+        let Some(raw) = ime::raw_range(buffer, range) else {
+            return;
+        };
+        if buffer.is_grapheme_boundary(raw.start) && buffer.is_grapheme_boundary(raw.end) {
+            let _ = self.model.dispatch(
+                view,
+                Command::SetSelection(Selection::new(raw.start, raw.end)),
+            );
+            self.follow_caret();
+        }
+    }
+    fn input_bounds(&self, range: Range<usize>) -> Option<Bounds<gpui::Pixels>> {
+        let buffer = self.input_buffer()?;
+        let raw = ime::raw_range(buffer, range)?;
+        let view = self.model.active_view()?;
+        let doc = self
+            .model
+            .editor()
+            .document(self.model.active_document()?)
+            .ok()?;
+        let index = buffer.byte_to_line(raw.start).ok()?;
+        let hits = self.row_hits.borrow();
+        let hit = hits.get(&(view, index))?;
+        let projected = self
+            .active_composition()
+            .filter(|c| c.line == index)
+            .map(|_| self.composition_epoch);
+        if hit.revision != doc.revision()
+            || hit.document != doc.id()
+            || hit.projection_epoch != projected
+        {
+            return None;
+        }
+        let a = hit
+            .visual
+            .display_for_raw(raw.start.checked_sub(hit.line_start)?)?;
+        let end = raw
+            .end
+            .min(hit.line_start + hit.visual.boundaries.last()?.0);
+        let b = hit
+            .visual
+            .display_for_raw(end.checked_sub(hit.line_start)?)?;
+        let x1 = hit.layout.x_for_index(a);
+        let x2 = hit.layout.x_for_index(b);
+        Some(Bounds::new(
+            gpui::point(hit.bounds.left() + x1.min(x2), hit.bounds.top()),
+            size((x2 - x1).abs().max(px(2.)), hit.bounds.size.height),
+        ))
+    }
+    fn input_index_for_point(&self, point: gpui::Point<gpui::Pixels>) -> Option<usize> {
+        if self.active_composition().is_some() {
+            return None;
+        }
+        let (_, _, byte) = self.hit_offset(self.model.active_view()?, point, false)?;
+        ime::byte_to_utf16(self.input_buffer()?, byte)
+    }
+
     fn begin_open(&mut self) {
+        if self.composition.is_some() {
+            self.notice = "Finish composition or Esc before opening files".into();
+            return;
+        }
         self.cancel_paste();
         self.pointer_drag = None;
         if self.pending_close.is_some() || self.open_gate.phase != OpenPhase::Idle {
             return;
         }
         if self.open_gate.begin(OpenPhase::Entry).is_some() {
+            self.input_epoch = self.input_epoch.saturating_add(1);
             self.open_text.clear();
             self.notice = "Enter an explicit file path or Browse; Esc cancels".into();
         }
@@ -693,6 +1137,10 @@ impl Desktop {
     }
 
     fn close_focused_split(&mut self) {
+        if self.composition.is_some() {
+            self.notice = "Finish composition or Esc before closing a pane".into();
+            return;
+        }
         self.cancel_paste();
         if self.pending_close.is_some() || self.open_gate.phase != OpenPhase::Idle {
             return;
@@ -891,15 +1339,30 @@ impl Desktop {
         };
     }
 
-    fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
         let m = k.modifiers;
         let control = m.control && !m.alt && !m.platform;
+        if self.composition.is_some() {
+            if k.key == "escape" {
+                self.cancel_composition();
+                window.notify_text_input_changed(&self.focus);
+                cx.stop_propagation();
+                cx.notify();
+            } else if control || m.platform {
+                self.notice = "Finish composition or Esc before shortcuts".into();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            // Otherwise the native input method owns the composing keystroke.
+            return;
+        }
         // Any subsequent keystroke cancels the prior paste request, including
         // navigation away and back before a slow platform reply.
         self.pointer_drag = None;
         let cancelled = self.cancel_paste();
         if cancelled && k.key == "escape" {
+            cx.stop_propagation();
             cx.notify();
             return;
         }
@@ -1102,6 +1565,10 @@ impl Desktop {
         } else {
             false
         };
+        if handled {
+            cx.stop_propagation();
+            window.notify_text_input_changed(&self.focus);
+        }
         if handled || cancelled {
             cx.notify();
         }
@@ -1122,6 +1589,7 @@ impl Desktop {
                 *v == view
                     && hit.document == state.document
                     && hit.revision == doc.revision()
+                    && hit.projection_epoch.is_none()
                     && point.y >= hit.bounds.top()
                     && point.y < hit.bounds.bottom()
                     && (drag || hit.bounds.contains(&point))
@@ -1156,6 +1624,10 @@ impl Desktop {
         Some((state.document, doc.revision(), byte))
     }
     fn pointer_down(&mut self, view: ViewId, point: gpui::Point<gpui::Pixels>, shift: bool) {
+        if self.composition.is_some() {
+            self.cancel_composition();
+            return;
+        }
         self.cancel_paste();
         self.pointer_drag = None;
         if self.pending_close.is_some() || self.open_gate.phase != OpenPhase::Idle {
@@ -1305,18 +1777,27 @@ impl Desktop {
             .editor()
             .document(state.document)
             .expect("rendered document");
-        let sel = state.selections.primary();
-        let caret = doc
-            .buffer()
+        let composition = self
+            .active_composition()
+            .filter(|c| self.model.active_view() == Some(view) && c.line == index);
+        let projected_line = composition.and_then(|c| {
+            c.projection
+                .line_without_eol(index)
+                .ok()
+                .map(|value| value.to_string())
+        });
+        let line = projected_line.as_deref().unwrap_or(line);
+        let source = composition.map_or(doc.buffer(), |c| &c.projection);
+        let sel = composition
+            .and_then(|c| ime::raw_range(&c.projection, c.selected.clone()))
+            .map(|r| Selection::new(r.start, r.end))
+            .unwrap_or(state.selections.primary());
+        let caret = source
             .byte_to_position(sel.head, PositionEncoding::Utf8)
             .ok();
         let active_line =
             caret.is_some_and(|p| p.line == index) && self.model.active_view() == Some(view);
-        let line_start = doc
-            .buffer()
-            .line_byte_range(index)
-            .expect("visible line")
-            .start;
+        let line_start = source.line_byte_range(index).expect("visible line").start;
         let range = sel.range();
         let selected_start = range.start.saturating_sub(line_start).min(line.len());
         let selected_end = range.end.saturating_sub(line_start).min(line.len());
@@ -1325,12 +1806,19 @@ impl Desktop {
         } else {
             None
         };
+        let mark_raw = composition.and_then(|c| ime::raw_range(&c.projection, c.marked.clone()));
+        let projection_epoch = composition.map(|_| self.composition_epoch);
         let visual = VisualLine::new(line);
         let selection = visual
             .display_for_raw(selected_start)
             .zip(visual.display_for_raw(selected_end))
             .filter(|(a, b)| a < b);
         let caret_index = caret_col.and_then(|col| visual.display_for_raw(col));
+        let mark = mark_raw.and_then(|r| {
+            visual
+                .display_for_raw(r.start.saturating_sub(line_start))
+                .zip(visual.display_for_raw(r.end.saturating_sub(line_start)))
+        });
         let document = doc.id();
         let revision = doc.revision();
         let hits = self.row_hits.clone();
@@ -1338,7 +1826,9 @@ impl Desktop {
         let spans = self
             .syntax_cache
             .as_ref()
-            .filter(|s| s.document == document && s.revision == revision)
+            .filter(|s| {
+                projection_epoch.is_none() && s.document == document && s.revision == revision
+            })
             .map_or(&[][..], |s| s.spans.as_slice());
         let runs = syntax_runs(&visual, line_start, line.len(), spans);
         let content = gpui::canvas(
@@ -1380,6 +1870,17 @@ impl Desktop {
                     eprintln!("Axon: native row paint unavailable");
                     return;
                 }
+                if let Some((a, b)) = mark {
+                    let x1 = layout.x_for_index(a);
+                    let x2 = layout.x_for_index(b);
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            gpui::point(bounds.left() + x1.min(x2), bounds.bottom() - px(2.)),
+                            size((x2 - x1).abs().max(px(2.)), px(2.)),
+                        ),
+                        rgb(ACCENT),
+                    ));
+                }
                 if let Some(caret) = caret_index {
                     window.paint_quad(gpui::fill(
                         Bounds::new(
@@ -1401,6 +1902,7 @@ impl Desktop {
                         line_start,
                         visual,
                         layout,
+                        projection_epoch,
                     },
                 );
             },
@@ -1567,12 +2069,97 @@ fn smoke_mouse_selection(window: &mut Window, app: &mut App, entity: gpui::Entit
     println!(
         "PASS: GPUI shaped native mouse hit-test drag across Unicode CRLF and shift selection"
     );
-    app.quit();
+    smoke_ime(window, app, entity);
+}
+
+fn smoke_ime(window: &mut Window, app: &mut App, entity: gpui::Entity<Desktop>) {
+    use gpui::InputHandler as _;
+    let desktop = entity.read(app);
+    let target = PasteTarget::capture(&desktop.model).unwrap();
+    let prior = desktop
+        .model
+        .editor()
+        .document(target.document)
+        .unwrap()
+        .text();
+    assert_eq!(desktop.model.copy_selection(target.view).unwrap(), "界🦀");
+    let mut bridge = NativeInputBridge {
+        owner: entity.downgrade(),
+        view: target.view,
+        document: target.document,
+        epoch: desktop.input_epoch,
+    };
+    assert!(bridge.accepts_text_input(window, app));
+    let selected = bridge
+        .selected_text_range(false, window, app)
+        .unwrap()
+        .range;
+    let mut adjusted = None;
+    assert_eq!(
+        bridge
+            .text_for_range(selected.clone(), &mut adjusted, window, app)
+            .as_deref(),
+        Some("界🦀")
+    );
+    assert_eq!(adjusted, Some(selected));
+    bridge.replace_and_mark_text_in_range(None, "tie", None, window, app);
+    assert_eq!(
+        entity
+            .read(app)
+            .model
+            .editor()
+            .document(target.document)
+            .unwrap()
+            .revision(),
+        target.revision
+    );
+    assert_eq!(
+        entity
+            .read(app)
+            .model
+            .editor()
+            .document(target.document)
+            .unwrap()
+            .text(),
+        prior
+    );
+    window.on_next_frame(move |window,app|{
+        let marked=bridge.marked_text_range(window,app).unwrap();
+        assert_eq!(bridge.text_for_range(marked.clone(),&mut None,window,app).as_deref(),Some("tie"));
+        assert!(bridge.bounds_for_range(marked,window,app).is_some());
+        let d=entity.read(app);assert!(d.row_hits.borrow().values().any(|h|h.projection_epoch==Some(d.composition_epoch)&&h.layout.text.contains("tie")));
+        bridge.replace_and_mark_text_in_range(None,"tiếng",None,window,app);
+        assert_eq!(entity.read(app).model.editor().document(target.document).unwrap().revision(),target.revision);
+        window.on_next_frame(move |window,app|{
+            let marked=bridge.marked_text_range(window,app).unwrap();
+            assert_eq!(bridge.text_for_range(marked.clone(),&mut None,window,app).as_deref(),Some("tiếng"));
+            assert!(bridge.bounds_for_range(marked,window,app).is_some());
+            bridge.replace_text_in_range(None,"Tiếng",window,app);
+            let expected=prior.replace("界🦀","Tiếng");
+            let doc=entity.read(app).model.editor().document(target.document).unwrap();
+            assert_eq!(doc.text(),expected);assert_eq!(doc.revision().get(),target.revision.get()+1);
+            assert!(bridge.marked_text_range(window,app).is_none());
+            window.dispatch_event(smoke_key("z",None,true),app);
+            assert_eq!(entity.read(app).model.editor().document(target.document).unwrap().text(),prior);
+            assert_eq!(entity.read(app).model.copy_selection(target.view).unwrap(),"界🦀");
+            let rev=entity.read(app).model.editor().document(target.document).unwrap().revision();
+            bridge.replace_and_mark_text_in_range(None,"vie",None,window,app);
+            assert!(bridge.marked_text_range(window,app).is_some());
+            window.dispatch_event(smoke_key("escape",None,false),app);
+            assert!(entity.read(app).composition.is_none());
+            bridge.replace_text_in_range(None,"late",window,app);
+            let doc=entity.read(app).model.editor().document(target.document).unwrap();
+            assert_eq!(doc.text(),prior);assert_eq!(doc.revision(),rev);
+            println!("PASS: GPUI native input handler synthetic Vietnamese preedit geometry commit undo cancel rejects stale callback");
+            app.quit();
+        });
+    });
 }
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.row_hits.borrow_mut().clear();
+        self.refresh_input_target();
         self.resize_rows(f32::from(window.viewport_size().height));
         self.refresh_syntax(cx);
         if self.first_frame && (!self.smoke || self.syntax_cache.is_some()) {
@@ -1882,6 +2469,12 @@ impl Render for Desktop {
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.pending_close.is_none() && this.open_gate.phase == OpenPhase::Idle {
+                            if this.composition.is_some() {
+                                this.notice =
+                                    "Finish composition or Esc before switching tabs".into();
+                                cx.notify();
+                                return;
+                            }
                             this.cancel_paste();
                             this.pointer_drag = None;
                             let _ = this.model.activate(id);
@@ -1942,6 +2535,38 @@ impl Render for Desktop {
                         );
                         cx.notify();
                     }));
+                if Some(view) == focused
+                    && self.input_epoch < u64::MAX
+                    && self.pending_close.is_none()
+                    && self.open_gate.phase == OpenPhase::Idle
+                {
+                    let owner = cx.entity().downgrade();
+                    let document = tab.document;
+                    let epoch = self.input_epoch;
+                    let focus = self.focus.clone();
+                    panel = panel.child(
+                        gpui::canvas(
+                            |_, _, _| (),
+                            move |_, _, window, app| {
+                                window.handle_input(
+                                    &focus,
+                                    NativeInputBridge {
+                                        owner,
+                                        view,
+                                        document,
+                                        epoch,
+                                    },
+                                    app,
+                                );
+                            },
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(1.))
+                        .h(px(1.)),
+                    );
+                }
                 match self.model.snapshot(view, self.rows) {
                     Ok(snapshot) => {
                         for (i, line) in snapshot.lines.iter().enumerate() {
@@ -2216,9 +2841,14 @@ fn main() {
                 let close_entity = entity.clone();
                 window.on_window_should_close(cx, move |_, app| {
                     close_entity.update(app, |view, cx| {
-                        if !view.smoke && (view.model.saving_document().is_some() || view.model.tabs().iter().any(|tab| tab.dirty)) {
+                        if !view.smoke
+                            && (view.composition.is_some()
+                                || view.model.saving_document().is_some()
+                                || view.model.tabs().iter().any(|tab| tab.dirty))
+                        {
                             view.notice =
-                                "Unsaved tabs or save in progress · close each explicitly before exiting".into();
+                                "Unsaved tabs, pending composition or save · finish before exiting"
+                                    .into();
                             cx.notify();
                             false
                         } else {

@@ -31,6 +31,7 @@ pub enum WorkspaceError {
     StaleClose,
     SaveInProgress,
     StaleSave,
+    StaleInput,
     Clipboard(ClipboardError),
     ViewportLimit,
 }
@@ -412,6 +413,64 @@ impl WorkspaceEditor {
             ));
         }
         self.dispatch(view, Command::Insert(text))
+    }
+    /// Commit a bounded native input replacement only against the exact active
+    /// document, revision and selection captured by the frontend. No mutation
+    /// is possible on stale, read-only, scalar/CRLF or size failures.
+    pub fn replace_input_range(
+        &mut self,
+        view: ViewId,
+        expected_revision: Revision,
+        expected_selection: crate::Selection,
+        range: std::ops::Range<usize>,
+        text: String,
+    ) -> Result<(), WorkspaceError> {
+        if self.active_view() != Some(view) {
+            return Err(WorkspaceError::InactiveView);
+        }
+        let id = self.active.ok_or(WorkspaceError::UnknownTab)?;
+        let index = self.index(id)?;
+        if self.tabs[index].readonly {
+            return Err(WorkspaceError::ReadOnly);
+        }
+        let state = self.editor.view(view)?;
+        let doc = self.editor.document(id)?;
+        if state.selections.as_slice().len() != 1
+            || state.selections.primary() != expected_selection
+            || doc.revision() != expected_revision
+        {
+            return Err(WorkspaceError::StaleInput);
+        }
+        doc.buffer()
+            .validate_range(&range)
+            .map_err(crate::EditError::InvalidRange)
+            .map_err(EditorError::from)?;
+        if !doc.buffer().is_grapheme_boundary(range.start)
+            || !doc.buffer().is_grapheme_boundary(range.end)
+        {
+            return Err(WorkspaceError::StaleInput);
+        }
+        let remaining = doc.buffer().len_bytes() - range.len();
+        if text.len() > MAX_LOCAL_CLIPBOARD_BYTES
+            || remaining
+                .checked_add(text.len())
+                .is_none_or(|len| len > MAX_WORKSPACE_FILE_BYTES)
+            || !self.budget(text.len().saturating_sub(range.len()))
+        {
+            return Err(WorkspaceError::Limit);
+        }
+        self.editor
+            .replace_user_range(view, expected_revision, range, text)?;
+        let last = self
+            .editor
+            .document(id)?
+            .buffer()
+            .len_lines()
+            .saturating_sub(1);
+        for pane in &mut self.tabs[index].panes {
+            pane.first_line = pane.first_line.min(last);
+        }
+        Ok(())
     }
     pub fn scroll_to(&mut self, view: ViewId, first_line: usize) -> Result<(), WorkspaceError> {
         let id = self.active.ok_or(WorkspaceError::UnknownTab)?;
@@ -881,5 +940,44 @@ mod tests {
             workspace.copy_selection(view),
             Err(WorkspaceError::InactiveView)
         );
+    }
+    #[test]
+    fn ime_replacement_is_atomic_and_undo_restores_actual_selection() {
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file("a", "e\u{301}🦀\r\nlast".as_bytes().to_vec());
+        let mut w = WorkspaceEditor::new();
+        let id = w.open_path(&fs, "a").unwrap();
+        let v = w.active_view().unwrap();
+        let selected = Selection::caret(0);
+        let rev = w.editor().document(id).unwrap().revision();
+        assert!(w
+            .replace_input_range(v, rev, selected, 1..3, "x".into())
+            .is_err());
+        assert!(w
+            .replace_input_range(v, rev, selected, 3..5, "x".into())
+            .is_err());
+        assert!(w
+            .replace_input_range(v, rev, selected, 7..8, "x".into())
+            .is_err());
+        assert_eq!(
+            w.editor().document(id).unwrap().text(),
+            "e\u{301}🦀\r\nlast"
+        );
+        w.replace_input_range(v, rev, selected, 3..7, "Việt".into())
+            .unwrap();
+        assert_eq!(
+            w.editor().document(id).unwrap().text(),
+            "e\u{301}Việt\r\nlast"
+        );
+        assert_eq!(
+            w.replace_input_range(v, rev, selected, 0..0, "stale".into()),
+            Err(WorkspaceError::StaleInput)
+        );
+        w.dispatch(v, Command::Undo).unwrap();
+        assert_eq!(
+            w.editor().document(id).unwrap().text(),
+            "e\u{301}🦀\r\nlast"
+        );
+        assert_eq!(w.editor().view(v).unwrap().selections.primary(), selected);
     }
 }
