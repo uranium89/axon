@@ -6,6 +6,8 @@ pub mod auth;
 pub mod workspace;
 
 #[cfg(target_os = "linux")]
+pub mod owner_file;
+#[cfg(target_os = "linux")]
 pub mod preview;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
