@@ -136,3 +136,81 @@ Test fragmentation, oversized messages, backpressure, invalid origin,
 unauthorized/expired/revoked sessions, disconnect/lease fencing, and TLS
 configuration on a private host. No unauthenticated listener or public
 deployment is authorized here.
+
+## Private WebSocket transport test harness (#68)
+
+Owner approved Axum 0.8.9, Tokio 1.55.0 and necessary crates.io dependencies
+for private transport tests on 2026-12-27. The new `axon-server` crate is
+**test-only**: native target dev-dependencies, no public router, executable,
+CLI listener or production connection API. Unit tests create an ephemeral
+IPv4 loopback listener; they never bind a wildcard or public address.
+The mock peer uses the same resolved WebSocket stack (tokio-tungstenite
+0.29.0, futures-util 0.3.34), without TLS or provider features.
+
+The fixture itself supplies a synthetic `TrustedAdapter` grant; matching
+Origin, Host and the single exact `axon.v1` subprotocol are independent
+upgrade requirements, not authentication. Missing/wrong grants and
+wrong/duplicate Origin, Host or protocol are refused before document data.
+The authority's one-live-writer lease is obtained before upgrading. A
+second writer gets a fixed denial. The WebSocket library caps frame and
+reassembled message size at 1 MiB, with mask validation and a bounded
+write buffer (1 MiB + 4 KiB). The negotiated smaller protocol cap is
+enforced by Authority before application JSON decode; global WebSocket
+reassembly, not dynamically negotiated allocation, remains capped at 1 MiB.
+One text/binary message is dispatched serially, then its bounded JSON
+reply is sent; there is no application message queue. Control frames,
+malformed messages and transport failures have no edit capability. Each
+connection has bounded message count (256 in test harness), idle/send
+deadlines and a total lifetime. Disconnect explicitly fences the lease;
+dropping it also releases the writer. The fixture uses small documents,
+not a production worker/resource benchmark.
+
+Actual native loopback tests exercise same-session replay with exact bytes
+and later draft retention, invalid grant/missing/foreign origin, Host
+and protocol denials and competing writers, library-managed fragmentation
+before dispatch, global frame and message limits, negotiated caps and
+worst-case escaped JSON reply, malformed/foreign requests, idle deadlines,
+bounded dispatch count, and listener shutdown. Tests simulate a lost ACK
+by receiving but deliberately not delivering it to Replica. No real
+credentials are used. Running this harness does not authenticate a human,
+establish trusted proxy identity, demonstrate TLS or enforce host
+filesystem/process isolation. The whole adapter is compiled only for
+native tests, not as an unauthenticated service ready for deployment.
+
+### Dependency evidence
+
+`Cargo.lock` adds 49 registry packages, all from crates.io; previously
+locked external package versions and checksums remain unchanged. Direct
+pins as approved; tokio-tungstenite and futures-util are already mandatory
+transitives reused by the client tests, pinned to their resolved versions.
+No Rustls or TLS backend. The WebSocket SHA-1 dependency is for the
+protocol upgrade handshake, not identity authentication.
+
+All 49 new archive SHA-256 values matched the official Cargo.lock
+checksums. Declared MSRV for 35 of the new packages is ≤ 1.101.0 (14 do
+not declare MSRV; compilation is actual evidence on the selected target).
+All new license declarations reviewed, generally MIT/Apache-2.0 permissive
+options, including matchit MIT AND BSD-3-Clause and zerocopy BSD-2-Clause
+OR Apache-2.0 OR MIT. Target-only r-efi has MIT OR Apache-2.0 OR
+LGPL-2.1-or-later declaration but no bundled license text; it is absent
+from the Linux/MSVC test, Linux CLI and WASM web graphs and remains
+manifest-only, not distribution clearance. No GPL-only or LGPL-only
+dependency was selected. [OSV](https://osv.dev/) batch query on 2026-12-27
+(`POST https://api.osv.dev/v1/querybatch`, package ecosystem `crates.io`,
+name and exact version for each of the 49) returned no advisories; this
+is a point-in-time check, not a security guarantee. Exact per-package
+checksum, SPDX, MSRV declaration, selected target flags and advisory
+result are recorded in [transport-dependencies.csv](transport-dependencies.csv).
+
+The lock/license inventory and notices were regenerated from cached
+archives, adding Linux and Windows/MSVC server-test columns; previously
+manifest-only entries with verified archives were upgraded. Current
+161 external entries: 158 checksum/notice-verified, 3 target-only
+manifest-only gaps (r-efi and two winapi GNU architecture packages).
+All selected Linux CLI/WASM web/Linux and MSVC harness graphs have
+archive evidence; server deps do not enter the browser web graph.
+These remain draft compliance notices, not legal or release clearance.
+Real authentication, private host/proxy boundary, TLS, browser runtime,
+process/filesystem containment and resource measurements remain open
+under #17. No public deployment, access changes or extra provider
+credentials were initiated.
