@@ -1,7 +1,10 @@
-//! ACP v1 text-only mock client. No I/O, provider, authentication or execution
-//! is performed here. The transport owns fencing, deadlines and backpressure.
+//! ACP v1 text-only protocol client and bounded caller-owned stdio framing.
+//! The state machine does not perform I/O. The stdio module owns framing and
+//! connection fencing; a host must supervise deadlines and child processes.
+//! No provider, credential collection or executable launch is implemented.
 pub mod context;
 pub mod patch;
+pub mod stdio;
 mod wire;
 
 use serde_json::{json, Value};
