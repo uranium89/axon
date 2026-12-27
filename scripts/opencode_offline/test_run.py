@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from run import extract_executable, create_args, scratch_archive, fetch_and_verify, DIGEST, URL
+from run import extract_executable, create_args, scratch_archive, fetch_and_verify, version_failure, DIGEST, URL
 
 
 def archive(path, entries):
@@ -34,6 +34,9 @@ class OfflinePolicyTests(unittest.TestCase):
                        "--log-driver=local"):
             self.assertIn(option, args)
         self.assertNotIn("--privileged", args)
+        self.assertIn("max-size=1m", args)
+        self.assertIn("max-file=1", args)
+        self.assertIn("compress=false", args)
         self.assertEqual(args.count("--mount"), 1)
         self.assertEqual(args[-2:], ["/opencode", "acp"])
         self.assertNotIn("GH_TOKEN", " ".join(args))
@@ -58,6 +61,14 @@ class OfflinePolicyTests(unittest.TestCase):
             with_token = [(args[1:3], env["GH_TOKEN"]) for args, env in captured if "GH_TOKEN" in env]
             self.assertEqual(with_token, [(["release", "verify"], "synthetic-ephemeral-token"),
                                           (["release", "verify-asset"], "synthetic-ephemeral-token")])
+
+    def test_version_failure_is_classified_without_raw_output(self):
+        self.assertEqual(version_failure("error while loading shared libraries: libfoo.so.1: cannot open"),
+                         "missing runtime library libfoo.so.1")
+        self.assertEqual(version_failure("sensitive fixture text: permission denied"),
+                         "permission denied")
+        self.assertEqual(version_failure("arbitrary untrusted \x1b[31mtext"),
+                         "unclassified runtime failure (raw output withheld)")
 
     def test_select_exact_regular_elf_without_extracting_other_files(self):
         with tempfile.TemporaryDirectory() as tmp:
