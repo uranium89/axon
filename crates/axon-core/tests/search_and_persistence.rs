@@ -694,3 +694,61 @@ fn chunked_search_handles_long_queries_and_exact_chunk_edges() {
         assert_eq!(got, truncated, "cap={cap}");
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn real_native_v3_recovery_reopen_preserves_unicode_bom_and_external_conflict() {
+    use axon_platform::native::{NativeFileSystem, NativeRecoveryJournal};
+    use std::{fs, path::PathBuf};
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = Fixture(
+        std::env::temp_dir().join(format!("axon-native-recovery-core-{}", std::process::id())),
+    );
+    fs::create_dir(&root.0).unwrap();
+    let path = root.0.join("source.txt");
+    let orig = "\u{feff}界\r\n";
+    fs::write(&path, orig.as_bytes()).unwrap();
+    let mut filesystem = NativeFileSystem::new();
+    let (mut doc, state) = open_from_fs(
+        &filesystem,
+        path.to_str().unwrap(),
+        None,
+        HistoryLimits::default(),
+    )
+    .unwrap();
+    let end = doc.buffer().len_bytes();
+    doc.replace(doc.revision(), end..end, "🦀").unwrap();
+    let recovered_text = doc.text();
+    {
+        let mut journal = NativeRecoveryJournal::open(root.0.join("journal")).unwrap();
+        checkpoint_recovery(&mut journal, &FakeClock::new(42), "fixture", &doc, &state).unwrap();
+    }
+    let journal = NativeRecoveryJournal::open(root.0.join("journal")).unwrap();
+    let (recovered, mut state) = restore_recovery(&journal, "fixture", HistoryLimits::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.text(), recovered_text);
+    assert!(state.is_dirty(&recovered));
+    assert_eq!(fs::read(&path).unwrap(), orig.as_bytes());
+    fs::write(&path, b"external\r\n").unwrap();
+    assert!(matches!(
+        save_to_fs(
+            &mut filesystem,
+            &recovered,
+            &mut state,
+            SymlinkPolicy::Reject,
+            Durability::SyncFile
+        ),
+        Err(PersistenceError::Save(SaveError::Conflict(_)))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), b"external\r\n");
+    assert_eq!(
+        journal.load("fixture").unwrap().unwrap().bytes,
+        recovered_text.as_bytes()
+    );
+}
