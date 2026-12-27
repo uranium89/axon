@@ -249,6 +249,16 @@ impl NativeRecoveryJournal {
             Ok(Self { dir, identity })
         }
     }
+    /// Acquire a Linux process-lifetime exclusive lease on the pinned journal
+    /// directory. All opt-in terminal instances cooperate; kernel releases
+    /// the lock on process death. Not protection against unrelated owner I/O.
+    #[cfg(target_os = "linux")]
+    pub fn lock_terminal_session(&self) -> Result<(), RecoveryError> {
+        use rustix::fs::{flock, FlockOperation};
+        self.verify_dir()?;
+        flock(&self.handle, FlockOperation::NonBlockingLockExclusive)
+            .map_err(|_| denied("recovery directory already in use or locking unavailable"))
+    }
     fn name(key: &str) -> Result<String, RecoveryError> {
         validate_recovery_key(key)?;
         Ok(format!("{key}.axonrec"))
