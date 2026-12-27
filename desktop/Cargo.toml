@@ -1,0 +1,25 @@
+[package]
+name = "axon-gpui"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.101.0"
+license = "Apache-2.0"
+publish = false
+
+# Standalone desktop workspace: ordinary CLI/WASM resolution and CI
+# never pull in GPUI or its platform-specific graph.
+[workspace]
+resolver = "2"
+
+[dependencies]
+axon-core = { path = "../crates/axon-core" }
+axon-platform = { path = "../crates/axon-platform" }
+gpui = { version = "=0.3.0", default-features = false }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev]
+debug = 0
+incremental = false
