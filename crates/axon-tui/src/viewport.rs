@@ -248,6 +248,7 @@ pub struct DocumentSession {
     pub(crate) requested_readonly: bool,
     pub(crate) workspace_start: bool,
     pub(crate) local_clipboard: LocalClipboard,
+    pub(crate) save_epoch: u64,
 }
 
 impl DocumentSession {
@@ -294,6 +295,7 @@ impl DocumentSession {
             requested_readonly,
             workspace_start: false,
             local_clipboard: LocalClipboard::new(),
+            save_epoch: 0,
         })
     }
 
@@ -360,6 +362,7 @@ impl DocumentSession {
             requested_readonly: false,
             workspace_start: false,
             local_clipboard: LocalClipboard::new(),
+            save_epoch: 0,
         })
     }
 
@@ -427,6 +430,7 @@ impl DocumentSession {
             Durability::SyncFile,
         ) {
             Ok(outcome) => {
+                self.save_epoch = self.save_epoch.saturating_add(1);
                 self.status_message = Some(format!("Saved {} bytes", outcome.bytes_written));
                 Ok(outcome.bytes_written)
             }

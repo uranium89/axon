@@ -20,11 +20,12 @@ def require(condition, stage):
 
 
 class Terminal:
-    def __init__(self, binary, root, args):
+    def __init__(self, binary, root, args, extra_env=None):
         self.master, self.slave = pty.openpty()
         termios.tcsetwinsize(self.slave, (36,120))
         self.before = termios.tcgetattr(self.slave)
         env = {"TERM":"xterm-256color","HOME":str(root),"PATH":"/usr/local/bin:/usr/bin:/bin","LANG":"C.UTF-8"}
+        if extra_env: env.update(extra_env)
         self.proc = subprocess.Popen([str(binary),*map(str,args)], stdin=self.slave,
                                      stdout=self.slave,stderr=self.slave,env=env)
         self.screen=Screen()

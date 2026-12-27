@@ -934,7 +934,6 @@ fn run_loop(
         }
     }
 
-    lsp.stop();
     overlays.close();
     drop(terminal);
     if let Err(errs) = guard.restore() {
@@ -942,6 +941,10 @@ fn run_loop(
             return Err(first);
         }
     }
+    if !lsp.finish_saved(session) {
+        eprintln!("axon: LSP save notification not confirmed before exit; local save unchanged");
+    }
+    lsp.stop();
     Ok(())
 }
 

@@ -50,3 +50,27 @@ Axon does not install language servers or dependencies.
   ```
 
 The Linux harness uses procfs and Python pidfds. Pass `--hung-only` to run the direct-child PID checks without rust-analyzer. They cover hung initialization, rapid off/on, disconnect, repeated restart, a server ignoring shutdown, terminal restoration and child absence at process exit. For the full run, use the pinned toolchain including rust-src. Pass `--rust-analyzer /absolute/toolchain/bin/rust-analyzer` for a standalone toolchain. The isolated fixture verifies the saved completion text and targets only a verified direct analyzer child for the disconnect test.
+
+### Save notification and size fence (#115)
+
+The terminal tracks a save epoch only after the actual filesystem save
+succeeds (even when explicitly saving the same revision). It sends a
+bounded exact LF-shadow save snapshot as a queue barrier: flush/sync that
+revision before negotiated `textDocument/didSave`, then allow newer edits.
+No synthetic notification on open, dirty edit, failed/conflicting save,
+or read-only action. A server that does not advertise save support receives
+no didSave. If transport backpressure fills the queue, retain the latest
+unsent exact saved snapshot and do not advance past its barrier; requests
+can report busy. On graceful exit, after terminal restoration, allow up to
+500 ms for the queued save notification before ordinary bounded teardown.
+A local save is never conditioned on LSP success.
+Before creating an owned text shadow or requesting features, reject documents
+larger than 1 MiB in raw bytes. Existing explicit trust, offline single-file
+mode, normalized LF mapping, and `checkOnSave: false` remain unchanged.
+
+Actual Linux PTY `scripts/lsp_save_pty.py` uses an original synthetic
+protocol peer, verifies keyboard Save and Save-and-quit ordering and exact
+LF/disk CRLF text. Existing hung-only real process lifecycle test also
+checks restoration and direct-child reaping. No new rust-analyzer binary or
+rust-src was installed for this change; it does not claim a fresh live
+rust-analyzer run beyond the prior pinned-toolchain evidence.

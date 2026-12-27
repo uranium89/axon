@@ -102,6 +102,9 @@ impl LspConfig {
         if !canon_doc.starts_with(&self.workspace_root) {
             return Err("LSP refused: document is outside trusted workspace root".to_string());
         }
+        if !fs::metadata(&canon_doc).is_ok_and(|m| m.is_file()) {
+            return Err("LSP refused: document must be a regular file".into());
+        }
         Ok(canon_doc)
     }
 }
@@ -222,7 +225,14 @@ pub enum LspStatus {
     Disconnected(String),
 }
 
+struct SavedSync {
+    doc_id: DocumentId,
+    revision: u64,
+    epoch: u64,
+    lf_text: String,
+}
 enum WorkerCmd {
+    Save(SavedSync),
     Sync {
         doc_id: DocumentId,
         revision: u64,
@@ -281,6 +291,8 @@ struct WorkerHandle {
     shutdown: Arc<AtomicBool>,
     latest_rev: Arc<AtomicU64>,
     latest_gen: Arc<AtomicU64>,
+    save_requested: Arc<AtomicU64>,
+    save_processed: Arc<AtomicU64>,
     join: JoinHandle<()>,
 }
 
@@ -319,6 +331,8 @@ pub struct LspController {
     worker: Option<WorkerHandle>,
     stopping: Option<JoinHandle<()>>,
     pending_start: bool,
+    observed_save_epoch: u64,
+    pending_save: Option<SavedSync>,
 }
 
 impl Drop for LspController {
@@ -349,6 +363,8 @@ impl LspController {
             worker: None,
             stopping: None,
             pending_start: false,
+            observed_save_epoch: 0,
+            pending_save: None,
         }
     }
 
@@ -402,6 +418,9 @@ impl LspController {
                     format!("LSP[pid={pid}]")
                 }
             }
+            LspStatus::Disconnected(msg) if msg.contains("1 MiB") => {
+                "LSP[limit 1MiB F7]".to_string()
+            }
             LspStatus::Disconnected(_) => "LSP[disc F7]".to_string(),
         };
         Some(badge)
@@ -421,6 +440,7 @@ impl LspController {
     /// Explicitly stop the active worker without blocking the event loop.
     pub fn stop(&mut self) {
         self.pending_start = false;
+        self.pending_save = None;
         if let Some(worker) = self.worker.take() {
             debug_assert!(self.stopping.is_none());
             self.stopping = Some(worker.signal_stop());
@@ -456,7 +476,14 @@ impl LspController {
             }
         };
         let (doc_id, rev, raw_text) = match session.editor.document(session.document) {
-            Ok(doc) => (session.document, doc.revision(), doc.text()),
+            Ok(doc) if doc.buffer().len_bytes() <= MAX_LSP_DOC_BYTES => {
+                (session.document, doc.revision(), doc.text())
+            }
+            Ok(_) => {
+                self.status = LspStatus::Disconnected("document exceeds 1 MiB limit".into());
+                session.status_message = Some("LSP refused: document exceeds 1 MiB limit".into());
+                return;
+            }
             Err(_) => {
                 return;
             }
@@ -469,6 +496,8 @@ impl LspController {
 
         self.last_doc_id = Some(doc_id);
         self.last_synced_revision = Some(rev);
+        self.observed_save_epoch = session.save_epoch;
+        self.pending_save = None;
         self.status = LspStatus::Starting;
 
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<WorkerCmd>(CMD_CAPACITY);
@@ -476,10 +505,14 @@ impl LspController {
         let shutdown = Arc::new(AtomicBool::new(false));
         let latest_rev = Arc::new(AtomicU64::new(rev.get()));
         let latest_gen = Arc::new(AtomicU64::new(self.generation));
+        let save_requested = Arc::new(AtomicU64::new(session.save_epoch));
+        let save_processed = Arc::new(AtomicU64::new(session.save_epoch));
 
         let w_shutdown = shutdown.clone();
         let w_latest_rev = latest_rev.clone();
         let w_latest_gen = latest_gen.clone();
+        let w_save_requested = save_requested.clone();
+        let w_save_processed = save_processed.clone();
 
         let join = thread::spawn(move || {
             if w_shutdown.load(Ordering::Relaxed) {
@@ -496,6 +529,8 @@ impl LspController {
                 w_shutdown,
                 w_latest_rev,
                 w_latest_gen,
+                w_save_requested,
+                w_save_processed,
             );
         });
 
@@ -505,6 +540,8 @@ impl LspController {
             shutdown,
             latest_rev,
             latest_gen,
+            save_requested,
+            save_processed,
             join,
         });
         session.status_message = Some("LSP starting...".to_string());
@@ -521,21 +558,65 @@ impl LspController {
 
     /// Sync document edits to the running LSP worker using an LF shadow copy.
     pub fn sync_if_changed(&mut self, session: &DocumentSession) {
-        let Some(worker) = self.worker.as_ref() else {
+        if self.worker.is_none() {
             return;
-        };
+        }
         let Ok(doc) = session.editor.document(session.document) else {
             return;
         };
+        // Check rope length before making a String or LF shadow, even on
+        // requests after a large edit. Never clone a 100 MiB file on frame path.
+        if doc.buffer().len_bytes() > MAX_LSP_DOC_BYTES
+            || self.last_doc_id != Some(session.document)
+        {
+            self.stop();
+            self.status = LspStatus::Disconnected("document exceeds 1 MiB limit or changed".into());
+            return;
+        }
         let rev = doc.revision();
-        if self.last_doc_id == Some(session.document) && self.last_synced_revision == Some(rev) {
+        let Some(worker) = self.worker.as_ref() else {
+            return;
+        };
+        worker.latest_rev.store(rev.get(), Ordering::Relaxed);
+        if self.observed_save_epoch != session.save_epoch {
+            self.observed_save_epoch = session.save_epoch;
+            // Only completed disk saves with an exact matching buffer
+            // revision are authorized for didSave; never synthesize on open.
+            if session.saved.saved_revision == Some(rev) {
+                self.pending_save = Some(SavedSync {
+                    doc_id: session.document,
+                    revision: rev.get(),
+                    epoch: session.save_epoch,
+                    lf_text: to_lf_shadow(&doc.text()),
+                });
+                worker
+                    .save_requested
+                    .store(session.save_epoch, Ordering::Release);
+            }
+        }
+        // A save is a queue barrier. If the queue is full retain exactly the
+        // latest unsent saved snapshot, and never enqueue a newer Sync first.
+        if let Some(saved) = self.pending_save.take() {
+            let saved_rev = Revision::new(saved.revision);
+            match worker.tx.try_send(WorkerCmd::Save(saved)) {
+                Ok(()) => {
+                    self.last_synced_revision = Some(saved_rev);
+                    self.diagnostics.clear();
+                    self.diagnostics_revision = None;
+                    self.completions.clear();
+                    self.completions_origin = None;
+                }
+                Err(TrySendError::Full(WorkerCmd::Save(saved))) => {
+                    self.pending_save = Some(saved);
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+        if self.last_synced_revision == Some(rev) {
             return;
         }
         let lf_text = to_lf_shadow(&doc.text());
-        if lf_text.len() > MAX_LSP_DOC_BYTES {
-            return;
-        }
-        worker.latest_rev.store(rev.get(), Ordering::Relaxed);
         if worker
             .tx
             .try_send(WorkerCmd::Sync {
@@ -545,12 +626,35 @@ impl LspController {
             })
             .is_ok()
         {
-            self.last_doc_id = Some(session.document);
             self.last_synced_revision = Some(rev);
             self.diagnostics.clear();
             self.diagnostics_revision = None;
             self.completions.clear();
             self.completions_origin = None;
+        }
+    }
+
+    /// A local save never depends on LSP. On graceful quit only, after raw
+    /// terminal restoration, give queued save barriers a short bounded drain.
+    pub(crate) fn finish_saved(&mut self, session: &DocumentSession) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            if self.pending_save.is_some() || self.observed_save_epoch != session.save_epoch {
+                self.sync_if_changed(session);
+            }
+            let Some(worker) = self.worker.as_ref() else {
+                return true;
+            };
+            if self.pending_save.is_none()
+                && worker.save_processed.load(Ordering::Acquire)
+                    >= worker.save_requested.load(Ordering::Acquire)
+            {
+                return true;
+            }
+            if worker.join.is_finished() || Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -568,6 +672,10 @@ impl LspController {
             return;
         };
         let rev = doc.revision();
+        if self.pending_save.is_some() || self.last_synced_revision != Some(rev) {
+            session.status_message = Some("LSP busy syncing saved revision; retry request".into());
+            return;
+        }
         let raw = doc.text();
         let lf_byte = doc_byte_to_lf(&raw, view.selections.primary().head);
         self.generation = self.generation.wrapping_add(1);
@@ -608,6 +716,10 @@ impl LspController {
             return;
         };
         let rev = doc.revision();
+        if self.pending_save.is_some() || self.last_synced_revision != Some(rev) {
+            session.status_message = Some("LSP busy syncing saved revision; retry request".into());
+            return;
+        }
         let sel = view.selections.primary();
         let raw = doc.text();
         let lf_byte = doc_byte_to_lf(&raw, sel.head);
@@ -990,6 +1102,8 @@ fn run_worker(
     shutdown: Arc<AtomicBool>,
     latest_rev: Arc<AtomicU64>,
     latest_gen: Arc<AtomicU64>,
+    save_requested: Arc<AtomicU64>,
+    save_processed: Arc<AtomicU64>,
 ) {
     let Ok(root_uri) = path_to_file_uri(&cfg.workspace_root) else {
         let _ = evt_tx.try_send(WorkerEvt::Disconnected("invalid workspace URI".to_string()));
@@ -1042,7 +1156,9 @@ fn run_worker(
     let _ = evt_tx.try_send(WorkerEvt::Ready { pid });
 
     let _ = client.pull_diagnostics(current_rev, || {
-        shutdown.load(Ordering::Relaxed) || latest_rev.load(Ordering::Relaxed) != current_rev
+        shutdown.load(Ordering::Relaxed)
+            || latest_rev.load(Ordering::Relaxed) != current_rev
+            || save_requested.load(Ordering::Acquire) > save_processed.load(Ordering::Acquire)
     });
     if let Some(raw_diags) = client.diagnostics(current_rev) {
         let parsed = parse_diagnostics_for_doc(
@@ -1097,6 +1213,16 @@ fn run_worker(
             }
         }
 
+        // WouldBlock means the transport did not enqueue the change. Do
+        // not ingest any newer command while a preserved barrier waits.
+        if queue.sync.is_some() {
+            if let Err(err) = client.poll() {
+                let _ = evt_tx.try_send(WorkerEvt::Disconnected(format!("server exited: {err}")));
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
         let next_cmd = match queue.take_ready_cmd() {
             Some(cmd) => Some(cmd),
             None => match cmd_rx.recv_timeout(Duration::from_millis(50)) {
@@ -1114,6 +1240,57 @@ fn run_worker(
             match cmd {
                 WorkerCmd::Shutdown => break,
                 WorkerCmd::Sync { .. } => {}
+                WorkerCmd::Save(saved) => {
+                    if saved.doc_id != doc_id
+                        || saved.revision < current_rev
+                        || (saved.revision == current_rev && saved.lf_text != current_lf_text)
+                    {
+                        let _ = evt_tx.try_send(WorkerEvt::Error(
+                            "LSP ignored stale save notification".into(),
+                        ));
+                        save_processed.store(saved.epoch, Ordering::Release);
+                        continue;
+                    }
+                    if saved.revision > current_rev {
+                        match client.change(saved.lf_text.clone(), saved.revision) {
+                            Ok(()) => {
+                                current_rev = saved.revision;
+                                current_lf_text = saved.lf_text.clone();
+                                last_diags = None;
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                queue.cmd = Some(WorkerCmd::Save(saved));
+                                let _ = client.poll();
+                                thread::sleep(Duration::from_millis(10));
+                                continue;
+                            }
+                            Err(err) => {
+                                let _ = evt_tx.try_send(WorkerEvt::Disconnected(format!(
+                                    "didChange before save failed: {err}"
+                                )));
+                                return;
+                            }
+                        }
+                    }
+                    match client.saved(saved.revision) {
+                        Ok(()) => {
+                            save_processed.store(saved.epoch, Ordering::Release);
+                            need_diag_pull = true;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            queue.cmd = Some(WorkerCmd::Save(saved));
+                            let _ = client.poll();
+                            thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        Err(err) => {
+                            let _ = evt_tx.try_send(WorkerEvt::Disconnected(format!(
+                                "didSave failed: {err}"
+                            )));
+                            return;
+                        }
+                    }
+                }
                 WorkerCmd::Definition {
                     doc_id: req_doc,
                     revision,
@@ -1204,11 +1381,14 @@ fn run_worker(
         if need_diag_pull
             && queue.sync.is_none()
             && latest_rev.load(Ordering::Relaxed) == current_rev
+            && save_requested.load(Ordering::Acquire) <= save_processed.load(Ordering::Acquire)
         {
             need_diag_pull = false;
             let _ = client.pull_diagnostics(current_rev, || {
                 shutdown.load(Ordering::Relaxed)
                     || latest_rev.load(Ordering::Relaxed) != current_rev
+                    || save_requested.load(Ordering::Acquire)
+                        > save_processed.load(Ordering::Acquire)
             });
         }
 
@@ -1261,6 +1441,46 @@ mod tests {
             let mapped_back = lf_byte_to_doc(crlf, mapped_lf);
             assert_eq!(mapped_back, idx, "round-trip failed at doc byte {idx}");
         }
+    }
+
+    #[test]
+    fn save_is_a_barrier_between_older_and_newer_syncs() {
+        let doc = DocumentId(1);
+        let (tx, rx) = mpsc::sync_channel(8);
+        tx.send(WorkerCmd::Sync {
+            doc_id: doc,
+            revision: 1,
+            lf_text: "a".into(),
+        })
+        .unwrap();
+        tx.send(WorkerCmd::Save(SavedSync {
+            doc_id: doc,
+            revision: 1,
+            epoch: 1,
+            lf_text: "a".into(),
+        }))
+        .unwrap();
+        tx.send(WorkerCmd::Sync {
+            doc_id: doc,
+            revision: 2,
+            lf_text: "ab".into(),
+        })
+        .unwrap();
+        let mut q = PendingQueue::default();
+        q.drain_syncs(&rx, doc, 0);
+        assert_eq!(q.sync.as_ref().map(|(r, _)| *r), Some(1));
+        assert!(q.take_ready_cmd().is_none());
+        q.sync = None;
+        assert!(matches!(
+            q.take_ready_cmd(),
+            Some(WorkerCmd::Save(SavedSync {
+                revision: 1,
+                epoch: 1,
+                ..
+            }))
+        ));
+        q.drain_syncs(&rx, doc, 1);
+        assert_eq!(q.sync.as_ref().map(|(r, _)| *r), Some(2));
     }
 
     #[test]

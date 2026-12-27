@@ -138,6 +138,7 @@ dependencies = [
  "axon-syntax",
  "crossterm",
  "ratatui",
+ "serde_json",
  "unicode-segmentation",
  "unicode-width",
 ]
