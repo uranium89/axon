@@ -171,6 +171,18 @@ pub enum RecoveryError {
 pub trait FileSystem {
     fn stat(&self, path: &str) -> Result<Option<FileVersion>, FsError>;
     fn load(&self, path: &str, max_bytes: Option<u64>) -> Result<LoadedFile, LoadError>;
+    /// Scoped picker load. Unknown backends fail closed instead of silently
+    /// substituting an unscoped path load.
+    fn load_in_workspace(
+        &self,
+        _root: &std::path::Path,
+        _path: &str,
+        _max_bytes: u64,
+    ) -> Result<LoadedFile, LoadError> {
+        Err(LoadError::Io(
+            "workspace-scoped load unsupported by this filesystem".into(),
+        ))
+    }
     fn save(&mut self, request: &SaveRequest) -> Result<SaveOutcome, SaveError>;
 }
 
