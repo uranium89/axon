@@ -939,25 +939,32 @@ async fn actual_lost_ack_reconnect_keeps_draft_and_replays_identical_bytes() {
 #[tokio::test]
 #[ignore = "requires explicitly built WASM and installed sandboxed Chrome"]
 async fn actual_browser_authenticated_wasm_replica() {
-    browser_case(false, false).await;
+    browser_case(false, false, false).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires explicitly built WASM and installed sandboxed Chrome"]
 async fn actual_browser_reconnect_lost_ack() {
-    browser_case(true, false).await;
+    browser_case(true, false, false).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires explicitly built WASM and installed sandboxed Chrome"]
 async fn actual_browser_throttled_payload() {
-    browser_case(false, true).await;
+    browser_case(false, true, false).await;
 }
 
 #[cfg(target_os = "linux")]
-async fn browser_case(reconnect: bool, performance: bool) {
+#[tokio::test]
+#[ignore = "requires explicitly built WASM and installed sandboxed Chrome"]
+async fn actual_browser_local_draft_review() {
+    browser_case(false, false, true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn browser_case(reconnect: bool, performance: bool, draft: bool) {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         path::Path,
@@ -1001,6 +1008,8 @@ async fn browser_case(reconnect: bool, performance: bool) {
                 "reconnect"
             } else if performance {
                 "performance"
+            } else if draft {
+                "draft"
             } else {
                 "normal"
             })
@@ -1162,7 +1171,14 @@ async fn browser_case(reconnect: bool, performance: bool) {
     send_ticket(&mut peer, ticket.as_bytes()).await;
     let mut replica = Replica::new(OWNER);
     read_snapshot(&mut replica, &mut peer, MIN_FRAME, 4).await;
-    assert_eq!(replica.confirmed().unwrap().text(), "fixture\r\n中🦀");
+    assert_eq!(
+        replica.confirmed().unwrap().text(),
+        if draft {
+            "fixture\r\n界🦀 local more"
+        } else {
+            "fixture\r\n中🦀"
+        }
+    );
     assert_eq!(replica.confirmed().unwrap().revision(), 1);
     println!("PASS: independent authority re-read verified exact Unicode/CRLF at revision 1");
     close(&fixture, peer).await;
