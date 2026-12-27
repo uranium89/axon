@@ -1,0 +1,589 @@
+//! Frontend-neutral multi-tab/two-pane session for the desktop adapter.
+//! Storage is explicit and caller-owned. No renderer, native GUI, picker,
+//! background I/O, or permission grant is hidden in the workspace model.
+use crate::{
+    save_to_fs, BaseVersion, Command, DocumentId, Editor, EditorError, HistoryLimits,
+    PersistenceError, Revision, SavedState, ViewId, ViewSnapshot,
+};
+use axon_platform::{Durability, FileSystem, SaveOutcome, SymlinkPolicy};
+
+pub const MAX_WORKSPACE_TABS: usize = 16;
+const MAX_DOCUMENT_BYTES: usize = 128 * 1024 * 1024;
+const MAX_OPEN_BYTES: usize = 256 * 1024 * 1024;
+const MAX_VISIBLE_LINES: usize = 256;
+const MAX_VISIBLE_BYTES: usize = 1 << 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceError {
+    Editor(EditorError),
+    Persistence(PersistenceError),
+    InvalidPath,
+    Limit,
+    UnknownTab,
+    InactiveView,
+    AlreadySplit,
+    SinglePane,
+    ReadOnly,
+    StaleClose,
+    ViewportLimit,
+}
+impl From<EditorError> for WorkspaceError {
+    fn from(value: EditorError) -> Self {
+        Self::Editor(value)
+    }
+}
+impl From<PersistenceError> for WorkspaceError {
+    fn from(value: PersistenceError) -> Self {
+        Self::Persistence(value)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaneState {
+    pub view: ViewId,
+    pub first_line: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabInfo {
+    pub document: DocumentId,
+    pub path: String,
+    pub dirty: bool,
+    pub readonly: bool,
+    pub focused: ViewId,
+    pub panes: Vec<PaneState>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseTab {
+    Closed,
+    NeedsConfirmation {
+        document: DocumentId,
+        revision: Revision,
+    },
+}
+struct Tab {
+    document: DocumentId,
+    saved: SavedState,
+    readonly: bool,
+    panes: Vec<PaneState>,
+    focused: ViewId,
+}
+
+#[derive(Default)]
+pub struct WorkspaceEditor {
+    editor: Editor,
+    tabs: Vec<Tab>,
+    active: Option<DocumentId>,
+}
+
+impl WorkspaceEditor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn editor(&self) -> &Editor {
+        &self.editor
+    }
+    pub fn active_document(&self) -> Option<DocumentId> {
+        self.active
+    }
+    pub fn active_view(&self) -> Option<ViewId> {
+        self.active.and_then(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.document == id)
+                .map(|tab| tab.focused)
+        })
+    }
+    fn index(&self, id: DocumentId) -> Result<usize, WorkspaceError> {
+        self.tabs
+            .iter()
+            .position(|t| t.document == id)
+            .ok_or(WorkspaceError::UnknownTab)
+    }
+    fn existing(&mut self, path: &str) -> Option<DocumentId> {
+        let id = self
+            .tabs
+            .iter()
+            .find(|tab| tab.saved.path == path)?
+            .document;
+        self.active = Some(id);
+        Some(id)
+    }
+    fn budget(&self, additional: usize) -> bool {
+        self.tabs
+            .iter()
+            .try_fold(additional, |sum, tab| {
+                sum.checked_add(
+                    self.editor
+                        .document(tab.document)
+                        .ok()?
+                        .buffer()
+                        .len_bytes(),
+                )
+            })
+            .is_some_and(|sum| sum <= MAX_OPEN_BYTES)
+    }
+    fn add_tab(
+        &mut self,
+        text: String,
+        saved: SavedState,
+        readonly: bool,
+    ) -> Result<DocumentId, WorkspaceError> {
+        if self.tabs.len() >= MAX_WORKSPACE_TABS
+            || text.len() > MAX_DOCUMENT_BYTES
+            || !self.budget(text.len())
+        {
+            return Err(WorkspaceError::Limit);
+        }
+        let document = self.editor.open_document(text, HistoryLimits::default());
+        let view = self.editor.open_view(document)?;
+        self.tabs.push(Tab {
+            document,
+            saved,
+            readonly,
+            panes: vec![PaneState {
+                view,
+                first_line: 0,
+            }],
+            focused: view,
+        });
+        self.active = Some(document);
+        Ok(document)
+    }
+    /// Open an explicitly selected path through the caller's filesystem port.
+    /// An identical open path activates the existing tab; path aliases are
+    /// not silently canonicalized or merged.
+    pub fn open_path(
+        &mut self,
+        fs: &dyn FileSystem,
+        path: &str,
+    ) -> Result<DocumentId, WorkspaceError> {
+        if let Some(id) = self.existing(path) {
+            return Ok(id);
+        }
+        if self.tabs.len() >= MAX_WORKSPACE_TABS {
+            return Err(WorkspaceError::Limit);
+        }
+        let loaded = fs
+            .load(path, Some(MAX_DOCUMENT_BYTES as u64))
+            .map_err(PersistenceError::Load)?;
+        if let Some(id) = self.existing(&loaded.path) {
+            return Ok(id);
+        }
+        let saved = SavedState {
+            path: loaded.path,
+            base: BaseVersion::Known(loaded.version),
+            saved_revision: Some(Revision::new(0)),
+        };
+        self.add_tab(loaded.decoded.text, saved, loaded.version.readonly)
+    }
+    /// Create an explicitly named unsaved document; no filesystem creation
+    /// occurs until a successful explicit no-clobber save.
+    pub fn new_file(&mut self, path: &str) -> Result<DocumentId, WorkspaceError> {
+        if path.is_empty() || path.contains('\0') {
+            return Err(WorkspaceError::InvalidPath);
+        }
+        if let Some(id) = self.existing(path) {
+            return Ok(id);
+        }
+        self.add_tab(
+            String::new(),
+            SavedState {
+                path: path.into(),
+                base: BaseVersion::NewFile,
+                saved_revision: None,
+            },
+            false,
+        )
+    }
+    pub fn tabs(&self) -> Vec<TabInfo> {
+        self.tabs
+            .iter()
+            .map(|tab| {
+                let doc = self
+                    .editor
+                    .document(tab.document)
+                    .expect("workspace owns document");
+                TabInfo {
+                    document: tab.document,
+                    path: tab.saved.path.clone(),
+                    dirty: tab.saved.is_dirty(doc),
+                    readonly: tab.readonly,
+                    focused: tab.focused,
+                    panes: tab.panes.clone(),
+                }
+            })
+            .collect()
+    }
+    pub fn activate(&mut self, document: DocumentId) -> Result<(), WorkspaceError> {
+        self.index(document)?;
+        self.active = Some(document);
+        Ok(())
+    }
+    pub fn focus_view(&mut self, view: ViewId) -> Result<(), WorkspaceError> {
+        let id = self.active.ok_or(WorkspaceError::InactiveView)?;
+        let index = self.index(id)?;
+        let tab = &mut self.tabs[index];
+        if !tab.panes.iter().any(|pane| pane.view == view) {
+            return Err(WorkspaceError::InactiveView);
+        }
+        tab.focused = view;
+        Ok(())
+    }
+    /// Split one active tab into two views sharing the exact same core
+    /// document, revision and history, with independent selection/scroll.
+    pub fn split_active(&mut self) -> Result<ViewId, WorkspaceError> {
+        let id = self.active.ok_or(WorkspaceError::UnknownTab)?;
+        let index = self.index(id)?;
+        let tab = &mut self.tabs[index];
+        if tab.panes.len() != 1 {
+            return Err(WorkspaceError::AlreadySplit);
+        }
+        let old = tab.focused;
+        let selections = self.editor.view(old)?.selections.clone();
+        let first_line = tab.panes[0].first_line;
+        let view = self.editor.open_view(id)?;
+        if let Err(error) = self
+            .editor
+            .dispatch(view, Command::SetSelections(selections))
+        {
+            let _ = self.editor.close_view(view);
+            return Err(error.into());
+        }
+        tab.panes.push(PaneState { view, first_line });
+        tab.focused = view;
+        Ok(view)
+    }
+    /// Close only a pane, never its document or any unsaved contents.
+    pub fn close_split(&mut self, view: ViewId) -> Result<(), WorkspaceError> {
+        let id = self.active.ok_or(WorkspaceError::UnknownTab)?;
+        let index = self.index(id)?;
+        let tab = &mut self.tabs[index];
+        if tab.panes.len() != 2 {
+            return Err(WorkspaceError::SinglePane);
+        }
+        let pane = tab
+            .panes
+            .iter()
+            .position(|pane| pane.view == view)
+            .ok_or(WorkspaceError::InactiveView)?;
+        self.editor.close_view(view)?;
+        tab.panes.remove(pane);
+        tab.focused = tab.panes[0].view;
+        Ok(())
+    }
+    /// Dispatch only to the currently focused pane; stale events from
+    /// hidden tabs or formerly focused panes cannot mutate any document.
+    pub fn dispatch(&mut self, view: ViewId, command: Command) -> Result<(), WorkspaceError> {
+        if self.active_view() != Some(view) {
+            return Err(WorkspaceError::InactiveView);
+        }
+        let id = self.active.ok_or(WorkspaceError::UnknownTab)?;
+        let index = self.index(id)?;
+        if self.tabs[index].readonly
+            && matches!(
+                &command,
+                Command::Insert(_)
+                    | Command::DeleteBackward
+                    | Command::DeleteForward
+                    | Command::Undo
+                    | Command::Redo
+            )
+        {
+            return Err(WorkspaceError::ReadOnly);
+        }
+        if let Command::Insert(text) = &command {
+            let view_state = self.editor.view(view)?;
+            let additional = text
+                .len()
+                .checked_mul(view_state.selections.as_slice().len())
+                .ok_or(WorkspaceError::Limit)?;
+            if self
+                .editor
+                .document(id)?
+                .buffer()
+                .len_bytes()
+                .checked_add(additional)
+                .is_none_or(|n| n > MAX_DOCUMENT_BYTES)
+                || !self.budget(additional)
+            {
+                return Err(WorkspaceError::Limit);
+            }
+        }
+        self.editor.dispatch(view, command)?;
+        let last = self
+            .editor
+            .document(id)?
+            .buffer()
+            .len_lines()
+            .saturating_sub(1);
+        for pane in &mut self.tabs[index].panes {
+            pane.first_line = pane.first_line.min(last);
+        }
+        Ok(())
+    }
+    pub fn scroll_to(&mut self, view: ViewId, first_line: usize) -> Result<(), WorkspaceError> {
+        let id = self.active.ok_or(WorkspaceError::UnknownTab)?;
+        let index = self.index(id)?;
+        let total = self.editor.document(id)?.buffer().len_lines();
+        let pane = self.tabs[index]
+            .panes
+            .iter_mut()
+            .find(|pane| pane.view == view)
+            .ok_or(WorkspaceError::InactiveView)?;
+        pane.first_line = first_line.min(total.saturating_sub(1));
+        Ok(())
+    }
+    /// Only the visible lines are copied, with explicit row/byte caps.
+    /// Oversized rows are refused, never silently truncated before shaping.
+    pub fn snapshot(&self, view: ViewId, rows: usize) -> Result<ViewSnapshot, WorkspaceError> {
+        if rows > MAX_VISIBLE_LINES {
+            return Err(WorkspaceError::ViewportLimit);
+        }
+        let id = self.active.ok_or(WorkspaceError::UnknownTab)?;
+        let tab = &self.tabs[self.index(id)?];
+        let pane = tab
+            .panes
+            .iter()
+            .find(|pane| pane.view == view)
+            .ok_or(WorkspaceError::InactiveView)?;
+        let buffer = self.editor.document(id)?.buffer();
+        let start = pane.first_line.min(buffer.len_lines().saturating_sub(1));
+        let end = start.saturating_add(rows).min(buffer.len_lines());
+        let mut bytes = 0;
+        for line in start..end {
+            let len = buffer
+                .line_without_eol(line)
+                .map(|item| item.len_bytes())
+                .unwrap_or(0);
+            bytes = usize::checked_add(bytes, len).ok_or(WorkspaceError::ViewportLimit)?;
+            if bytes > MAX_VISIBLE_BYTES {
+                return Err(WorkspaceError::ViewportLimit);
+            }
+        }
+        Ok(self.editor.view_snapshot(view, start..end)?)
+    }
+    /// Save only the requested tab with existing conflict/no-clobber policy.
+    /// Failure preserves memory, selection, scroll and saved baseline.
+    pub fn save(
+        &mut self,
+        fs: &mut dyn FileSystem,
+        document: DocumentId,
+    ) -> Result<SaveOutcome, WorkspaceError> {
+        let index = self.index(document)?;
+        let tab = &mut self.tabs[index];
+        if tab.readonly {
+            return Err(WorkspaceError::ReadOnly);
+        }
+        let doc = self.editor.document(document)?;
+        Ok(save_to_fs(
+            fs,
+            doc,
+            &mut tab.saved,
+            SymlinkPolicy::Reject,
+            Durability::SyncFile,
+        )?)
+    }
+    pub fn request_close(&mut self, document: DocumentId) -> Result<CloseTab, WorkspaceError> {
+        let index = self.index(document)?;
+        let doc = self.editor.document(document)?;
+        if self.tabs[index].saved.is_dirty(doc) {
+            return Ok(CloseTab::NeedsConfirmation {
+                document,
+                revision: doc.revision(),
+            });
+        }
+        self.remove_tab(index)?;
+        Ok(CloseTab::Closed)
+    }
+    /// Deliberate dirty discard must name the exact reviewed revision.
+    pub fn confirm_discard(
+        &mut self,
+        document: DocumentId,
+        revision: Revision,
+    ) -> Result<(), WorkspaceError> {
+        let index = self.index(document)?;
+        let doc = self.editor.document(document)?;
+        if doc.revision() != revision || !self.tabs[index].saved.is_dirty(doc) {
+            return Err(WorkspaceError::StaleClose);
+        }
+        self.remove_tab(index)
+    }
+    fn remove_tab(&mut self, index: usize) -> Result<(), WorkspaceError> {
+        let tab = &self.tabs[index];
+        let document = tab.document;
+        for pane in &tab.panes {
+            self.editor.close_view(pane.view)?;
+        }
+        self.editor.close_document(document)?;
+        self.tabs.remove(index);
+        if self.active == Some(document) {
+            self.active = self
+                .tabs
+                .get(index.min(self.tabs.len().saturating_sub(1)))
+                .map(|t| t.document);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Movement, Selection};
+    use axon_platform::memory::MemoryFileSystem;
+
+    #[test]
+    fn tabs_split_share_edits_but_preserve_focus_and_scroll() {
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file("a", "界\r\n🦀\nlast".as_bytes().to_vec());
+        fs.seed_file("b", b"other".to_vec());
+        let mut workspace = WorkspaceEditor::new();
+        let a = workspace.open_path(&fs, "a").unwrap();
+        let first = workspace.active_view().unwrap();
+        workspace.scroll_to(first, 1).unwrap();
+        workspace
+            .dispatch(first, Command::Move(Movement::DocEnd))
+            .unwrap();
+        let second = workspace.split_active().unwrap();
+        workspace
+            .dispatch(second, Command::Insert("!".into()))
+            .unwrap();
+        assert_eq!(
+            workspace.editor().document(a).unwrap().text(),
+            "界\r\n🦀\nlast!"
+        );
+        assert_eq!(
+            workspace.dispatch(first, Command::Insert("stale".into())),
+            Err(WorkspaceError::InactiveView)
+        );
+        workspace.scroll_to(second, 2).unwrap();
+        workspace.focus_view(first).unwrap();
+        workspace.dispatch(first, Command::Undo).unwrap();
+        assert_eq!(
+            workspace.editor().document(a).unwrap().text(),
+            "界\r\n🦀\nlast"
+        );
+        let b = workspace.open_path(&fs, "b").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(workspace.open_path(&fs, "a").unwrap(), a);
+        assert_eq!(workspace.active_view(), Some(first));
+        assert_eq!(workspace.snapshot(first, 1).unwrap().line_range, 1..2);
+        assert_eq!(workspace.snapshot(second, 1).unwrap().line_range, 2..3);
+        workspace.close_split(second).unwrap();
+        assert_eq!(
+            workspace.editor().view(second),
+            Err(EditorError::UnknownView)
+        );
+        assert_eq!(workspace.active_view(), Some(first));
+    }
+
+    #[test]
+    fn dirty_close_is_revision_bound_and_conflict_preserves_buffer() {
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file("a", b"old".to_vec());
+        fs.seed_file("b", b"other".to_vec());
+        let mut workspace = WorkspaceEditor::new();
+        let a = workspace.open_path(&fs, "a").unwrap();
+        let pane = workspace.active_view().unwrap();
+        workspace
+            .dispatch(pane, Command::SetSelection(Selection::new(0, 3)))
+            .unwrap();
+        workspace
+            .dispatch(pane, Command::Insert("new".into()))
+            .unwrap();
+        let CloseTab::NeedsConfirmation { revision, .. } = workspace.request_close(a).unwrap()
+        else {
+            panic!("dirty")
+        };
+        workspace
+            .dispatch(pane, Command::Insert("!".into()))
+            .unwrap();
+        assert_eq!(
+            workspace.confirm_discard(a, revision),
+            Err(WorkspaceError::StaleClose)
+        );
+        fs.seed_file("a", b"external".to_vec());
+        assert!(workspace.save(&mut fs, a).is_err());
+        assert_eq!(fs.raw_bytes("a"), Some(b"external".as_slice()));
+        assert_eq!(workspace.editor().document(a).unwrap().text(), "new!");
+        assert!(workspace.tabs()[0].dirty);
+        let b = workspace.open_path(&fs, "b").unwrap();
+        let bview = workspace.active_view().unwrap();
+        let CloseTab::NeedsConfirmation { revision, .. } = workspace.request_close(a).unwrap()
+        else {
+            panic!("dirty")
+        };
+        workspace.confirm_discard(a, revision).unwrap();
+        assert_eq!(workspace.active_document(), Some(b));
+        assert_eq!(workspace.active_view(), Some(bview));
+        assert!(matches!(
+            workspace.editor().document(a),
+            Err(EditorError::UnknownDocument)
+        ));
+        assert_eq!(workspace.request_close(b).unwrap(), CloseTab::Closed);
+        assert_eq!(workspace.active_view(), None);
+        assert!(workspace.tabs().is_empty());
+    }
+
+    #[test]
+    fn readonly_new_file_and_viewport_bounds() {
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file("ro", b"read".to_vec());
+        fs.set_readonly("ro", true);
+        let mut workspace = WorkspaceEditor::new();
+        let ro = workspace.open_path(&fs, "ro").unwrap();
+        let view = workspace.active_view().unwrap();
+        assert_eq!(
+            workspace.dispatch(view, Command::Insert("x".into())),
+            Err(WorkspaceError::ReadOnly)
+        );
+        workspace
+            .dispatch(view, Command::Move(Movement::DocEnd))
+            .unwrap();
+        assert_eq!(workspace.save(&mut fs, ro), Err(WorkspaceError::ReadOnly));
+        assert_eq!(
+            workspace.snapshot(view, MAX_VISIBLE_LINES + 1),
+            Err(WorkspaceError::ViewportLimit)
+        );
+        let new = workspace.new_file("fresh").unwrap();
+        let view = workspace.active_view().unwrap();
+        workspace
+            .dispatch(view, Command::Insert("界\r\n🦀".into()))
+            .unwrap();
+        assert!(fs.raw_bytes("fresh").is_none());
+        workspace.save(&mut fs, new).unwrap();
+        assert_eq!(fs.raw_bytes("fresh"), Some("界\r\n🦀".as_bytes()));
+        assert_eq!(workspace.request_close(new).unwrap(), CloseTab::Closed);
+        assert_eq!(workspace.active_document(), Some(ro));
+    }
+    #[test]
+    fn tab_cap_and_large_visible_line_fail_closed() {
+        let mut fs = MemoryFileSystem::new();
+        let mut workspace = WorkspaceEditor::new();
+        for index in 0..MAX_WORKSPACE_TABS {
+            workspace.new_file(&format!("tab-{index}")).unwrap();
+        }
+        assert_eq!(workspace.new_file("overflow"), Err(WorkspaceError::Limit));
+        let last = workspace.active_document().unwrap();
+        let CloseTab::NeedsConfirmation { revision, .. } = workspace.request_close(last).unwrap()
+        else {
+            panic!("new dirty")
+        };
+        workspace.confirm_discard(last, revision).unwrap();
+        fs.seed_file("long", vec![b'a'; MAX_VISIBLE_BYTES + 1]);
+        workspace.open_path(&fs, "long").unwrap();
+        assert_eq!(
+            workspace.snapshot(workspace.active_view().unwrap(), 1),
+            Err(WorkspaceError::ViewportLimit)
+        );
+        assert_eq!(
+            workspace
+                .editor()
+                .document(workspace.active_document().unwrap())
+                .unwrap()
+                .buffer()
+                .len_bytes(),
+            MAX_VISIBLE_BYTES + 1
+        );
+    }
+}
