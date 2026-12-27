@@ -14,10 +14,17 @@ LOCK = ROOT / "Cargo.lock"
 REVIEWED = ROOT / "dependencies-reviewed.json"
 TARGET = "x86_64-unknown-linux-gnu"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
-LOCAL = {"axon-gpui", "axon-core", "axon-buffer", "axon-platform"}
+LOCAL = {"axon-gpui", "axon-core", "axon-buffer", "axon-platform", "axon-syntax"}
 PINS = {
     "gpui": "92c8921628e3982138048a3f759d156040a440ca299c99977a8472e4c311035c",
     "gpui_platform": "7efcdfacb024cdf0e542353fb81900d74208ccf616cae844d9e7442a106d42d1",
+}
+# Reuse the exact already-reviewed Rust syntax graph from the root lock.
+SYNTAX_PINS = {
+    "streaming-iterator": ("0.1.9", "2b2231b7c3057d5e4ad0156fb3dc807d900806020c5ffa3ee6ff2c8c76fb8520"),
+    "tree-sitter": ("0.26.13", "17ebdd3a5a7e28a1890b876fdbd0c3c0fe0a6336cffaa104f11b9f720c9daa29"),
+    "tree-sitter-language": ("0.1.9", "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a"),
+    "tree-sitter-rust": ("0.24.2", "439e577dbe07423ec2582ac62c7531120dbfccfa6e5f92406f93dd271a120e45"),
 }
 # Exact declarations observed in the approved official native graph.
 PERMISSIVE_DECLARATIONS = {
@@ -78,6 +85,8 @@ def inventory():
             row["checksum"] = lock["checksum"]
             if name in PINS and (version != "0.3.0" or row["checksum"] != PINS[name]):
                 raise SystemExit(f"GPUI pin mismatch: {name}")
+            if name in SYNTAX_PINS and (version, row["checksum"]) != SYNTAX_PINS[name]:
+                raise SystemExit(f"Previously reviewed Rust syntax pin mismatch: {name}")
             choice = EXCEPTIONS.get((name,version))
             if choice:
                 if license_ != choice[0]:
@@ -88,6 +97,8 @@ def inventory():
         rows.append(row)
     if not PINS.keys() <= {r["name"] for r in rows}:
         raise SystemExit("Both exact GPUI packages must be selected")
+    if not SYNTAX_PINS.keys() <= {r["name"] for r in rows}:
+        raise SystemExit("All reviewed Rust syntax packages must be selected")
     return {"target":TARGET,"lock_sha256":hashlib.sha256(lock_bytes).hexdigest(),
             "notice":"Reviewed private native build; not distribution or GPU/device acceptance.",
             "packages":rows}
