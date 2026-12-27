@@ -267,10 +267,29 @@ def validate_container(info, workspace, command, interactive):
             "unexpected host mount")
 
 
+def validate_version_output(log):
+    # The tagged CLI delegates --version to Effect's CLI runtime; it may
+    # include the program name or render on stderr. Only a standalone
+    # exact version line is evidence, never a loose substring in a log.
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", log)
+    pattern = re.compile(
+        r"(?i)(?:opencode(?: version)?[ :]+)?v?(\d{1,3}\.\d{1,3}\.\d{1,3})(?:[ ]+(?:\(latest\)|latest))?"
+    )
+    versions = [match.group(1) for line in clean.splitlines()
+                if (match := pattern.fullmatch(line.strip()))]
+    if versions != [TAG.removeprefix("v")]:
+        # Report only recognized version-shaped tokens, not arbitrary peer
+        # text, control escapes or paths (no model or credentials were used).
+        candidates = sorted(set(re.findall(r"(?<![\w.])v?(\d{1,3}\.\d{1,3}\.\d{1,3})(?![\w.])", clean)))[:6]
+        raise RuntimeError("unexpected OpenCode version output; standalone matches="
+                           + str(versions[:6]) + "; candidate versions=" + str(candidates)
+                           + f"; output bytes={len(log.encode('utf-8'))}")
+
+
 def version_failure(log):
     """Classify a bounded no-credentials version probe without printing logs."""
     missing = re.search(r"error while loading shared libraries: ([A-Za-z0-9_.+-]+):", log)
-    if missing and LIBRARY.fullmatch(missing.group(1)):
+    if missing and len(missing.group(1)) <= 128 and LIBRARY.fullmatch(missing.group(1)):
         return "missing runtime library " + missing.group(1)
     lowered = log.lower()
     for pattern, label in (
@@ -318,8 +337,8 @@ def run(probe, directory, ci_token):
         if exit_code != "0":
             logs = docker.run("container", "logs", version_id, include_stderr=True)
             raise RuntimeError(f"version probe exited {exit_code}: {version_failure(logs)}")
-        version = docker.run("container", "logs", version_id).strip()
-        require(version in (TAG, TAG.removeprefix("v")), "unexpected OpenCode version")
+        version = docker.run("container", "logs", version_id, include_stderr=True)
+        validate_version_output(version)
         print("PASS: actual container binary reports OpenCode " + TAG, flush=True)
 
         cid = create("acp", True)
