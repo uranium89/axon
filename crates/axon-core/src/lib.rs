@@ -17,7 +17,8 @@ pub use document::{
     Revision, Transaction, UndoGroupId, ViewId,
 };
 pub use editor::{
-    user_transaction, Command, Editor, EditorError, ViewSnapshot, ViewState, DEFAULT_TAB_WIDTH,
+    user_transaction, AgentBatchError, AgentEditBatch, Command, Editor, EditorError, ViewSnapshot,
+    ViewState, DEFAULT_TAB_WIDTH, MAX_AGENT_BATCH_DOCUMENTS,
 };
 pub use persistence::{
     checkpoint_recovery, clear_recovery, open_from_fs, reload_from_fs, restore_recovery,

@@ -223,3 +223,50 @@ permission UI or save conflict proof is provided. These remain open under
 #18. Real adapters also need a safe path binding and persisted external
 version/dirty checks before file operations are permitted. Do not wire a live
 agent to the editor until those boundaries are implemented and tested.
+
+## Atomic in-memory multi-document patch review (#66)
+
+Extends the single-document #62 path after the batch atomicity fix #63.
+A released context bundle now retains its exact review digest; every staged
+`PatchPlan` includes that digest in its own independent write-review digest.
+
+- `BatchPlan::prepare` consumes two to eight staged document plans, not
+  single-document approvals. All must belong to the same complete ordered
+  released context manifest, provider/workspace generations, session, turn
+  and prompt. Reject repeated document IDs, mixed manifests, and aggregate
+  limits above 128 hunks or 128 KiB combined before/after hunk bytes.
+- Show the exact individual before/after previews and their ordered batch
+  digest. The trusted UI must obtain explicit approval of each displayed
+  document and the entire ordered set; `approve` checks both the ordered
+  individual digests and the batch digest. Missing, extra, reordered or
+  stale displayed digests cannot authorize a different set. The result is
+  move-only, nonserializable and consumed by a single apply attempt.
+- `ApprovedBatch::apply` rechecks each current path in that order, the
+  exact target and prompt, document revision and selected bytes before
+  handing any approved edits to the editor. Then
+  `Editor::apply_agent_batch_undoable` requires unique existing targets
+  and stages each change independently on cloned authoritative documents
+  with fresh retained agent undo groups and exact inverse verification.
+  The core publishes all staged documents and maps their views only after
+  *every* validation succeeds, under one exclusive editor borrow.
+  A later stale target, invalid core edit, unknown document or insufficient
+  undo budget cannot publish an earlier staged file. Unreviewed documents
+  and unselected text are not edited.
+- Undo/redo remains **per document**, each with its own retained transaction.
+  There is no global across-document undo, disk-level atomic persistence,
+  file creation/deletion, path containment, live ACP context transmission,
+  provider authentication, OS process/sandbox or actual permission UI here.
+  The editor's core API trusts its caller; digests and move-only values are
+  consistency/ownership checks, not cryptographic evidence of a human
+  action. Review the set again after any failure; no automatic resend.
+
+Staging up to eight document histories and inverse probes is intentionally
+bounded in count but not a fixed total RSS guarantee, because each
+document's configured undo budget varies. Perform this work away from
+render threads; production integration needs explicit memory/backpressure
+budgets and real isolated file-level conflict checks. Tests cover exact
+two-document commit/view mapping and independent undo/redo, insufficient
+undo budget on the later target (preserve every original), stale later
+user edit, unknown/invalid/duplicate raw core target, mixed manifests,
+changed paths/target/prompt, per-document and batch review ordering, and
+all batch limits. #18 remains open for the unimplemented gates.

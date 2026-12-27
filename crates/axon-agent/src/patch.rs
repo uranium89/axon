@@ -1,12 +1,18 @@
 //! Context-bound staged single-document patch review. Local editor memory only.
 //! A context disclosure grant does not confer write permission.
 use crate::context::{ContextBundle, Entry, Target};
-use axon_core::{ChangeSet, Document, DocumentId, Edit, Editor, EditorError, Revision};
+pub use axon_core::MAX_AGENT_BATCH_DOCUMENTS as MAX_BATCH_DOCUMENTS;
+use axon_core::{
+    AgentBatchError, AgentEditBatch, ChangeSet, Document, DocumentId, Edit, Editor, EditorError,
+    Revision,
+};
 use axon_platform::ContentHash;
 use std::ops::Range;
 
 pub const MAX_HUNKS: usize = 64;
 pub const MAX_PATCH_BYTES: usize = 64 << 10;
+pub const MAX_BATCH_HUNKS: usize = 128;
+pub const MAX_BATCH_BYTES: usize = 128 << 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PatchError {
@@ -18,7 +24,11 @@ pub enum PatchError {
     NoChange,
     Limit,
     ReviewMismatch,
+    MixedContext,
+    DuplicateDocument,
+    BatchSize,
     Core(EditorError),
+    BatchCore(AgentBatchError),
 }
 
 /// One immutable, exact before/after replacement in reviewed original byte
@@ -48,6 +58,7 @@ impl Hunk {
 pub struct PatchPlan {
     target: Target,
     prompt: String,
+    context_digest: ContentHash,
     id: DocumentId,
     revision: Revision,
     path: String,
@@ -148,6 +159,7 @@ impl PatchPlan {
         let mut plan = Self {
             target: target.clone(),
             prompt: context.prompt().into(),
+            context_digest: context.review_digest(),
             id: document,
             revision: entry.revision(),
             path: logical_path.into(),
@@ -203,6 +215,7 @@ impl PatchPlan {
 
     fn compute_digest(&self) -> ContentHash {
         let mut bytes = b"axon-agent-patch-review-v1\0".to_vec();
+        field(&mut bytes, self.context_digest.as_bytes());
         field(&mut bytes, self.target.profile().as_bytes());
         number(&mut bytes, self.target.profile_generation());
         number(&mut bytes, self.target.workspace_generation());
@@ -264,33 +277,173 @@ impl ApprovedPatch {
         prompt: &str,
         current_logical_path: &str,
     ) -> Result<ChangeSet, PatchError> {
-        if target != &self.plan.target || prompt != self.plan.prompt {
+        let batch = self
+            .plan
+            .into_core_edits(editor, target, prompt, current_logical_path)?;
+        editor
+            .apply_agent_edits_undoable(batch.document, batch.expected_revision, batch.edits)
+            .map_err(PatchError::Core)
+    }
+}
+
+impl PatchPlan {
+    fn into_core_edits(
+        self,
+        editor: &Editor,
+        target: &Target,
+        prompt: &str,
+        current_logical_path: &str,
+    ) -> Result<AgentEditBatch, PatchError> {
+        if target != &self.target || prompt != self.prompt {
             return Err(PatchError::TargetChanged);
         }
-        if current_logical_path != self.plan.path {
+        if current_logical_path != self.path {
             return Err(PatchError::StaleDocument);
         }
         let doc = editor
-            .document(self.plan.id)
+            .document(self.id)
             .map_err(|_| PatchError::StaleDocument)?;
-        if doc.revision() != self.plan.revision
+        if doc.revision() != self.revision
             || doc
                 .buffer()
-                .slice(&self.plan.selection)
+                .slice(&self.selection)
                 .map_err(|_| PatchError::StaleDocument)?
-                != self.plan.original.as_str()
+                != self.original.as_str()
         {
             return Err(PatchError::StaleDocument);
         }
-        let edits = self
-            .plan
-            .hunks
-            .into_iter()
-            .map(|hunk| Edit::new(hunk.range, hunk.after))
-            .collect();
+        Ok(AgentEditBatch {
+            document: self.id,
+            expected_revision: self.revision,
+            edits: self
+                .hunks
+                .into_iter()
+                .map(|hunk| Edit::new(hunk.range, hunk.after))
+                .collect(),
+        })
+    }
+}
+
+/// A separately reviewed ordered multi-document patch. Staged plans are
+/// consumed, not single-document write grants. The trusted UI must show
+/// each document preview and the exact batch order before accepting both.
+pub struct BatchPlan {
+    plans: Vec<PatchPlan>,
+    digest: ContentHash,
+}
+
+impl BatchPlan {
+    pub fn prepare(plans: Vec<PatchPlan>) -> Result<Self, PatchError> {
+        if plans.len() < 2 {
+            return Err(PatchError::BatchSize);
+        }
+        if plans.len() > MAX_BATCH_DOCUMENTS {
+            return Err(PatchError::Limit);
+        }
+        let first = &plans[0];
+        let mut docs = Vec::with_capacity(plans.len());
+        let mut hunks = 0;
+        let mut bytes = 0;
+        let mut canonical = b"axon-agent-multi-patch-review-v1\0".to_vec();
+        field(&mut canonical, first.context_digest.as_bytes());
+        number(&mut canonical, plans.len() as u64);
+        for plan in &plans {
+            if plan.context_digest != first.context_digest
+                || plan.target != first.target
+                || plan.prompt != first.prompt
+            {
+                return Err(PatchError::MixedContext);
+            }
+            if docs.contains(&plan.id) {
+                return Err(PatchError::DuplicateDocument);
+            }
+            docs.push(plan.id);
+            if plan.hunks.len() > MAX_BATCH_HUNKS - hunks {
+                return Err(PatchError::Limit);
+            }
+            hunks += plan.hunks.len();
+            for hunk in &plan.hunks {
+                let cost = hunk.before.len() + hunk.after.len();
+                if cost > MAX_BATCH_BYTES - bytes {
+                    return Err(PatchError::Limit);
+                }
+                bytes += cost;
+            }
+            number(&mut canonical, plan.id.0);
+            field(&mut canonical, plan.digest.as_bytes());
+        }
+        Ok(Self {
+            plans,
+            digest: ContentHash::compute(&canonical),
+        })
+    }
+
+    pub fn plans(&self) -> &[PatchPlan] {
+        &self.plans
+    }
+
+    pub fn digest(&self) -> ContentHash {
+        self.digest
+    }
+
+    /// Explicit trusted approval of both exact batch and each document,
+    /// with digests in the displayed order. Digests are consistency checks,
+    /// not proof of a human action or an authorization registry.
+    pub fn approve(
+        self,
+        displayed_batch_digest: ContentHash,
+        displayed_document_digests: &[ContentHash],
+    ) -> Result<ApprovedBatch, PatchError> {
+        if self.digest != displayed_batch_digest
+            || displayed_document_digests.len() != self.plans.len()
+            || self
+                .plans
+                .iter()
+                .zip(displayed_document_digests)
+                .any(|(plan, digest)| plan.digest != *digest)
+        {
+            return Err(PatchError::ReviewMismatch);
+        }
+        Ok(ApprovedBatch { plan: self })
+    }
+}
+
+/// Move-only, nonserializable and single-attempt approval. No filesystem
+/// action or global undo permission is provided.
+///
+/// ```compile_fail
+/// use axon_agent::{context::Target, patch::ApprovedBatch};
+/// use axon_core::Editor;
+/// fn twice(batch: ApprovedBatch, editor: &mut Editor, target: &Target) {
+///     let _ = batch.apply(editor, target, "prompt", &["a", "b"]);
+///     let _ = batch.apply(editor, target, "prompt", &["a", "b"]);
+/// }
+/// ```
+pub struct ApprovedBatch {
+    plan: BatchPlan,
+}
+
+impl ApprovedBatch {
+    /// Validate every current path, target, prompt and document before
+    /// delegating to the editor's atomic staged in-memory transaction.
+    /// The caller supplies current paths in the same reviewed order.
+    pub fn apply(
+        self,
+        editor: &mut Editor,
+        target: &Target,
+        prompt: &str,
+        current_paths: &[&str],
+    ) -> Result<Vec<ChangeSet>, PatchError> {
+        if current_paths.len() != self.plan.plans.len() {
+            return Err(PatchError::StaleDocument);
+        }
+        let mut batches = Vec::with_capacity(self.plan.plans.len());
+        for (plan, path) in self.plan.plans.into_iter().zip(current_paths) {
+            batches.push(plan.into_core_edits(editor, target, prompt, path)?);
+        }
         editor
-            .apply_agent_edits_undoable(self.plan.id, self.plan.revision, edits)
-            .map_err(PatchError::Core)
+            .apply_agent_batch_undoable(batches)
+            .map_err(PatchError::BatchCore)
     }
 }
 
