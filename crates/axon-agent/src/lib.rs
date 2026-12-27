@@ -3,6 +3,7 @@
 //! connection fencing; a host must supervise deadlines and child processes.
 //! No provider, credential collection or executable launch is implemented.
 pub mod context;
+pub mod controller;
 pub mod patch;
 pub mod stdio;
 mod wire;

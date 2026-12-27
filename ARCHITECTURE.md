@@ -113,6 +113,33 @@ Use ACP client on native host, not an in-browser provider SDK. OpenCode document
 
 Default read-only context until consent, no automatic full workspace upload. To provide enforceable editing isolation, use supervised process in an isolated worktree/container/OS sandbox with restricted filesystem, network policy and explicit execution allowlist; a git worktree alone is not a security boundary. ACP permission events are necessary UI signals, **not sufficient enforcement** against an agent with direct OS access. If isolation unavailable, disable automated writes/commands and clearly label any explicitly trusted agent mode. Do not mount secrets, SSH agent, Docker socket or host home by default. Session state machine: idle -> running -> awaiting approval -> running -> completed/cancelled/failed; staging diff separate from application. Record tool/approval metadata without prompt or secret content by default. Compare patch base hash/revision, review hunks, validate file paths, apply accepted changes using core transaction, permit undo. New/deleted files require explicit separate approval. Terminate agent children on cancel/timeout; bounded output and resource limits. No autonomous public deployment, commits, pushes or destructive actions.
 
+### Reviewed ACP dispatch boundary (#80)
+
+The native worker can bind an already READY stdio connection to immutable
+symbolic profile/workspace generations and its negotiated session ID. The
+controller allocates a fresh process-local monotonic review turn (including
+across connections with colliding remote IDs), holds at most one local plan,
+and consumes it on any submit attempt. The exact displayed digest and current
+authoritative selections must agree before any prompt write. Replacement,
+dismissal and disconnect invalidate the plan. The trusted caller must serialize
+approval with a stable editor snapshot, close the controller on configuration
+or workspace changes, and never share its raw writer.
+
+The outgoing ACP text contains one deterministic JSON envelope with the
+reviewed instruction and ordered selected snippets (logical label, byte
+range, revision, hash, text); no implicit file reads, externally supplied
+target, filesystem grant, or hidden routing metadata. The existing 64 KiB
+text-prompt cap includes envelope escaping and metadata; overflow refuses
+before showing approval. The envelope separates data structurally but does
+not prevent model prompt injection. The released bundle is retained locally
+for subsequent patch review; it is not evidence of provider authorization.
+No provider or subprocess is launched by the controller. The UI must escape
+raw streamed text, show partial/cancelled/error outcomes, and route actual
+worker deadlines to a supervised process; no automatic retransmission or
+reconnect. A live provider and production sandbox supervisor remain separate
+gates.
+
+
 ## 9. Reuse and evidence
 Research date: 2026-12-26. Upstream documentation/repository pages consulted; no exact commits pinned or builds performed. Licenses below are upstream-reported, not legal clearance; verify exact pinned crate/file and transitive graph before use. Avoid copying proprietary UI/branding or source without satisfying license.
 
