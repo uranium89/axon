@@ -1,5 +1,6 @@
 //! Original GPUI native desktop vertical slice. The shared workspace model
 //! owns all text, selections, undo, tabs, splits and persistence.
+mod find;
 mod ime;
 use axon_core::{
     move_offset, CloseTab, Command, CompletedWorkspaceSave, DocumentId, LineEnding, Movement,
@@ -402,6 +403,7 @@ impl NativeInputBridge {
                     && desktop.model.active_document() == Some(self.document)
                     && desktop.open_gate.phase == OpenPhase::Idle
                     && desktop.pending_close.is_none()
+                    && desktop.find_panel.is_none()
                 {
                     Some(f(desktop, window, cx))
                 } else {
@@ -574,11 +576,61 @@ const TOOLBAR: [ChromeControl; 5] = [
     ChromeControl::Theme,
     ChromeControl::ClosePane,
 ];
+const FIND_BAR_HEIGHT: f32 = 72.;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FindPhase {
+    Empty,
+    Scanning,
+    Ready { capped: bool },
+    Failed,
+}
+struct FindPanel {
+    target: PasteTarget,
+    first_line: usize,
+    query: String,
+    cursor: usize,
+    select_all: bool,
+    epoch: u64,
+    phase: FindPhase,
+    ranges: Vec<Range<usize>>,
+    selected: Option<usize>,
+}
+impl FindPanel {
+    fn status(&self) -> String {
+        match self.phase {
+            FindPhase::Empty => "Enter literal text to find".into(),
+            FindPhase::Scanning => "Searching current file…".into(),
+            FindPhase::Failed => "Search canceled or unavailable".into(),
+            FindPhase::Ready { capped } => {
+                if self.ranges.is_empty() {
+                    if capped {
+                        "Too many raw matches; narrow query".into()
+                    } else {
+                        "No matches".into()
+                    }
+                } else {
+                    format!(
+                        "{} of {}{} grapheme-aligned matches · Enter next, Shift+Enter previous",
+                        self.selected.map_or(0, |i| i + 1),
+                        self.ranges.len(),
+                        if capped { " shown (cap reached)" } else { "" }
+                    )
+                }
+            }
+        }
+    }
+}
 struct Desktop {
     model: WorkspaceEditor,
     demo_documents: BTreeSet<DocumentId>,
     open_gate: OpenGate,
     open_text: String,
+    find_panel: Option<FindPanel>,
+    find_epoch: u64,
+    find_input_epoch: u64,
+    find_busy: Option<(u64, axon_core::CancelToken)>,
+    find_paste_inflight: bool,
+    smoke_find_stage: u8,
     local_clipboard: Option<String>,
     paste_epoch: u64,
     pending_paste: Option<(u64, PasteTarget)>,
@@ -607,6 +659,13 @@ struct Desktop {
     smoke: bool,
     benchmark: Option<NativeBenchmark>,
     first_frame: bool,
+}
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        if let Some((_, token)) = &self.find_busy {
+            token.cancel();
+        }
+    }
 }
 impl Desktop {
     fn new(
@@ -665,6 +724,12 @@ impl Desktop {
             demo_documents,
             open_gate: OpenGate::new(),
             open_text: String::new(),
+            find_panel: None,
+            find_epoch: 0,
+            find_input_epoch: 0,
+            find_busy: None,
+            find_paste_inflight: false,
+            smoke_find_stage: 0,
             local_clipboard: None,
             paste_epoch: 0,
             pending_paste: None,
@@ -705,6 +770,7 @@ impl Desktop {
     fn input_editable(&self) -> bool {
         self.open_gate.phase == OpenPhase::Idle
             && self.pending_close.is_none()
+            && self.find_panel.is_none()
             && self.model.active_document().is_some_and(|id| {
                 self.model
                     .tabs()
@@ -959,6 +1025,10 @@ impl Desktop {
     }
 
     fn begin_open(&mut self) {
+        if self.find_panel.is_some() {
+            self.notice = "Close Find before opening a file".into();
+            return;
+        }
         if self.composition.is_some() {
             self.notice = "Finish composition or Esc before opening files".into();
             return;
@@ -1237,7 +1307,12 @@ impl Desktop {
     }
 
     fn resize_rows(&mut self, height: f32) {
-        let rows = visible_rows(height, row_height(self.font_size));
+        let adjusted = if self.find_panel.is_some() {
+            height - FIND_BAR_HEIGHT
+        } else {
+            height
+        };
+        let rows = visible_rows(adjusted, row_height(self.font_size));
         if rows != self.rows {
             let was_visible = self.caret_visible(self.rows);
             self.rows = rows;
@@ -1276,6 +1351,10 @@ impl Desktop {
     }
 
     fn close_focused_split(&mut self) {
+        if self.find_panel.is_some() {
+            self.notice = "Close Find before closing a pane".into();
+            return;
+        }
         if self.composition.is_some() {
             self.notice = "Finish composition or Esc before closing a pane".into();
             return;
@@ -1644,6 +1723,9 @@ impl Desktop {
         true
     }
     fn set_font(&mut self, font: u8) {
+        if self.find_panel.is_some() {
+            return;
+        }
         if self.composition.is_some()
             || self.open_gate.phase != OpenPhase::Idle
             || self.pending_close.is_some()
@@ -1655,6 +1737,9 @@ impl Desktop {
         self.notice = format!("Editor font {} px · Ctrl+=/−/0", self.font_size);
     }
     fn toggle_theme(&mut self) {
+        if self.find_panel.is_some() {
+            return;
+        }
         if self.composition.is_some()
             || self.open_gate.phase != OpenPhase::Idle
             || self.pending_close.is_some()
@@ -1674,6 +1759,361 @@ impl Desktop {
         }
         .into();
     }
+    fn find_target_valid(&self, target: PasteTarget) -> bool {
+        self.model.active_document() == Some(target.document)
+            && self.model.active_view() == Some(target.view)
+            && self
+                .model
+                .editor()
+                .document(target.document)
+                .is_ok_and(|doc| doc.revision() == target.revision)
+    }
+    fn begin_find(&mut self, cx: &mut Context<Self>) {
+        self.find_input_epoch = self.find_input_epoch.saturating_add(1);
+        if self.open_gate.phase != OpenPhase::Idle
+            || self.pending_close.is_some()
+            || self.composition.is_some()
+        {
+            return;
+        }
+        if self.find_panel.is_some() {
+            if let Some(panel) = &mut self.find_panel {
+                panel.select_all = true;
+            }
+            return;
+        }
+        let Some(target) = PasteTarget::capture(&self.model) else {
+            return;
+        };
+        let first_line = self
+            .model
+            .tabs()
+            .iter()
+            .flat_map(|t| &t.panes)
+            .find(|p| p.view == target.view)
+            .map_or(0, |p| p.first_line);
+        let query = self
+            .model
+            .copy_selection(target.view)
+            .ok()
+            .filter(|s| s.len() <= find::MAX_QUERY_BYTES && !s.chars().any(char::is_control))
+            .unwrap_or_default();
+        self.input_epoch = self.input_epoch.saturating_add(1);
+        self.pointer_drag = None;
+        self.cancel_paste();
+        self.find_panel = Some(FindPanel {
+            target,
+            first_line,
+            cursor: query.len(),
+            select_all: !query.is_empty(),
+            query,
+            epoch: 0,
+            phase: FindPhase::Empty,
+            ranges: Vec::new(),
+            selected: None,
+        });
+        self.find_query_changed(cx);
+    }
+    fn restore_find_origin(&mut self, target: PasteTarget, first_line: usize) {
+        if self.find_target_valid(target) {
+            let _ = self
+                .model
+                .dispatch(target.view, Command::SetSelection(target.selection));
+            let _ = self.model.scroll_to(target.view, first_line);
+        }
+    }
+    fn close_find(&mut self, keep: bool) {
+        self.find_input_epoch = self.find_input_epoch.saturating_add(1);
+        if let Some(panel) = self.find_panel.take() {
+            if !keep {
+                self.restore_find_origin(panel.target, panel.first_line);
+            }
+            self.notice = if keep {
+                "Find closed · selected result retained"
+            } else {
+                "Find canceled · original selection and scroll restored"
+            }
+            .into();
+        }
+        if let Some((_, token)) = &self.find_busy {
+            token.cancel();
+        }
+        self.input_epoch = self.input_epoch.saturating_add(1);
+    }
+    fn find_query_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.find_panel else {
+            return;
+        };
+        let Some(epoch) = self.find_epoch.checked_add(1) else {
+            panel.phase = FindPhase::Failed;
+            return;
+        };
+        self.find_epoch = epoch;
+        panel.epoch = epoch;
+        panel.ranges.clear();
+        panel.selected = None;
+        panel.phase = if panel.query.is_empty() {
+            FindPhase::Empty
+        } else {
+            FindPhase::Scanning
+        };
+        let target = panel.target;
+        let first_line = panel.first_line;
+        self.restore_find_origin(target, first_line);
+        if let Some((_, token)) = &self.find_busy {
+            token.cancel();
+            return;
+        }
+        self.start_find_worker(cx);
+    }
+    fn start_find_worker(&mut self, cx: &mut Context<Self>) {
+        if self.find_busy.is_some() {
+            return;
+        }
+        let Some(panel) = &self.find_panel else {
+            return;
+        };
+        if panel.query.is_empty() || !self.find_target_valid(panel.target) {
+            return;
+        }
+        let epoch = panel.epoch;
+        let query = panel.query.clone();
+        let doc = self.model.editor().document(panel.target.document).unwrap();
+        let snapshot = doc.buffer().clone();
+        let token = axon_core::CancelToken::new();
+        self.find_busy = Some((epoch, token.clone()));
+        let task = cx
+            .background_executor()
+            .spawn(async move { find::scan(&snapshot, &query, &token) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |d, cx| {
+                d.finish_find_worker(epoch, result, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn finish_find_worker(
+        &mut self,
+        epoch: u64,
+        result: Result<find::FindResult, axon_core::SearchError>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.find_busy.as_ref().is_some_and(|(e, _)| *e == epoch) {
+            return;
+        }
+        self.find_busy = None;
+        let Some(panel) = &self.find_panel else {
+            return;
+        };
+        if panel.epoch != epoch {
+            self.start_find_worker(cx);
+            return;
+        }
+        if !self.find_target_valid(panel.target) {
+            self.close_find(false);
+            return;
+        }
+        let Some(panel) = &mut self.find_panel else {
+            return;
+        };
+        match result {
+            Ok(result) => {
+                panel.phase = FindPhase::Ready {
+                    capped: result.capped,
+                };
+                panel.ranges = result.ranges;
+                if !panel.ranges.is_empty() {
+                    let at = panel
+                        .ranges
+                        .partition_point(|r| r.start < panel.target.selection.head)
+                        % panel.ranges.len();
+                    panel.selected = Some(at);
+                }
+            }
+            Err(_) => panel.phase = FindPhase::Failed,
+        }
+        self.apply_find_selection();
+    }
+    fn apply_find_selection(&mut self) {
+        let Some(panel) = &self.find_panel else {
+            return;
+        };
+        let Some(index) = panel.selected else {
+            return;
+        };
+        let Some(range) = panel.ranges.get(index).cloned() else {
+            return;
+        };
+        let target = panel.target;
+        if self.find_target_valid(target) {
+            let _ = self.model.dispatch(
+                target.view,
+                Command::SetSelection(Selection::new(range.start, range.end)),
+            );
+            self.follow_caret();
+        }
+    }
+    fn find_next(&mut self, reverse: bool) {
+        self.find_input_epoch = self.find_input_epoch.saturating_add(1);
+        let Some(panel) = &mut self.find_panel else {
+            return;
+        };
+        let count = panel.ranges.len();
+        if count == 0 {
+            return;
+        }
+        let at = panel.selected.unwrap_or(0);
+        panel.selected = Some(if reverse {
+            (at + count - 1) % count
+        } else {
+            (at + 1) % count
+        });
+        self.apply_find_selection();
+    }
+    fn find_insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        if text.chars().any(char::is_control) {
+            return;
+        }
+        let Some(panel) = &mut self.find_panel else {
+            return;
+        };
+        let range = if panel.select_all {
+            0..panel.query.len()
+        } else {
+            panel.cursor..panel.cursor
+        };
+        if panel.query.len() - range.len() + text.len() > find::MAX_QUERY_BYTES {
+            self.notice = "Find query limit is 256 UTF-8 bytes".into();
+            return;
+        }
+        let start = range.start;
+        panel.query.replace_range(range, text);
+        panel.cursor = start + text.len();
+        panel.select_all = false;
+        let buffer = axon_core::TextBuffer::new(panel.query.clone());
+        if !buffer.is_grapheme_boundary(panel.cursor) {
+            panel.cursor = buffer.next_grapheme_boundary(panel.cursor);
+        }
+        self.find_query_changed(cx);
+    }
+    fn find_edit_key(&mut self, k: &Keystroke, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.find_panel else {
+            return;
+        };
+        let buffer = axon_core::TextBuffer::new(panel.query.clone());
+        match k.key.as_str() {
+            "left" => {
+                panel.cursor = if panel.select_all {
+                    0
+                } else {
+                    buffer.prev_grapheme_boundary(panel.cursor)
+                };
+                panel.select_all = false;
+            }
+            "right" => {
+                panel.cursor = if panel.select_all {
+                    panel.query.len()
+                } else {
+                    buffer.next_grapheme_boundary(panel.cursor)
+                };
+                panel.select_all = false;
+            }
+            "home" => {
+                panel.cursor = 0;
+                panel.select_all = false;
+            }
+            "end" => {
+                panel.cursor = panel.query.len();
+                panel.select_all = false;
+            }
+            "backspace" | "delete" => {
+                let range = if panel.select_all {
+                    0..panel.query.len()
+                } else if k.key == "backspace" {
+                    buffer.prev_grapheme_boundary(panel.cursor)..panel.cursor
+                } else {
+                    panel.cursor..buffer.next_grapheme_boundary(panel.cursor)
+                };
+                let start = range.start;
+                panel.query.replace_range(range, "");
+                panel.cursor = start;
+                panel.select_all = false;
+                self.find_query_changed(cx);
+            }
+            _ => {
+                if let Some(text) = &k.key_char {
+                    self.find_insert(text, cx);
+                }
+            }
+        }
+    }
+    fn find_paste(&mut self, cx: &mut Context<Self>) {
+        if self.find_paste_inflight {
+            return;
+        }
+        let Some(panel) = &self.find_panel else {
+            return;
+        };
+        let snapshot = (
+            panel.epoch,
+            panel.cursor,
+            panel.select_all,
+            self.find_input_epoch,
+        );
+        self.find_paste_inflight = true;
+        let task = cx.read_from_clipboard_async();
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |d, cx| {
+                d.find_paste_inflight = false;
+                if d.find_panel.as_ref().is_some_and(|p| {
+                    (p.epoch, p.cursor, p.select_all, d.find_input_epoch) == snapshot
+                }) {
+                    match result {
+                        Ok(Some(item)) => match plain_clipboard(item) {
+                            Ok(text) => d.find_insert(&text, cx),
+                            Err(message) => d.notice = message.into(),
+                        },
+                        _ => d.notice = "Clipboard unavailable or empty".into(),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn find_key(&mut self, k: &Keystroke, cx: &mut Context<Self>) {
+        self.find_input_epoch = self.find_input_epoch.saturating_add(1);
+        let control = k.modifiers.control && !k.modifiers.alt && !k.modifiers.platform;
+        match k.key.as_str() {
+            "escape" => self.close_find(false),
+            "enter" if control => self.close_find(true),
+            "enter" | "f3" => self.find_next(k.modifiers.shift),
+            "a" if control => {
+                if let Some(panel) = &mut self.find_panel {
+                    panel.select_all = true;
+                }
+            }
+            "f" if control => {
+                if let Some(panel) = &mut self.find_panel {
+                    panel.select_all = true;
+                }
+            }
+            "v" if control && k.modifiers.shift => {
+                if let Some(text) = self.local_clipboard.clone() {
+                    self.find_insert(&text, cx);
+                }
+            }
+            "v" if control => self.find_paste(cx),
+            _ if !k.modifiers.control && !k.modifiers.alt && !k.modifiers.platform => {
+                self.find_edit_key(k, cx)
+            }
+            _ => {}
+        }
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
         let m = k.modifiers;
@@ -1696,6 +2136,23 @@ impl Desktop {
         // navigation away and back before a slow platform reply.
         self.pointer_drag = None;
         let cancelled = self.cancel_paste();
+        if self.find_panel.is_some() {
+            self.find_key(k, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if control
+            && k.key == "f"
+            && self.open_gate.phase == OpenPhase::Idle
+            && self.pending_close.is_none()
+        {
+            self.begin_find(cx);
+            self.focus.focus(window, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.route_chrome_key(event, window, cx) {
             if cancelled {
                 cx.notify();
@@ -1989,6 +2446,9 @@ impl Desktop {
         Some((state.document, doc.revision(), byte))
     }
     fn pointer_down(&mut self, view: ViewId, point: gpui::Point<gpui::Pixels>, shift: bool) {
+        if self.find_panel.is_some() {
+            return;
+        }
         if self.composition.is_some() {
             self.cancel_composition();
             return;
@@ -2678,7 +3138,9 @@ fn smoke_focus(window: &mut Window, app: &mut App, entity: gpui::Entity<Desktop>
             println!("PASS: GPUI active accessibility tree contains synthetic editor/control labels");
         }else{println!("INFO: OS assistive technology inactive; native screen-reader acceptance not claimed");}
         assert!(entity.read(app).focus.is_focused(window));
-        println!("PASS: GPUI real keyboard focus toolbar and tabs, editor text protected and indentation restored");app.quit();
+        println!("PASS: GPUI real keyboard focus toolbar and tabs, editor text protected and indentation restored");window.dispatch_event(smoke_key("f",None,true),app);
+        assert!(entity.read(app).find_panel.is_some());
+        entity.update(app,|d,cx|{d.smoke_find_stage=1;cx.notify();});
     });
 }
 
@@ -3070,6 +3532,73 @@ impl Render for Desktop {
                 smoke_mouse_selection(window, app, entity.upgrade().expect("desktop live"));
             });
         }
+        if self.smoke
+            && (1..=3).contains(&self.smoke_find_stage)
+            && self
+                .find_panel
+                .as_ref()
+                .is_some_and(|p| matches!(p.phase, FindPhase::Ready { .. }))
+        {
+            let stage = self.smoke_find_stage;
+            self.smoke_find_stage = 255;
+            let panel = self.find_panel.as_ref().unwrap();
+            let target = panel.target;
+            let original_scroll = panel.first_line;
+            assert_eq!(
+                self.model
+                    .editor()
+                    .document(target.document)
+                    .unwrap()
+                    .revision(),
+                target.revision
+            );
+            assert_eq!(
+                self.model
+                    .editor()
+                    .document(target.document)
+                    .unwrap()
+                    .text(),
+                format!("xyz{SMOKE_OPEN_TEXT}")
+            );
+            assert_eq!(panel.ranges.len(), 1);
+            let expected = match stage {
+                1 => "界🦀",
+                2 => "desktop",
+                3 => "file",
+                _ => unreachable!(),
+            };
+            assert_eq!(panel.query, expected);
+            assert_eq!(self.model.copy_selection(target.view).unwrap(), expected);
+            let entity = cx.entity().downgrade();
+            window.on_next_frame(move|window,app|{
+                let entity=entity.upgrade().unwrap();
+                if stage==1 {
+                    // Two queries dispatched as a single input batch: only the
+                    // newest revision/epoch may publish its result.
+                    window.dispatch_event(smoke_key("a",None,true),app);
+                    window.dispatch_event(smoke_key("x",Some("not found"),false),app);
+                    window.dispatch_event(smoke_key("a",None,true),app);
+                    window.dispatch_event(smoke_key("x",Some("desktop"),false),app);
+                    entity.update(app,|d,cx|{d.smoke_find_stage=2;cx.notify();});
+                }else if stage==2{
+                    window.dispatch_event(smoke_key("escape",None,false),app);
+                    assert!(entity.read(app).find_panel.is_none());
+                    assert_eq!(entity.read(app).model.copy_selection(target.view).unwrap(),"界🦀");
+                    assert_eq!(entity.read(app).model.tabs().iter().flat_map(|t|&t.panes).find(|p|p.view==target.view).unwrap().first_line,original_scroll);
+                    window.dispatch_event(smoke_key("f",None,true),app);
+                    window.dispatch_event(smoke_key("a",None,true),app);
+                    window.dispatch_event(smoke_key("x",Some("file"),false),app);
+                    entity.update(app,|d,cx|{d.smoke_find_stage=3;cx.notify();});
+                }else{
+                    window.dispatch_event(smoke_key("enter",None,true),app);
+                    assert!(entity.read(app).find_panel.is_none());
+                    assert_eq!(entity.read(app).model.copy_selection(target.view).unwrap(),"file");
+                    assert_eq!(entity.read(app).model.editor().document(target.document).unwrap().revision(),target.revision);
+                    assert_eq!(std::fs::read(&entity.read(app).smoke_file.as_ref().unwrap().path).unwrap(),b"external edit");
+                    println!("PASS: GPUI native find Unicode literal queries stale result cancellation escape restoration and confirmed navigation");app.quit();
+                }
+            });
+        }
         if self.benchmark.as_ref().is_some_and(|b| b.waiting_open)
             && self.open_gate.phase == OpenPhase::Idle
         {
@@ -3140,6 +3669,11 @@ impl Render for Desktop {
                                 cx.notify();
                                 return;
                             }
+                            if this.find_panel.is_some() {
+                                this.notice = "Close Find before switching tabs".into();
+                                cx.notify();
+                                return;
+                            }
                             this.cancel_paste();
                             this.pointer_drag = None;
                             let _ = this.model.activate(id);
@@ -3169,7 +3703,8 @@ impl Render for Desktop {
                     .when(
                         Some(view) == focused
                             && self.open_gate.phase == OpenPhase::Idle
-                            && self.pending_close.is_none(),
+                            && self.pending_close.is_none()
+                            && self.find_panel.is_none(),
                         |p| p.aria_active_descendant(),
                     )
                     .flex()
@@ -3220,6 +3755,7 @@ impl Render for Desktop {
                 if Some(view) == focused
                     && self.input_epoch < u64::MAX
                     && self.pending_close.is_none()
+                    && self.find_panel.is_none()
                     && self.open_gate.phase == OpenPhase::Idle
                 {
                     let owner = cx.entity().downgrade();
@@ -3491,8 +4027,112 @@ impl Render for Desktop {
                         },
                     ),
             )
-            .child(tab_bar)
-            .child(panes);
+            .child(tab_bar);
+        if let Some(panel) = &self.find_panel {
+            let shown = if panel.query.is_empty() {
+                "Type literal query…".into()
+            } else {
+                let mut text = panel.query.clone();
+                text.insert(panel.cursor, '▏');
+                VisualLine::new(&text).text
+            };
+            root = root.child(
+                div()
+                    .id("find-panel")
+                    .role(gpui::Role::Dialog)
+                    .aria_label("Find in active file")
+                    .h(px(FIND_BAR_HEIGHT))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .px_3()
+                    .py_1()
+                    .bg(rgb(theme.panel))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child("Find")
+                            .child(
+                                div()
+                                    .id("find-query")
+                                    .role(gpui::Role::TextInput)
+                                    .aria_label("Find literal query")
+                                    .aria_value(panel.query.clone())
+                                    .aria_active_descendant()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .bg(rgb(if panel.select_all {
+                                        theme.selected
+                                    } else {
+                                        theme.bg
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(theme.accent))
+                                    .px_2()
+                                    .child(shown),
+                            )
+                            .child(
+                                div()
+                                    .id("find-prev")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Previous match")
+                                    .px_2()
+                                    .cursor_pointer()
+                                    .child("↑")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.find_next(true);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("find-next")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Next match")
+                                    .px_2()
+                                    .cursor_pointer()
+                                    .child("↓")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.find_next(false);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("find-go")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Go to selected match")
+                                    .px_2()
+                                    .cursor_pointer()
+                                    .child("Go [Ctrl+Enter]")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_find(true);
+                                        this.focus.focus(window, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("find-cancel")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Cancel find")
+                                    .px_2()
+                                    .cursor_pointer()
+                                    .child("Esc")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_find(false);
+                                        this.focus.focus(window, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(div().text_color(rgb(theme.muted)).child(panel.status())),
+            );
+        }
+        root = root.child(panes);
         if self.open_gate.phase != OpenPhase::Idle {
             let mut overlay = div()
                 .id("open-dialog")
@@ -3643,7 +4283,7 @@ impl Render for Desktop {
             );
         }
         root.child(div().id("axon-status").role(gpui::Role::Status).aria_label(format!("{status} {}",self.notice)).flex().flex_col().h(px(64.)).flex_shrink_0().bg(rgb(theme.panel)).px_3().py_2().text_color(rgb(theme.muted))
-            .child(format!("{status}   F6 focus · Ctrl+O open · Ctrl+S save · Ctrl+C/X/V clipboard · Ctrl+Z undo · Ctrl+Tab tab · Ctrl+\\ split · Ctrl+W close"))
+            .child(format!("{status}   F6 focus · Ctrl+F find · Ctrl+O open · Ctrl+S save · Ctrl+C/X/V clipboard · Ctrl+Z undo · Ctrl+Tab tab · Ctrl+\\ split · Ctrl+W close"))
             .child(self.notice.clone()))
     }
 }
