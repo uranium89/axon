@@ -1,8 +1,8 @@
 //! Original GPUI native desktop vertical slice. The shared workspace model
 //! owns all text, selections, undo, tabs, splits and persistence.
 use axon_core::{
-    move_offset, CloseTab, Command, DocumentId, LineEnding, Movement, PositionEncoding, Revision,
-    Selection, ViewId, WorkspaceEditor, MAX_WORKSPACE_FILE_BYTES,
+    move_offset, CloseTab, Command, CompletedWorkspaceSave, DocumentId, LineEnding, Movement,
+    PositionEncoding, Revision, Selection, ViewId, WorkspaceEditor, MAX_WORKSPACE_FILE_BYTES,
 };
 use axon_platform::{
     memory::MemoryFileSystem, native::NativeFileSystem, FileSystem, LoadError, LoadedFile,
@@ -85,13 +85,12 @@ fn absolute_path(path: &str) -> Option<String> {
 
 struct Desktop {
     model: WorkspaceEditor,
-    native: NativeFileSystem,
     demo_documents: BTreeSet<DocumentId>,
     open_gate: OpenGate,
     open_text: String,
     smoke_file: Option<SmokeFile>,
     smoke_previous: Option<DocumentId>,
-    smoke_finished: bool,
+    smoke_stage: u8,
     focus: FocusHandle,
     notice: String,
     pending_close: Option<(DocumentId, Revision)>,
@@ -140,13 +139,12 @@ impl Desktop {
         }
         Self {
             model,
-            native,
             demo_documents,
             open_gate: OpenGate::new(),
             open_text: String::new(),
             smoke_file: smoke.then(SmokeFile::create),
             smoke_previous: None,
-            smoke_finished: false,
+            smoke_stage: 0,
             focus: cx.focus_handle(),
             notice,
             pending_close: None,
@@ -260,16 +258,60 @@ impl Desktop {
         .detach();
     }
 
-    fn save_active(&mut self) {
-        let Some(document) = self.model.active_document() else {
-            return;
-        };
+    fn save_active(&mut self, cx: &mut Context<Self>) {
+        if let Some(document) = self.model.active_document() {
+            self.start_save(document, cx);
+        }
+    }
+
+    fn start_save(&mut self, document: DocumentId, cx: &mut Context<Self>) {
         if self.demo_documents.contains(&document) {
             self.notice = "Demo is memory-only; no disk save".into();
             return;
         }
-        self.notice = match self.model.save(&mut self.native, document) {
-            Ok(_) => "Saved".into(),
+        let job = match self.model.prepare_save(document) {
+            Ok(job) => job,
+            Err(error) => {
+                self.notice = format!("Save unavailable · {error:?}");
+                return;
+            }
+        };
+        self.notice = "Saving snapshot… · newer edits remain unsaved".into();
+        let task = cx
+            .background_executor()
+            .spawn(async move { job.execute(&mut NativeFileSystem::new()) });
+        cx.spawn(async move |this, cx| {
+            let completed = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.finish_save(document, completed);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn finish_save(&mut self, document: DocumentId, completed: CompletedWorkspaceSave) {
+        self.notice = match self.model.finish_save(completed) {
+            Ok(_) => {
+                let dirty = self
+                    .model
+                    .tabs()
+                    .iter()
+                    .any(|tab| tab.document == document && tab.dirty);
+                if self.pending_close.is_some_and(|(id, _)| id == document) {
+                    self.pending_close = None;
+                    if !dirty && matches!(self.model.request_close(document), Ok(CloseTab::Closed))
+                    {
+                        "Saved and closed".into()
+                    } else {
+                        "Saved snapshot · newer edits retained; review again before closing".into()
+                    }
+                } else if dirty {
+                    "Saved snapshot · newer edits remain unsaved".into()
+                } else {
+                    "Saved".into()
+                }
+            }
             Err(error) => format!("Save refused · edits retained · {error:?}"),
         };
     }
@@ -298,6 +340,14 @@ impl Desktop {
     }
 
     fn discard_close(&mut self) {
+        if self
+            .model
+            .saving_document()
+            .is_some_and(|id| self.pending_close.is_some_and(|(doc, _)| doc == id))
+        {
+            self.notice = "Save in progress · wait before discarding".into();
+            return;
+        }
         let Some((document, revision)) = self.pending_close.take() else {
             return;
         };
@@ -310,7 +360,7 @@ impl Desktop {
         };
     }
 
-    fn save_close(&mut self) {
+    fn save_close(&mut self, cx: &mut Context<Self>) {
         let Some((document, revision)) = self.pending_close else {
             return;
         };
@@ -329,16 +379,7 @@ impl Desktop {
             self.notice = "Review stale · edits retained".into();
             return;
         }
-        match self.model.save(&mut self.native, document) {
-            Ok(_) => {
-                self.pending_close = None;
-                match self.model.request_close(document) {
-                    Ok(CloseTab::Closed) => self.notice = "Saved and closed".into(),
-                    _ => self.notice = "Close refused · document retained".into(),
-                }
-            }
-            Err(error) => self.notice = format!("Save refused · edits retained · {error:?}"),
-        }
+        self.start_save(document, cx);
     }
 
     fn next_tab(&mut self) {
@@ -435,7 +476,7 @@ impl Desktop {
                 self.cancel_close();
                 true
             } else if control && k.key == "s" {
-                self.save_close();
+                self.save_close(cx);
                 true
             } else if control && m.shift && k.key == "d" {
                 self.discard_close();
@@ -450,7 +491,7 @@ impl Desktop {
                     true
                 }
                 "s" => {
-                    self.save_active();
+                    self.save_active(cx);
                     true
                 }
                 "z" if m.shift => {
@@ -661,6 +702,21 @@ fn visible(line: &str) -> String {
     out
 }
 
+fn smoke_key(key: &str, text: Option<&str>, control: bool) -> PlatformInput {
+    PlatformInput::KeyDown(KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers: Modifiers {
+                control,
+                ..Default::default()
+            },
+            key: key.into(),
+            key_char: text.map(str::to_owned),
+        },
+        is_held: false,
+        prefer_character_input: !control,
+    })
+}
+
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.first_frame {
@@ -702,7 +758,7 @@ impl Render for Desktop {
             });
         }
         if self.smoke
-            && !self.smoke_finished
+            && self.smoke_stage == 0
             && self.smoke_previous.is_some()
             && self.open_gate.phase == OpenPhase::Idle
         {
@@ -725,11 +781,79 @@ impl Render for Desktop {
                 std::fs::read(&self.smoke_file.as_ref().unwrap().path).unwrap(),
                 SMOKE_OPEN_TEXT.as_bytes()
             );
-            self.smoke_finished = true;
-            window.on_next_frame(move |_, app| {
+            self.smoke_stage = 255;
+            let entity = cx.entity().downgrade();
+            window.on_next_frame(move |window, app| {
                 println!("PASS: GPUI Open File keyboard cancel and async exact UTF-8/CRLF open; prior dirty tab retained");
-                app.quit();
+                let entity = entity.upgrade().expect("desktop live entity");
+                entity.update(app, |view, cx| { view.smoke_stage = 1; cx.notify(); });
+                window.dispatch_event(smoke_key("x", Some("x"), false), app);
+                window.dispatch_event(smoke_key("s", None, true), app);
+                assert!(entity.read(app).model.saving_document().is_some());
+                window.dispatch_event(smoke_key("y", Some("y"), false), app);
+                window.dispatch_event(smoke_key("w", None, true), app);
+                assert!(entity.read(app).pending_close.is_none());
             });
+        } else if self.smoke
+            && self.model.saving_document().is_none()
+            && (1..=3).contains(&self.smoke_stage)
+        {
+            let path = &self.smoke_file.as_ref().unwrap().path;
+            let active = self.model.active_document().unwrap();
+            let dirty = self
+                .model
+                .tabs()
+                .iter()
+                .find(|tab| tab.document == active)
+                .unwrap()
+                .dirty;
+            let text = self.model.editor().document(active).unwrap().text();
+            let stage = self.smoke_stage;
+            self.smoke_stage = 255;
+            let entity = cx.entity().downgrade();
+            match stage {
+                1 => {
+                    assert_eq!(
+                        std::fs::read(path).unwrap(),
+                        format!("x{SMOKE_OPEN_TEXT}").as_bytes()
+                    );
+                    assert_eq!(text, format!("xy{SMOKE_OPEN_TEXT}"));
+                    assert!(dirty);
+                    window.on_next_frame(move |window, app| {
+                        let entity = entity.upgrade().unwrap();
+                        entity.update(app, |view, cx| {
+                            view.smoke_stage = 2;
+                            cx.notify();
+                        });
+                        window.dispatch_event(smoke_key("s", None, true), app);
+                    });
+                }
+                2 => {
+                    assert_eq!(std::fs::read(path).unwrap(), text.as_bytes());
+                    assert!(!dirty);
+                    std::fs::write(path, "external edit").unwrap();
+                    window.on_next_frame(move |window, app| {
+                        let entity = entity.upgrade().unwrap();
+                        entity.update(app, |view, cx| {
+                            view.smoke_stage = 3;
+                            cx.notify();
+                        });
+                        window.dispatch_event(smoke_key("z", Some("z"), false), app);
+                        window.dispatch_event(smoke_key("s", None, true), app);
+                    });
+                }
+                3 => {
+                    assert_eq!(std::fs::read(path).unwrap(), b"external edit");
+                    assert_eq!(text, format!("xyz{SMOKE_OPEN_TEXT}"));
+                    assert!(dirty);
+                    assert!(self.notice.contains("Save refused"));
+                    window.on_next_frame(move |_, app| {
+                        println!("PASS: GPUI async save preserves newer edits, blocks in-flight close, and refuses external conflict");
+                        app.quit();
+                    });
+                }
+                _ => unreachable!(),
+            }
         }
         let tabs = self.model.tabs();
         let active = self.model.active_document();
@@ -756,7 +880,11 @@ impl Render for Desktop {
                     .rounded_sm()
                     .cursor_pointer()
                     .bg(rgb(if Some(id) == active { FOCUSED } else { PANEL }))
-                    .child(label)
+                    .child(if self.model.saving_document() == Some(id) {
+                        format!("{label} · Saving…")
+                    } else {
+                        label
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.pending_close.is_none() && this.open_gate.phase == OpenPhase::Idle {
                             let _ = this.model.activate(id);
@@ -980,7 +1108,7 @@ impl Render for Desktop {
                             .cursor_pointer()
                             .child("Save & close [Ctrl+S]")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_close();
+                                this.save_close(cx);
                                 cx.notify();
                             })),
                     )
@@ -1021,9 +1149,9 @@ fn main() {
                 let close_entity = entity.clone();
                 window.on_window_should_close(cx, move |_, app| {
                     close_entity.update(app, |view, cx| {
-                        if !view.smoke && view.model.tabs().iter().any(|tab| tab.dirty) {
+                        if !view.smoke && (view.model.saving_document().is_some() || view.model.tabs().iter().any(|tab| tab.dirty)) {
                             view.notice =
-                                "Unsaved tabs · close each explicitly before exiting".into();
+                                "Unsaved tabs or save in progress · close each explicitly before exiting".into();
                             cx.notify();
                             false
                         } else {
