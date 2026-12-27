@@ -1145,6 +1145,9 @@ async fn browser_case(reconnect: bool, performance: bool, draft: bool) {
         assert!(integer(7) >= integer(5));
         println!("PERF: Chrome loopback CDP 60ms/1250000/625000 Bps, resources=3, applied_rule=3, route_encoded_bytes={}, route_decoded_bytes={}, transfer_bytes={}, ready_ms={:.2}, key_ack_ms={:.2}",
             integer(5), integer(6), integer(7), duration(8), duration(9));
+    } else if draft {
+        assert!(output
+            .starts_with("PASS: Chrome local draft, cancel review, explicit send and exact CRLF"));
     } else {
         assert!(output.starts_with(
             "PASS: Chrome WebSocket auth/replay denial, WASM snapshot and keyboard edit"
