@@ -6,6 +6,7 @@
 //! `axon_core::Editor` / `axon_core::ViewSnapshot` with no duplicate
 //! authoritative buffer.
 
+pub mod agent_preview;
 pub mod guard;
 pub mod keymap;
 pub mod lsp_ui;

@@ -6,6 +6,7 @@
 //! bounded replace-all planning on background threads with cooperative
 //! [`CancelToken`] cancellation and generation/revision checks.
 
+use crate::agent_preview::LocalContextPreview;
 use crate::keymap::{BoundCommand, ShortcutConfig};
 use crate::palette::{filter_palette_with_config, PaletteCommand};
 use crate::picker::{
@@ -33,6 +34,7 @@ pub enum OverlayKind {
     None,
     FilePicker,
     CommandPalette,
+    AgentContextPreview,
     Search,
     ReplaceQuery,
     ReplaceWith,
@@ -80,6 +82,7 @@ pub struct OverlayController {
 
     pub palette_query: String,
     pub palette_selected: usize,
+    pub agent_preview: Option<LocalContextPreview>,
 
     pub search: SearchState,
     search_gen: u64,
@@ -110,6 +113,7 @@ impl OverlayController {
             picker_rx: None,
             palette_query: String::new(),
             palette_selected: 0,
+            agent_preview: None,
             search: SearchState::new(),
             search_gen: 0,
             search_active_doc: None,
@@ -133,6 +137,7 @@ impl OverlayController {
         self.cancel_picker();
         self.cancel_search();
         self.cancel_replace();
+        self.agent_preview = None;
         self.kind = OverlayKind::None;
     }
 
@@ -346,6 +351,15 @@ impl OverlayController {
     /// Discards stale results whose generation, document, revision, or query no
     /// longer matches the authoritative state, and handles disconnected workers.
     pub fn poll_background(&mut self, session: &mut DocumentSession) {
+        if self.kind == OverlayKind::AgentContextPreview
+            && self
+                .agent_preview
+                .as_ref()
+                .is_none_or(|preview| !preview.is_current(session, &self.workspace_root))
+        {
+            self.close();
+            session.status_message = Some("Context changed — preview closed; nothing sent".into());
+        }
         if let Some(rx) = &self.picker_rx {
             match rx.try_recv() {
                 Ok(state) => {
@@ -564,6 +578,18 @@ impl OverlayController {
                 self.open_replace();
                 self.spawn_search(session);
             }
+            PaletteCommand::PreviewAgentContext => {
+                self.close();
+                match LocalContextPreview::capture(session, &self.workspace_root) {
+                    Ok(preview) => {
+                        self.agent_preview = Some(preview);
+                        self.kind = OverlayKind::AgentContextPreview;
+                        session.status_message =
+                            Some("Local preview — no agent connected; nothing sent".into());
+                    }
+                    Err(message) => session.status_message = Some(message.into()),
+                }
+            }
             PaletteCommand::Save => {
                 self.close();
                 session.apply_action(EditorAction::Save, fs);
@@ -593,6 +619,7 @@ impl OverlayController {
             }
             OverlayKind::ReplaceQuery | OverlayKind::ReplaceWith => max_rows >= 3 && max_cols >= 12,
             OverlayKind::FilePicker | OverlayKind::CommandPalette => max_rows >= 3 && max_cols >= 6,
+            OverlayKind::AgentContextPreview => false,
             _ => max_rows >= 2 && max_cols >= 4,
         }
     }
@@ -690,11 +717,12 @@ impl OverlayController {
                         } else {
                             "  "
                         };
-                        let label = format!(
-                            "{marker}{} ({})",
-                            entry.label,
-                            entry.shortcut_label(&self.shortcuts)
-                        );
+                        let shortcut = entry.shortcut_label(&self.shortcuts);
+                        let label = if shortcut.is_empty() {
+                            format!("{marker}{}", entry.label)
+                        } else {
+                            format!("{marker}{} ({shortcut})", entry.label)
+                        };
                         rows.push(clip(&label));
                     }
                 }
@@ -702,6 +730,24 @@ impl OverlayController {
                     title: clip("Command palette (Enter run, Esc cancel)"),
                     rows,
                     selected_row,
+                })
+            }
+            OverlayKind::AgentContextPreview => {
+                let preview = self.agent_preview.as_ref()?;
+                let (row, total, left) = preview.position(max_cols);
+                let mut rows = vec![clip(&format!(
+                    "Local only | nothing sent | {row}/{total}, col {left}"
+                ))];
+                rows.extend(
+                    preview
+                        .rows(max_cols, max_rows)
+                        .into_iter()
+                        .map(|row| clip(&row)),
+                );
+                Some(OverlayView {
+                    title: clip("Context preview (↑↓ PgUp/PgDn ←→ Esc)"),
+                    rows,
+                    selected_row: None,
                 })
             }
             OverlayKind::Search => {
@@ -1002,12 +1048,54 @@ mod tests {
     fn build_view_for_size_keeps_selected_row_visible_in_short_panel() {
         let mut overlays = OverlayController::new(PathBuf::from("."));
         overlays.open_palette();
-        overlays.palette_selected = 6; // Quit (last entry)
+        overlays.palette_selected = filter_palette_with_config("", &overlays.shortcuts)
+            .iter()
+            .position(|entry| entry.command == PaletteCommand::Quit)
+            .expect("Quit entry");
         let view = overlays.build_view_for_size(60, 3).expect("view");
         assert!(view.selected_row.is_some());
         let sel = view.selected_row.unwrap();
         assert!(sel < view.rows.len());
         assert!(view.rows[sel].contains("Quit"));
+    }
+
+    #[test]
+    fn stale_agent_preview_is_closed_on_revision_change() {
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file("doc.txt", b"selected data".to_vec());
+        let mut session = DocumentSession::open_from_fs(
+            &fs,
+            "doc.txt",
+            None,
+            HistoryLimits::default(),
+            80,
+            24,
+            false,
+        )
+        .unwrap();
+        session
+            .editor
+            .dispatch(session.view, Command::SetSelection(Selection::new(0, 8)))
+            .unwrap();
+        let mut overlays = OverlayController::new(PathBuf::from("."));
+        overlays.open_palette();
+        overlays.palette_query = "preview agent".into();
+        overlays.run_selected_palette_command(&mut session, &mut fs);
+        assert_eq!(overlays.kind, OverlayKind::AgentContextPreview);
+        session.apply_action(EditorAction::Insert("changed".into()), &mut fs);
+        let changed = session.editor.document(session.document).unwrap().text();
+        overlays.poll_background(&mut session);
+        assert_eq!(overlays.kind, OverlayKind::None);
+        assert!(overlays.agent_preview.is_none());
+        assert_eq!(
+            session.editor.document(session.document).unwrap().text(),
+            changed
+        );
+        assert!(session
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("Context changed"));
     }
 
     #[test]
