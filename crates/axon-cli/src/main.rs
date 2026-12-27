@@ -30,11 +30,32 @@ fn main() -> ExitCode {
             println!("axon {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        CliAction::Open { path, readonly } => open_and_run(&path, readonly),
+        CliAction::Open { path, readonly } => open_and_run(&path, readonly, None),
+        CliAction::OpenWithOfflineAgent {
+            path,
+            readonly,
+            config,
+        } => open_and_run(&path, readonly, Some(&config)),
     }
 }
 
-fn open_and_run(path: &str, requested_readonly: bool) -> ExitCode {
+fn open_and_run(path: &str, requested_readonly: bool, offline_config: Option<&str>) -> ExitCode {
+    #[cfg(not(target_os = "linux"))]
+    if offline_config.is_some() {
+        eprintln!("axon: offline agent preview is currently Linux-only");
+        return ExitCode::FAILURE;
+    }
+    #[cfg(target_os = "linux")]
+    let profile = match offline_config {
+        Some(path) => match axon_tui::OfflineProfile::load(std::path::Path::new(path)) {
+            Ok(profile) => Some(profile),
+            Err(error) => {
+                eprintln!("axon: explicit offline profile refused: {error:?}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
     let mut fs = NativeFileSystem::new();
     let mut session = match DocumentSession::open_from_fs(
         &fs,
@@ -54,7 +75,14 @@ fn open_and_run(path: &str, requested_readonly: bool) -> ExitCode {
         }
     };
 
-    if let Err(err) = run_viewer(&mut session, &mut fs) {
+    #[cfg(target_os = "linux")]
+    let result = match profile {
+        Some(profile) => axon_tui::run_viewer_with_offline_agent(&mut session, &mut fs, profile),
+        None => run_viewer(&mut session, &mut fs),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let result = run_viewer(&mut session, &mut fs);
+    if let Err(err) = result {
         eprintln!(
             "axon: terminal error: {}",
             sanitize_control_chars(&err.to_string())
