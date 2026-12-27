@@ -89,17 +89,34 @@ def exercise_agent(binary, directory, docker, image, namespaces, port,
         config_dir = root / "docker-config"
         config_dir.mkdir(mode=0o700)
         profile = root / "profile.json"
-        profile.write_text(json.dumps({"name":"offline-preview","docker":docker.binary,
+        profile.write_text(json.dumps({"schema_version":1,"name":"offline-preview","docker":docker.binary,
                                        "private_config":str(config_dir),"image":image,
                                        "entrypoint":"/probe",
                                        "args":["session-"+mode,*namespaces,str(port)]}))
         profile.chmod(0o600)
+        env={"TERM":"xterm-256color","HOME":str(root),"PATH":"/usr/local/bin:/usr/bin:/bin","LANG":"C.UTF-8"}
+        if mode=="normal":
+            # Refusal must occur before terminal setup or worker creation.
+            # Use a future version of the otherwise valid named profile.
+            rejected = root / "unsupported.json"
+            future = json.loads(profile.read_text())
+            future["schema_version"] = 2
+            rejected.write_text(json.dumps(future))
+            rejected.chmod(0o600)
+            before_profile = rejected.read_bytes()
+            probe = subprocess.run([str(binary),"--offline-agent-config",str(rejected),str(source)],
+                                   stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                                   env=env,timeout=5)
+            require(probe.returncode!=0 and b"explicit offline profile refused: UnsupportedVersion" in probe.stderr,
+                    "unknown schema refusal before editor")
+            require(factory_ids()==baseline and source.read_bytes()==original and
+                    rejected.read_bytes()==before_profile,"no worker or file change on schema refusal")
+            print("PASS: unsupported profile rejected before editor or worker; source/profile unchanged",flush=True)
         master, slave=pty.openpty()
         proc=None
         try:
             termios.tcsetwinsize(slave,(36,120))
             before=termios.tcgetattr(slave)
-            env={"TERM":"xterm-256color","HOME":str(root),"PATH":"/usr/local/bin:/usr/bin:/bin","LANG":"C.UTF-8"}
             proc=subprocess.Popen([str(binary),"--offline-agent-config",str(profile),str(source)],
                                   stdin=slave,stdout=slave,stderr=slave,env=env)
             screen=Screen()
