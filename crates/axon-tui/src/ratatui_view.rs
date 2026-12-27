@@ -390,7 +390,14 @@ fn handle_overlay_event(
             true
         }
         Event::Key(key) if key.kind != KeyEventKind::Release => {
-            if key.code == KeyCode::Esc {
+            if key.code == KeyCode::Esc
+                || (overlays.kind == OverlayKind::AgentContextPreview
+                    && key.code == KeyCode::Char('c')
+                    && key.modifiers == KeyModifiers::CONTROL)
+            {
+                if overlays.kind == OverlayKind::AgentContextPreview {
+                    session.status_message = Some("Context preview closed — nothing sent".into());
+                }
                 overlays.close();
                 return true;
             }
@@ -467,6 +474,23 @@ fn handle_overlay_event(
                     }
                     _ => {}
                 },
+                OverlayKind::AgentContextPreview => {
+                    if let Some(preview) = overlays.agent_preview.as_mut() {
+                        let cols = usize::from(session.viewport.width);
+                        let page = usize::from(session.viewport.height.saturating_sub(3)).max(1);
+                        match key.code {
+                            KeyCode::Up => preview.scroll_up(1),
+                            KeyCode::Down => preview.scroll_down(1),
+                            KeyCode::PageUp => preview.scroll_up(page),
+                            KeyCode::PageDown => preview.scroll_down(page),
+                            KeyCode::Home => preview.home(),
+                            KeyCode::End => preview.end(),
+                            KeyCode::Left => preview.horizontal(false, 8, cols),
+                            KeyCode::Right => preview.horizontal(true, 8, cols),
+                            _ => {} // In particular, no Enter, typing, paste or send action.
+                        }
+                    }
+                }
                 OverlayKind::Search => match key.code {
                     KeyCode::Enter => {
                         overlays.jump_to_selected_match(session);
@@ -1055,6 +1079,152 @@ mod tests {
             })
             .expect("draw");
         }
+    }
+
+    #[test]
+    fn agent_context_palette_keyboard_preview_preserves_dirty_state_and_focus() {
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file("doc.txt", "hello 界\r\nnext".as_bytes().to_vec());
+        let mut session = DocumentSession::open_from_fs(
+            &fs,
+            "doc.txt",
+            None,
+            HistoryLimits::default(),
+            80,
+            18,
+            false,
+        )
+        .expect("open");
+        session.apply_action(EditorAction::Insert("dirty ".into()), &mut fs);
+        session
+            .editor
+            .dispatch(
+                session.view,
+                axon_core::Command::SetSelection(axon_core::Selection::new(6, 0)),
+            )
+            .unwrap();
+        let before = session.editor.document(session.document).unwrap().text();
+        let selection = session
+            .editor
+            .view(session.view)
+            .unwrap()
+            .selections
+            .clone();
+        let revision = session
+            .editor
+            .document(session.document)
+            .unwrap()
+            .revision();
+        let mut overlays = OverlayController::new(std::path::PathBuf::from("."));
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        assert!(handle_overlay_event(
+            &key(KeyCode::F(1)),
+            &mut overlays,
+            &mut session,
+            &mut fs
+        ));
+        for ch in "preview agent".chars() {
+            assert!(handle_overlay_event(
+                &key(KeyCode::Char(ch)),
+                &mut overlays,
+                &mut session,
+                &mut fs
+            ));
+        }
+        assert!(handle_overlay_event(
+            &key(KeyCode::Enter),
+            &mut overlays,
+            &mut session,
+            &mut fs
+        ));
+        assert_eq!(overlays.kind, OverlayKind::AgentContextPreview);
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(80, 18)).unwrap();
+        let frame = session.frame().unwrap();
+        let overlay = overlays.build_view_for_size(80, 17).unwrap();
+        terminal
+            .draw(|fr| {
+                render_frame(fr, &frame, &theme);
+                render_overlay(fr, &overlay, &theme);
+            })
+            .unwrap();
+        let output = (0..18)
+            .map(|row| buffer_row_text(terminal.backend().buffer(), row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(output.contains("Context preview") && output.contains("nothing sent"));
+        assert!(overlay
+            .rows
+            .iter()
+            .any(|row| row.contains("00000000: dirty")));
+        assert!(!overlay.rows.iter().any(|row| row.contains("hello")));
+        // Enter, typing, and scroll cannot dispatch or change document;
+        // Escape closes the topmost surface and normal editing resumes.
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Char('x'),
+            KeyCode::PageDown,
+            KeyCode::Left,
+            KeyCode::Home,
+        ] {
+            assert!(handle_overlay_event(
+                &key(code),
+                &mut overlays,
+                &mut session,
+                &mut fs
+            ));
+        }
+        for (width, height) in [(0, 0), (1, 1), (30, 3), (80, 18)] {
+            assert!(handle_overlay_event(
+                &Event::Resize(width, height),
+                &mut overlays,
+                &mut session,
+                &mut fs
+            ));
+            let mut small = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let frame = session.frame().unwrap();
+            let view = overlays
+                .build_view_for_size(usize::from(width), usize::from(height.saturating_sub(1)));
+            small
+                .draw(|fr| {
+                    render_frame(fr, &frame, &theme);
+                    if let Some(view) = &view {
+                        render_overlay(fr, view, &theme);
+                    }
+                })
+                .unwrap();
+        }
+        assert!(handle_overlay_event(
+            &key(KeyCode::Esc),
+            &mut overlays,
+            &mut session,
+            &mut fs
+        ));
+        assert_eq!(overlays.kind, OverlayKind::None);
+        assert!(overlays.agent_preview.is_none());
+        assert_eq!(
+            session.editor.document(session.document).unwrap().text(),
+            before
+        );
+        assert_eq!(
+            session
+                .editor
+                .document(session.document)
+                .unwrap()
+                .revision(),
+            revision
+        );
+        assert_eq!(
+            session.editor.view(session.view).unwrap().selections,
+            selection
+        );
+        assert!(session.is_dirty());
+        assert!(!handle_overlay_event(
+            &key(KeyCode::Char('x')),
+            &mut overlays,
+            &mut session,
+            &mut fs
+        ));
     }
 
     #[test]
