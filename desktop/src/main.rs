@@ -142,6 +142,49 @@ impl Drop for SmokeFile {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
+/// Explicit opt-in synthetic native performance fixture. No user path can
+/// enter this mode; the fixture is created and removed by the process.
+struct NativeBenchmark {
+    started: Instant,
+    dir: PathBuf,
+    path: PathBuf,
+    text: String,
+    startup_us: u64,
+    open_started: Option<Instant>,
+    open_us: u64,
+    waiting_open: bool,
+    samples: Vec<u64>,
+}
+impl NativeBenchmark {
+    fn create() -> Self {
+        let dir = std::env::temp_dir().join(format!("axon-native-bench-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("fresh synthetic benchmark directory");
+        let path = dir.join("benchmark.rs");
+        let line = "// Việt Nam 界🦀 e\u{301}\r\nfn sample() { let value = \"Unicode\"; }\r\n";
+        let text = line.repeat((256 * 1024) / line.len());
+        std::fs::write(&path, text.as_bytes()).expect("synthetic UTF-8 benchmark file");
+        Self {
+            started: Instant::now(),
+            dir,
+            path,
+            text,
+            startup_us: 0,
+            open_started: None,
+            open_us: 0,
+            waiting_open: false,
+            samples: Vec::with_capacity(40),
+        }
+    }
+}
+impl Drop for NativeBenchmark {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+fn elapsed_us(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
 fn absolute_path(path: &str) -> Option<String> {
     if path.trim().is_empty() || path.contains('\0') || path.len() > OPEN_PATH_LIMIT {
         return None;
@@ -562,10 +605,16 @@ struct Desktop {
     notice: String,
     pending_close: Option<(DocumentId, Revision)>,
     smoke: bool,
+    benchmark: Option<NativeBenchmark>,
     first_frame: bool,
 }
 impl Desktop {
-    fn new(paths: &[String], smoke: bool, cx: &mut Context<Self>) -> Self {
+    fn new(
+        paths: &[String],
+        smoke: bool,
+        benchmark: Option<NativeBenchmark>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut model = WorkspaceEditor::new();
         let native = NativeFileSystem::new();
         let mut demo_documents = BTreeSet::new();
@@ -642,6 +691,7 @@ impl Desktop {
             notice,
             pending_close: None,
             smoke,
+            benchmark,
             first_frame: true,
         }
     }
@@ -2632,6 +2682,112 @@ fn smoke_focus(window: &mut Window, app: &mut App, entity: gpui::Entity<Desktop>
     });
 }
 
+fn bench_has_painted(desktop: &Desktop, target: PasteTarget) -> bool {
+    desktop.row_hits.borrow().iter().any(|((view, _), hit)| {
+        *view == target.view
+            && hit.document == target.document
+            && hit.revision == target.revision
+            && hit.projection_epoch.is_none()
+            && hit.bounds.size.width > px(0.)
+            && hit.bounds.size.height > px(0.)
+    })
+}
+fn benchmark_begin(window: &mut Window, app: &mut App, entity: gpui::Entity<Desktop>) {
+    let desktop = entity.read(app);
+    assert!(desktop.focus.is_focused(window));
+    let target = PasteTarget::capture(&desktop.model).expect("first editable frame target");
+    assert!(bench_has_painted(desktop, target));
+    let bench = desktop.benchmark.as_ref().unwrap();
+    let startup = elapsed_us(bench.started);
+    let path = bench.path.to_str().unwrap().to_owned();
+    println!("AXON_BENCH_READY app_to_editable_us={startup}");
+    let start = Instant::now();
+    window.dispatch_event(smoke_key("o", None, true), app);
+    window.dispatch_event(smoke_key("x", Some(&path), false), app);
+    window.dispatch_event(smoke_key("enter", None, false), app);
+    entity.update(app, |desktop, cx| {
+        let bench = desktop.benchmark.as_mut().unwrap();
+        bench.startup_us = startup;
+        bench.open_started = Some(start);
+        bench.waiting_open = true;
+        cx.notify();
+    });
+}
+fn benchmark_open_painted(window: &mut Window, app: &mut App, entity: gpui::Entity<Desktop>) {
+    let desktop = entity.read(app);
+    let target = PasteTarget::capture(&desktop.model).expect("opened benchmark document");
+    assert!(bench_has_painted(desktop, target));
+    let bench = desktop.benchmark.as_ref().unwrap();
+    let duration = elapsed_us(bench.open_started.unwrap());
+    assert_eq!(
+        desktop
+            .model
+            .tabs()
+            .iter()
+            .find(|t| t.document == target.document)
+            .unwrap()
+            .path,
+        bench.path.to_str().unwrap()
+    );
+    assert_eq!(
+        desktop
+            .model
+            .editor()
+            .document(target.document)
+            .unwrap()
+            .text(),
+        bench.text
+    );
+    println!(
+        "AXON_BENCH_OPEN unicode_bytes={} open_to_paint_us={duration}",
+        bench.text.len()
+    );
+    entity.update(app, |desktop, _cx| {
+        desktop.benchmark.as_mut().unwrap().open_us = duration;
+    });
+    window.dispatch_event(smoke_key("home", None, true), app);
+    window.on_next_frame(move |window, app| benchmark_next_key(window, app, entity));
+}
+fn benchmark_next_key(window: &mut Window, app: &mut App, entity: gpui::Entity<Desktop>) {
+    let desktop = entity.read(app);
+    let bench = desktop.benchmark.as_ref().unwrap();
+    let target = PasteTarget::capture(&desktop.model).unwrap();
+    if bench.samples.len() == 40 {
+        let text = desktop
+            .model
+            .editor()
+            .document(target.document)
+            .unwrap()
+            .text();
+        let prefix = "x界".repeat(20);
+        assert_eq!(text, format!("{prefix}{}", bench.text));
+        assert_eq!(std::fs::read(&bench.path).unwrap(), bench.text.as_bytes());
+        println!("AXON_BENCH_RESULT app_to_editable_us={} open_to_paint_us={} unicode_bytes={} key_to_paint_us={:?}",bench.startup_us,bench.open_us,bench.text.len(),bench.samples);
+        app.quit();
+        return;
+    }
+    let key_text = if bench.samples.len() % 2 == 0 {
+        "x"
+    } else {
+        "界"
+    };
+    let old_rev = target.revision;
+    let start = Instant::now();
+    window.dispatch_event(smoke_key("x", Some(key_text), false), app);
+    let next = PasteTarget::capture(&entity.read(app).model).unwrap();
+    assert_eq!(next.document, target.document);
+    assert_eq!(next.revision.get(), old_rev.get() + 1);
+    window.on_next_frame(move |window, app| {
+        let duration = elapsed_us(start);
+        let desktop = entity.read(app);
+        assert!(bench_has_painted(desktop, next));
+        entity.update(app, |d, _cx| {
+            d.benchmark.as_mut().unwrap().samples.push(duration);
+        });
+        benchmark_next_key(window, app, entity);
+    });
+}
+
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
@@ -2657,9 +2813,13 @@ impl Render for Desktop {
             self.first_frame = false;
             let focus = self.focus.clone();
             let smoke = self.smoke;
+            let benchmark = self.benchmark.is_some();
             let entity = cx.entity().downgrade();
             window.on_next_frame(move |window, app| {
                 focus.focus(window, app);
+                if benchmark {
+                    let entity=entity.clone();window.on_next_frame(move |window,app|benchmark_begin(window,app,entity.upgrade().expect("benchmark live")));
+                }
                 if smoke {
                     println!("PASS: GPUI native Rust syntax spans from shared revision-bound worker rendered");
                     let entity = entity.clone();
@@ -2908,6 +3068,15 @@ impl Render for Desktop {
             window.on_next_frame(move |window, app| {
                 println!("PASS: GPUI native clipboard copy cut paste Unicode CRLF undo local fallback and cancel");
                 smoke_mouse_selection(window, app, entity.upgrade().expect("desktop live"));
+            });
+        }
+        if self.benchmark.as_ref().is_some_and(|b| b.waiting_open)
+            && self.open_gate.phase == OpenPhase::Idle
+        {
+            self.benchmark.as_mut().unwrap().waiting_open = false;
+            let entity = cx.entity().downgrade();
+            window.on_next_frame(move |window, app| {
+                benchmark_open_painted(window, app, entity.upgrade().expect("benchmark opened"))
             });
         }
         let tabs = self.model.tabs();
@@ -3482,7 +3651,12 @@ impl Render for Desktop {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let smoke = args.len() == 1 && args[0] == "--smoke";
-    let paths = if smoke { Vec::new() } else { args };
+    let benchmark = (args.len() == 1 && args[0] == "--benchmark").then(NativeBenchmark::create);
+    let paths = if smoke || benchmark.is_some() {
+        Vec::new()
+    } else {
+        args
+    };
     application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1120.), px(760.)), cx);
         cx.open_window(
@@ -3492,11 +3666,12 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
-                let entity = cx.new(|cx| Desktop::new(&paths, smoke, cx));
+                let entity = cx.new(|cx| Desktop::new(&paths, smoke, benchmark, cx));
                 let close_entity = entity.clone();
                 window.on_window_should_close(cx, move |_, app| {
                     close_entity.update(app, |view, cx| {
                         if !view.smoke
+                            && view.benchmark.is_none()
                             && (view.composition.is_some()
                                 || view.model.saving_document().is_some()
                                 || view.model.tabs().iter().any(|tab| tab.dirty))

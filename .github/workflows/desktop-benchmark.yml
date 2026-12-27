@@ -1,0 +1,76 @@
+name: Desktop release performance baseline
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/desktop-benchmark.yml'
+      - 'desktop/scripts/native_bench.py'
+permissions:
+  contents: read
+concurrency:
+  group: native-desktop-benchmark-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux-release-baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Audit reviewed desktop graph and record host
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          rustc --version
+          uname -a
+          lscpu | grep -E 'Model name:|^CPU\(s\):|^Architecture:'
+          cargo metadata --manifest-path desktop/Cargo.toml --locked --filter-platform x86_64-unknown-linux-gnu --format-version 1 >/dev/null
+          CARGO_NET_OFFLINE=true python3 -B desktop/audit_dependencies.py
+      - name: Approved software Vulkan and native development prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          packages=(build-essential pkg-config libfontconfig-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1 xvfb xauth mesa-vulkan-drivers libgl1-mesa-dri)
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends "${packages[@]}"
+          dpkg-query -W "${packages[@]}"
+      - name: Read-only preflight for later real OS IME and accessibility testing
+        shell: bash
+        run: |
+          set -euo pipefail
+          for exe in ibus ibus-daemon gdbus dbus-run-session xdotool xte gedit mousepad; do
+            command -v "$exe" || echo "Not installed: $exe"
+          done
+          for package in ibus ibus-unikey ibus-bamboo at-spi2-core dbus-x11 xdotool gedit mousepad; do
+            echo "Package candidate: $package"
+            apt-cache policy "$package" || true
+            dpkg-query -W "$package" 2>/dev/null || echo "Not installed: $package"
+          done
+          for location in /usr/libexec/at-spi-bus-launcher /usr/libexec/at-spi2-registryd; do
+            if test -x "$location"; then echo "Available: $location"; else echo "Unavailable: $location"; fi
+          done
+      - name: Build audited standalone release binary
+        run: CARGO_NET_OFFLINE=true cargo build --release --manifest-path desktop/Cargo.toml --locked --offline
+      - name: Same-host fresh-process visual readiness and key-to-paint baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
+          unset WAYLAND_DISPLAY
+          export LIBGL_ALWAYS_SOFTWARE=1
+          export WGPU_BACKEND=vulkan
+          ICD="$(find /usr/share/vulkan/icd.d -maxdepth 1 -type f -name '*lvp*.json' -print -quit)"
+          test -n "$ICD"
+          export VK_ICD_FILENAMES="$ICD"
+          echo "Software Vulkan: $(basename "$ICD")"
+          sha256sum desktop/target/release/axon-gpui
+          OUT="$RUNNER_TEMP/axon-native-benchmark.log"
+          xvfb-run -a -s '-screen 0 1280x800x24' python3 -B desktop/scripts/native_bench.py desktop/target/release/axon-gpui --launches 20 | tee "$OUT"
+          grep '^AXON_DESKTOP_BASELINE ' "$OUT" >> "$GITHUB_STEP_SUMMARY"

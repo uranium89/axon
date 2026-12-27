@@ -106,3 +106,15 @@ AccessKit roles, labels, shortcut annotations, selected tab state. The
 active editor exposes labeled visible rows only when OS accessibility is
 active; native screen-reader and full text navigation acceptance still
 requires an actual assistive-technology session.
+
+Performance baseline: explicit `--benchmark` creates its own ~256 KiB UTF-8
+CRLF synthetic Rust fixture; measures app initialization→first focused editable
+frame, asynchronous path open→first actual visible paint, and 40 alternating
+ASCII/CJK synthetic key-down→matching revision paint samples; verifies exact
+in-memory edits and unchanged on-disk fixture. The dedicated release benchmark
+workflow only runs on its own workflow/script changes or manual dispatch, not
+every CLI/desktop PR. It runs 20 sequential fresh processes on the same Xvfb
+software Vulkan host and reports p50/p95/max plus process launch→ready. OS
+cache not flushed; not physical GPU, real disk-cold or Swift/Windows comparison.
+No user inputs, artifacts or uploads. Read-only package preflight can inform
+separate real OS IME and AT-SPI validation; it does not install these packages.
