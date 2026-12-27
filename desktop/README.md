@@ -1,0 +1,40 @@
+# Axon native desktop preview
+
+This is a standalone Cargo workspace, deliberately isolated from CLI and
+WASM dependency resolution. The GPUI app uses the shared Axon workspace
+controller, with no duplicate editor text storage. First native target
+Linux; macOS CI remains disabled by owner choice.
+
+- Exact official gpui and gpui_platform 0.3.0, crates.io SHA-256
+  92c8921628e3982138048a3f759d156040a440ca299c99977a8472e4c311035c and
+  7efcdfacb024cdf0e542353fb81900d74208ccf616cae844d9e7442a106d42d1.
+  Upstream stable tag v0.3.0 commit
+  531fd5df2f7fb9c6f8406f885c5254dfa5755ba9. Current Axon Rust 1.101.0.
+- Separate lock and selected Linux native dependency inventory.
+  The registry lock includes inactive target/optional records. The actual
+  normal/build Linux tree is 443 packages (local Axon and registry);
+  screen-capture libraries are not selected by the actual tree. No
+  screen-capture API, provider, remote service or arbitrary exec in app.
+- Not a public release license signoff: self_cell uses Apache-2.0
+  alternative, unmodified option-ext has MPL-2.0 file-level obligations.
+  Audit exact notices, assets, platform/runtime libraries and distribution
+  obligations before any public distribution.
+
+The native Linux job is required by the aggregate CI when desktop files,
+shared editor/core buffer or platform code, or full configuration change.
+CLI-only changes skip the desktop job. Native system libraries and Xvfb /
+Mesa software Vulkan are installed on the dedicated disposable runner
+under the approved scope, not the user's Mac.
+
+Run with no arguments for a memory-only demo, or explicit UTF-8 paths:
+
+    cargo run --manifest-path desktop/Cargo.toml --locked -- /path/to/file
+
+Keyboard: arrows/home/end, Shift selection, Ctrl+A, Ctrl+Z/Y, Ctrl+S,
+Ctrl+Tab, Ctrl+backslash split, Ctrl+W. Dirty close is explicit, Esc keeps
+editing; Ctrl+Shift+D in that prompt confirms discarding that reviewed
+revision. A demo never writes disk. The actual smoke uses a synthetic
+focused GPUI key event after the first native window frame, verifies
+edit/undo/split through shared core, and exits the disposable demo.
+No OS IME, graphical accessibility, full file picker, syntax rendering,
+hardware GPU, HiDPI or cross-platform acceptance is claimed yet.
