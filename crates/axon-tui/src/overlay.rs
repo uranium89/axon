@@ -538,7 +538,7 @@ impl OverlayController {
         };
         let width = session.viewport.width;
         let height = session.viewport.height;
-        let ro = session.viewport.readonly;
+        let ro = session.requested_readonly;
         match DocumentSession::open_from_fs(
             fs,
             &path_str,

@@ -343,13 +343,29 @@ fn run_viewer_impl(
         TerminalGuard::enter(CrosstermSession::new(io::stdout())).map_err(|(err, _session)| err)?;
     let theme = Theme::default();
 
-    let root = Path::new(&session.saved.path)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| Path::new(".").to_path_buf());
+    let root = if session.workspace_start {
+        Path::new(&session.saved.path).to_path_buf()
+    } else {
+        Path::new(&session.saved.path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| Path::new(".").to_path_buf())
+    };
     let mut overlays = OverlayController::new(root);
     overlays.shortcuts = ShortcutConfig::from_env();
+    if session.workspace_start {
+        session.status_message = Some(format!(
+            "Workspace: choose a file ({}) or quit; no document open",
+            overlays.shortcuts.label_for(BoundCommand::OpenFilePicker)
+        ));
+        overlays.open_file_picker();
+    } else if session.saved.base == axon_core::BaseVersion::NewFile {
+        session.status_message = Some(format!(
+            "New unsaved document; {} creates the file",
+            overlays.shortcuts.label_for(BoundCommand::Save)
+        ));
+    }
     #[cfg(target_os = "linux")]
     if recovery.is_some() {
         overlays.allow_file_switch = false;
@@ -858,7 +874,10 @@ fn run_loop(
                 }
                 continue;
             }
-            if !overlays.is_active() && session.ui_mode == UiMode::Normal {
+            if !session.workspace_start
+                && !overlays.is_active()
+                && session.ui_mode == UiMode::Normal
+            {
                 if let Event::Key(key) = &ev {
                     if key.kind == KeyEventKind::Press {
                         match key.code {

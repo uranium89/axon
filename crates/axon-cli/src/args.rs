@@ -14,6 +14,9 @@ pub enum CliAction {
         path: String,
         readonly: bool,
     },
+    New {
+        path: String,
+    },
     OpenWithOfflineAgent {
         path: String,
         readonly: bool,
@@ -46,6 +49,7 @@ pub enum CliError {
     MissingAgentConfig,
     MissingRecoveryDirectory,
     RecoveryConflict,
+    NewModeConflict,
     /// More than one positional path argument was provided.
     UnexpectedArg(String),
     /// An unrecognized option flag was provided.
@@ -63,6 +67,9 @@ impl fmt::Display for CliError {
             Self::RecoveryConflict => {
                 f.write_str("recovery mode cannot be combined with readonly or offline agent mode")
             }
+            Self::NewModeConflict => f.write_str(
+                "--new cannot be combined with readonly, recovery, or offline agent mode",
+            ),
             Self::UnexpectedArg(arg) => write!(f, "unexpected positional argument: {arg}"),
             Self::UnknownFlag(flag) => write!(f, "unknown option: {flag}"),
             Self::InvalidUtf8Arg => f.write_str("argument is not valid UTF-8"),
@@ -83,7 +90,8 @@ Shortcuts:
   q                   Quit (read-only mode only)
 
 Arguments:
-  <PATH>              UTF-8 document path to open
+  <PATH>              UTF-8 document or workspace directory
+  --new <PATH>        Open an empty unsaved document; create on save only
 
 Options:
   -r, --readonly      Open document in read-only mode
@@ -104,6 +112,7 @@ where
     S: Into<OsString>,
 {
     let mut readonly = false;
+    let mut new_file = false;
     let mut path: Option<String> = None;
     let mut config: Option<String> = None;
     let mut recovery: Option<String> = None;
@@ -158,6 +167,13 @@ where
                 }
                 "-h" | "--help" => return Ok(CliAction::Help),
                 "-V" | "--version" => return Ok(CliAction::Version),
+                "--new" => {
+                    if new_file {
+                        return Err(CliError::UnexpectedArg(text.into()));
+                    }
+                    new_file = true;
+                    continue;
+                }
                 "-r" | "--readonly" => {
                     readonly = true;
                     continue;
@@ -199,6 +215,14 @@ where
         path = Some(text.to_string());
     }
 
+    if new_file {
+        if readonly || recovery.is_some() || config.is_some() {
+            return Err(CliError::NewModeConflict);
+        }
+        return Ok(CliAction::New {
+            path: path.ok_or(CliError::MissingPath)?,
+        });
+    }
     if let Some(directory) = recovery {
         if readonly || config.is_some() {
             return Err(CliError::RecoveryConflict);
@@ -226,6 +250,36 @@ fn os_to_utf8(os: &OsStr) -> Result<&str, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_new_document_has_no_implicit_creation_or_combined_modes() {
+        assert_eq!(
+            parse_args(["--new", "notes.txt"]),
+            Ok(CliAction::New {
+                path: "notes.txt".into()
+            })
+        );
+        assert_eq!(parse_args(["--new"]), Err(CliError::MissingPath));
+        assert_eq!(
+            parse_args(["--new", "-r", "notes.txt"]),
+            Err(CliError::NewModeConflict)
+        );
+        assert_eq!(
+            parse_args(["--new", "--recovery-dir", "state", "notes.txt"]),
+            Err(CliError::NewModeConflict)
+        );
+        assert_eq!(
+            parse_args(["--new", "--offline-agent-config", "profile", "notes.txt"]),
+            Err(CliError::NewModeConflict)
+        );
+        assert_eq!(
+            parse_args(["."]),
+            Ok(CliAction::Open {
+                path: ".".into(),
+                readonly: false
+            })
+        );
+    }
 
     #[test]
     fn copy_and_list_are_exact_separate_commands() {

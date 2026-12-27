@@ -221,3 +221,14 @@ preview. A checkpoint is not a save; edits after the last verified revision
 can be lost in a crash. An externally deleted or renamed source is not silently opened at another
 path; use the separately reviewed recovery-copy workflow. F5 then F4 keeps
 a verified dirty checkpoint and quits without saving or clearing; Esc cancels. See [journal documentation](recovery-journal.md).
+
+### Workspace entry and new document (#108)
+
+Opening a directory immediately opens its bounded file picker. Escape
+returns to a clean read-only placeholder, not an implicit file; the usual
+picker shortcut reopens it, and quit does not ask to discard empty state.
+Selecting a file respects the original requested read-only mode. An
+explicit `--new PATH` opens a dirty empty named buffer; no physical file
+exists before Save. The normal dirty-quit prompt handles discard, and a
+concurrent file creation is refused rather than overwritten. No fallback
+to overwrite if atomic new-file publication is unsupported.

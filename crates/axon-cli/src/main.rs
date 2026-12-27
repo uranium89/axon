@@ -31,6 +31,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliAction::Open { path, readonly } => open_and_run(&path, readonly, None),
+        CliAction::New { path } => open_new(&path),
         CliAction::OpenWithRecovery { path, directory } => open_recovery(&path, &directory),
         CliAction::RecoveryList { directory } => recovery_list(&directory),
         CliAction::RecoveryCopy {
@@ -65,15 +66,42 @@ fn open_and_run(path: &str, requested_readonly: bool, offline_config: Option<&st
         None => None,
     };
     let mut fs = NativeFileSystem::new();
-    let mut session = match DocumentSession::open_from_fs(
-        &fs,
-        path,
-        None,
-        HistoryLimits::default(),
-        80,
-        24,
-        requested_readonly,
-    ) {
+    let is_dir = std::fs::metadata(path).is_ok_and(|m| m.is_dir());
+    let opened = if is_dir {
+        if offline_config.is_some() {
+            eprintln!("axon: choose a document path for offline agent mode");
+            return ExitCode::FAILURE;
+        }
+        match std::fs::canonicalize(path) {
+            Ok(root) => match root.to_str() {
+                Some(text) => {
+                    DocumentSession::open_workspace(text.into(), 80, 24, requested_readonly)
+                }
+                None => {
+                    eprintln!("axon: workspace path is not UTF-8");
+                    return ExitCode::FAILURE;
+                }
+            },
+            Err(error) => {
+                eprintln!(
+                    "axon: cannot resolve workspace: {}",
+                    sanitize_control_chars(&error.to_string())
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        DocumentSession::open_from_fs(
+            &fs,
+            path,
+            None,
+            HistoryLimits::default(),
+            80,
+            24,
+            requested_readonly,
+        )
+    };
+    let mut session = match opened {
         Ok(session) => session,
         Err(err) => {
             let safe_path = sanitize_control_chars(path);
@@ -99,6 +127,46 @@ fn open_and_run(path: &str, requested_readonly: bool, offline_config: Option<&st
     }
 
     ExitCode::SUCCESS
+}
+
+/// Explicit new file: no implicit creation when an ordinary open is missing.
+fn open_new(path: &str) -> ExitCode {
+    let result = (|| -> Result<(), String> {
+        use std::path::Path;
+        let target = Path::new(path);
+        let name = target
+            .file_name()
+            .ok_or("new document requires a filename")?;
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent = std::fs::canonicalize(parent).map_err(|_| "new document parent must exist")?;
+        if !parent.is_dir() {
+            return Err("new document parent must be a directory".into());
+        }
+        let absolute = parent.join(name);
+        match std::fs::symlink_metadata(&absolute) {
+            Ok(_) => return Err("new document target already exists; use ordinary open".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        let path = absolute
+            .to_str()
+            .ok_or("new document path is not UTF-8")?
+            .to_owned();
+        let mut session = DocumentSession::new_unsaved(path, HistoryLimits::default(), 80, 24)
+            .map_err(|e| format_open_error(&e))?;
+        let mut fs = NativeFileSystem::new();
+        run_viewer(&mut session, &mut fs).map_err(|e| e.to_string())
+    })();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("axon: new document: {}", sanitize_control_chars(&e));
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

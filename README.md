@@ -58,3 +58,12 @@ single-document local recovery journal, with background checkpoints and a
 separate confirmation before reopening recovered edits. The source is not
 automatically saved. Changed-on-disk conflicts retain both versions. See
 [recovery limitations and workflow](docs/recovery-journal.md).
+
+### Workspace and empty document
+
+`axon .` opens the bounded workspace picker at that directory. A clean
+non-editable placeholder has no save target until a file is selected. Use
+`axon --new /existing/parent/new.txt` to open an empty unsaved document;
+Ctrl+S creates the file with atomic no-clobber publication. Existing files,
+symlinks and missing parent directories are refused. Ordinary missing paths
+still produce an error; no implicit file creation.
