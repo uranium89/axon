@@ -119,8 +119,9 @@ int main(int argc, char **argv) {
         for (;;) pause();
     }
 
+    bool session_mode = strncmp(argv[1], "session-", 8) == 0;
     bool factory_mode = strcmp(argv[1], "factory-normal") == 0 ||
-                        strcmp(argv[1], "factory-hang") == 0;
+                        strcmp(argv[1], "factory-hang") == 0 || session_mode;
     if (factory_mode) {
         require(prctl(PR_GET_SECCOMP, 0, 0, 0, 0) == 2, "seccomp active");
         absent("/workspace/input", "no workspace bind");
@@ -132,6 +133,54 @@ int main(int argc, char **argv) {
         close(scratch);
         require(unlink("/tmp/factory-scratch") == 0, "scratch cleanup");
         network(argv[5]);
+    }
+    if (session_mode) {
+        char line[8192];
+        require(fgets(line, sizeof(line), stdin) != NULL
+                && strstr(line, "\"method\":\"initialize\"") != NULL,
+                "review worker initialize");
+        puts("{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{},\"authMethods\":[]}}");
+        fflush(stdout);
+        require(fgets(line, sizeof(line), stdin) != NULL
+                && strstr(line, "\"method\":\"session/new\"") != NULL,
+                "review worker new session");
+        if (strcmp(argv[1], "session-auth") == 0) {
+            puts("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"synthetic auth required\"}}");
+            fflush(stdout);
+            require(fgets(line, sizeof(line), stdin) == NULL && feof(stdin),
+                    "auth required never sends credential or prompt");
+            return 0;
+        }
+        puts("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"sessionId\":\"synthetic\"}}");
+        fflush(stdout);
+        if (strcmp(argv[1], "session-refuse") == 0 || strcmp(argv[1], "session-stale") == 0 ||
+            strcmp(argv[1], "session-digest") == 0) {
+            require(fgets(line, sizeof(line), stdin) == NULL && feof(stdin),
+                    "refused review must send no prompt");
+            return 0;
+        }
+        require(fgets(line, sizeof(line), stdin) != NULL, "approved prompt required");
+        static const char expected[] = "{\"id\":2,\"jsonrpc\":\"2.0\",\"method\":\"session/prompt\",\"params\":{\"prompt\":[{\"text\":\"{\\\"instruction\\\":\\\"Explain selected\\\",\\\"selectedContext\\\":[{\\\"endByte\\\":24,\\\"path\\\":\\\"fixture.txt\\\",\\\"revision\\\":0,\\\"sha256\\\":\\\"303dc943d35861fe8b4effaf7265e283ed5065eac535e40f10a258c86d37f13a\\\",\\\"startByte\\\":15,\\\"text\\\":\\\"界\\\\r\\\\n🦀\\\"}]}\",\"type\":\"text\"}],\"sessionId\":\"synthetic\"}}\n";
+        require(strcmp(line, expected) == 0, "exact selected-only serialized prompt");
+        if (strcmp(argv[1], "session-cancel") == 0) {
+            pid_t child = fork();
+            require(child >= 0, "spawn reviewed prompt descendant");
+            if (child == 0) for (;;) pause();
+            puts("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"synthetic\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"partial\"}}}}");
+            fflush(stdout);
+            for (;;) pause();
+        }
+        require(strcmp(argv[1], "session-normal") == 0, "known session case");
+        puts("{\"jsonrpc\":\"2.0\",\"id\":\"peer-permission\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"synthetic\",\"toolCall\":{\"toolCallId\":\"a\",\"title\":\"write\"},\"options\":[{\"optionId\":\"any\",\"name\":\"Allow always\",\"kind\":\"allow_always\"}]}}");
+        fflush(stdout);
+        require(fgets(line, sizeof(line), stdin) != NULL &&
+                strcmp(line, "{\"id\":\"peer-permission\",\"jsonrpc\":\"2.0\",\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}\n") == 0,
+                "permission always denied");
+        puts("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"synthetic\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"chunk\\u001b界\"}}}}");
+        puts("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"stopReason\":\"end_turn\"}}");
+        fflush(stdout);
+        require(fgets(line, sizeof(line), stdin) == NULL && feof(stdin), "reviewed turn closes stdin");
+        return 0;
     }
     if (strcmp(argv[1], "supervisor-hang") == 0 || strcmp(argv[1], "factory-hang") == 0) {
         char line[4096];
