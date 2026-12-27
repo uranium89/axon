@@ -106,12 +106,13 @@ DOC_PREFIXES = ("docs/",)
 
 @dataclass(frozen=True)
 class Selection:
-    mode: str  # "full" | "scoped" | "docs-only"
+    mode: str  # "full" | "scoped" | "docs-only" | "desktop-only"
     tier: str  # "full" | "os-specific" | "portable" | "docs-only"
     reason: str
     run_fmt: bool
     run_native: bool
     run_wasm: bool
+    run_desktop: bool
     check_wasm_core: bool
     include_macos: bool
     native_packages: list[str]
@@ -127,6 +128,7 @@ class Selection:
             "run_fmt": "true" if self.run_fmt else "false",
             "run_native": "true" if self.run_native else "false",
             "run_wasm": "true" if self.run_wasm else "false",
+            "run_desktop": "true" if self.run_desktop else "false",
             "check_wasm_core": "true" if self.check_wasm_core else "false",
             "include_macos": "true" if self.include_macos else "false",
             "native_packages_args": " ".join(
@@ -287,6 +289,7 @@ def _full_selection(
         run_fmt=True,
         run_native=True,
         run_wasm=True,
+        run_desktop=True,
         check_wasm_core=True,
         include_macos=include_macos,
         native_packages=[],
@@ -343,6 +346,7 @@ def select_ci(
 
     direct_crates: set[str] = set()
     docs_seen = False
+    desktop_seen = False
 
     for path in changed_paths:
         if path in FULL_TRIGGER_EXACT or path.startswith(FULL_TRIGGER_PREFIXES):
@@ -353,6 +357,11 @@ def select_ci(
             )
         if _is_doc_path(path):
             docs_seen = True
+            continue
+        # Desktop is deliberately a separate Cargo workspace and lock.
+        # Its dedicated job is required, not a root workspace build.
+        if path.startswith("desktop/"):
+            desktop_seen = True
             continue
 
         matched_crate: str | None = None
@@ -381,14 +390,15 @@ def select_ci(
         direct_crates.add(matched_crate)
 
     if not direct_crates:
-        if docs_seen:
+        if docs_seen or desktop_seen:
             return Selection(
-                mode="docs-only",
-                tier="docs-only",
-                reason="documentation-only changes",
+                mode="desktop-only" if desktop_seen else "docs-only",
+                tier="desktop-only" if desktop_seen else "docs-only",
+                reason="separate desktop workspace changed" if desktop_seen else "documentation-only changes",
                 run_fmt=False,
                 run_native=False,
                 run_wasm=False,
+                run_desktop=desktop_seen,
                 check_wasm_core=False,
                 include_macos=False,
                 native_packages=[],
@@ -446,6 +456,7 @@ def select_ci(
         run_fmt=True,
         run_native=True,
         run_wasm=run_wasm,
+        run_desktop=desktop_seen or bool({"axon-core", "axon-buffer", "axon-platform"} & affected),
         check_wasm_core=check_wasm_core,
         include_macos=include_macos if needs_all_os else False,
         native_packages=affected_sorted,
@@ -462,6 +473,8 @@ def evaluate_summary(
     native_result: str,
     run_wasm: bool,
     wasm_result: str,
+    run_desktop: bool = False,
+    desktop_result: str = "skipped",
 ) -> tuple[bool, str]:
     """Validate the aggregate `ci-summary` gate without masking failures."""
     if changes_result != "success":
@@ -470,6 +483,10 @@ def evaluate_summary(
         return False, f"required native job did not succeed (result={native_result})"
     if run_wasm and wasm_result != "success":
         return False, f"required wasm job did not succeed (result={wasm_result})"
+    if run_desktop and desktop_result != "success":
+        return False, f"required desktop job did not succeed (result={desktop_result})"
+    if not run_desktop and desktop_result not in ("skipped", "success"):
+        return False, f"unselected desktop job failed (result={desktop_result})"
     if not run_native and native_result not in ("skipped", "success"):
         return False, f"unselected native job failed (result={native_result})"
     if not run_wasm and wasm_result not in ("skipped", "success"):

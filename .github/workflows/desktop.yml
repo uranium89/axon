@@ -1,0 +1,56 @@
+name: GPUI native desktop
+on:
+  workflow_call:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux-desktop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Resolve and audit locked native Linux dependencies before compiling
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          rustc --version
+          cargo metadata --manifest-path desktop/Cargo.toml --locked --filter-platform x86_64-unknown-linux-gnu --format-version 1 >/dev/null
+          CARGO_NET_OFFLINE=true python3 -B desktop/audit_dependencies.py
+          cargo fmt --manifest-path desktop/Cargo.toml -- --check
+      - name: Approved official Ubuntu GPUI and software-renderer prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          packages=(build-essential pkg-config libfontconfig-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1 xvfb xauth mesa-vulkan-drivers libgl1-mesa-dri)
+          sudo apt-get update
+          apt-cache policy "${packages[@]}"
+          sudo apt-get install --yes --no-install-recommends "${packages[@]}"
+          dpkg-query -W "${packages[@]}"
+          pkg-config --modversion fontconfig wayland-client xkbcommon xcb xkbcommon-x11
+      - name: Build standalone native GPUI app
+        run: CARGO_NET_OFFLINE=true cargo build --manifest-path desktop/Cargo.toml --locked --offline
+      - name: Actual native software-rendered Xvfb window and synthetic keyboard events
+        shell: bash
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
+          unset WAYLAND_DISPLAY
+          export LIBGL_ALWAYS_SOFTWARE=1
+          export WGPU_BACKEND=vulkan
+          ICD="$(find /usr/share/vulkan/icd.d -maxdepth 1 -type f -name '*lvp*.json' -print -quit)"
+          test -n "$ICD"
+          export VK_ICD_FILENAMES="$ICD"
+          echo "Configured software Vulkan ICD: $(basename "$ICD")"
+          sha256sum desktop/target/debug/axon-gpui
+          OUT="$RUNNER_TEMP/axon-desktop-smoke.log"
+          xvfb-run -a -s '-screen 0 1280x800x24' timeout 60s desktop/target/debug/axon-gpui --smoke | tee "$OUT"
+          grep 'PASS: GPUI native frame and focused synthetic keyboard edit/undo/split' "$OUT" >> "$GITHUB_STEP_SUMMARY"

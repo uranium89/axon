@@ -38,6 +38,7 @@ jobs:
       run_fmt: ${{ steps.select.outputs.run_fmt }}
       run_native: ${{ steps.select.outputs.run_native }}
       run_wasm: ${{ steps.select.outputs.run_wasm }}
+      run_desktop: ${{ steps.select.outputs.run_desktop }}
       check_wasm_core: ${{ steps.select.outputs.check_wasm_core }}
       include_macos: ${{ steps.select.outputs.include_macos }}
       native_packages_args: ${{ steps.select.outputs.native_packages_args }}
@@ -232,9 +233,14 @@ jobs:
           cargo build -p axon-server --locked --bin axon-local-preview
           python3 scripts/owner_preview_pty.py target/debug/axon-local-preview target/wasm32-unknown-unknown/release/axon_web.wasm
 
+  desktop:
+    needs: changes
+    if: needs.changes.outputs.run_desktop == 'true'
+    uses: ./.github/workflows/desktop.yml
+
   ci-summary:
     if: always()
-    needs: [changes, native, wasm]
+    needs: [changes, native, wasm, desktop]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -247,6 +253,8 @@ jobs:
           RUN_WASM: ${{ needs.changes.outputs.run_wasm }}
           CHECK_WASM_CORE: ${{ needs.changes.outputs.check_wasm_core }}
           WASM_RESULT: ${{ needs.wasm.result }}
+          RUN_DESKTOP: ${{ needs.changes.outputs.run_desktop }}
+          DESKTOP_RESULT: ${{ needs.desktop.result }}
           MODE: ${{ needs.changes.outputs.mode }}
           TIER: ${{ needs.changes.outputs.tier }}
           INCLUDE_MACOS: ${{ needs.changes.outputs.include_macos }}
@@ -267,6 +275,8 @@ jobs:
                   or os.environ.get("CHECK_WASM_CORE") == "true"
               ),
               wasm_result=os.environ.get("WASM_RESULT", ""),
+              run_desktop=os.environ.get("RUN_DESKTOP") == "true",
+              desktop_result=os.environ.get("DESKTOP_RESULT", ""),
           )
           print(msg)
           raise SystemExit(0 if ok else 1)
