@@ -363,7 +363,7 @@ const FACTORY_VERSION: &str = "offline-v1";
 const SCRATCH: &str = "rw,nosuid,nodev,noexec,size=32m,mode=1777";
 const INSPECT_LIMIT: usize = 64 << 10;
 const INSPECT_FORMAT: &str = r#"{"id":{{json .Id}},"image":{{json .Image}},"name":{{json .Name}},"path":{{json .Path}},"args":{{json .Args}},"config":{{json .Config}},"host":{{json .HostConfig}},"mounts":{{json .Mounts}},"state":{{json .State}}}"#;
-const IMAGE_FORMAT: &str = r#"{"id":{{json .Id}},"os":{{json .Os}},"volumes":{{json .Config.Volumes}},"env":{{json .Config.Env}},"ports":{{json .Config.ExposedPorts}}}"#;
+const IMAGE_FORMAT: &str = r#"{"id":{{json .Id}},"os":{{json .Os}},"config":{{json .Config}}}"#;
 
 fn host_command(docker: &Path, config: &Path) -> Command {
     let mut command = Command::new(docker);
@@ -382,14 +382,33 @@ fn host_command(docker: &Path, config: &Path) -> Command {
 pub enum FactoryError {
     InvalidConfig,
     UnsupportedDaemon,
+    ImageInspect,
     ImageRejected,
-    PolicyRejected,
+    PolicyRejected(PolicyMismatch),
     Supervision(Failure),
     /// Nonsecret ownership label for explicit trusted-host recovery. Never
     /// retry an ambiguously created object or remove one lacking exact label.
     CleanupUnverified {
         lease: String,
     },
+}
+
+/// Redacted reason class; never includes an environment value or raw daemon reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyMismatch {
+    Inspect,
+    Create,
+    Lease,
+    Identity,
+    Process,
+    Environment,
+    Lifecycle,
+    Namespace,
+    Resources,
+    Security,
+    Mounts,
+    Logging,
+    ExtraHost,
 }
 
 /// Trusted local configuration only; never construct from ACP messages.
@@ -461,9 +480,10 @@ fn permitted_image_env(value: &Value) -> bool {
 fn image_policy(value: &Value, image: &str) -> bool {
     value["id"] == image
         && value["os"] == "linux"
-        && empty(&value["volumes"])
-        && empty(&value["ports"])
-        && permitted_image_env(&value["env"])
+        && value["config"].is_object()
+        && empty(&value["config"]["Volumes"])
+        && empty(&value["config"]["ExposedPorts"])
+        && permitted_image_env(&value["config"]["Env"])
 }
 
 fn owned_id(value: &Value, name: &str, label: &str) -> Option<String> {
@@ -487,7 +507,7 @@ fn created_policy(
     label: &str,
     entry: &str,
     args: &[String],
-) -> bool {
+) -> Result<(), PolicyMismatch> {
     let c = &value["config"];
     let h = &value["host"];
     let s = &value["state"];
@@ -521,52 +541,71 @@ fn created_policy(
             .iter()
             .all(|path| v.iter().any(|item| item.as_str() == Some(*path)))
     });
-    masked
-        && readonly
-        && owned_id(value, name, label).as_deref() == Some(id)
-        && value["image"] == image
-        && value["path"] == entry
-        && value["args"] == args_value
-        && c["Entrypoint"] == serde_json::json!([entry])
-        && c["Cmd"] == args_value
-        && c["User"] == "65532:65532"
-        && c["WorkingDir"] == "/tmp"
-        && c["OpenStdin"] == true
-        && c["Tty"] == false
-        && exact_strings(&c["Env"], &env)
-        && empty(&c["Volumes"])
-        && empty(&c["ExposedPorts"])
-        && (c["Healthcheck"].is_null() || c["Healthcheck"]["Test"] == serde_json::json!(["NONE"]))
-        && s["Status"] == "created"
-        && s["Running"] == false
-        && s["Pid"] == 0
-        && h["Runtime"] == "runc"
-        && h["NetworkMode"] == "none"
-        && h["IpcMode"] == "private"
-        && h["CgroupnsMode"] == "private"
-        && matches!(h["PidMode"].as_str(), Some("" | "private"))
-        && matches!(h["UTSMode"].as_str(), Some("" | "private"))
-        && h["UsernsMode"] == ""
-        && h["ReadonlyRootfs"] == true
-        && h["Privileged"] == false
-        && h["Memory"] == 268435456
-        && h["MemorySwap"] == 268435456
-        && h["PidsLimit"] == 64
-        && h["NanoCpus"] == 500000000
-        && h["ShmSize"] == 4194304
-        && limits
-        && security
-        && h["CapDrop"]
+    if owned_id(value, name, label).as_deref() != Some(id) || value["image"] != image {
+        return Err(PolicyMismatch::Identity);
+    }
+    if value["path"] != entry
+        || value["args"] != args_value
+        || c["Entrypoint"] != serde_json::json!([entry])
+        || c["Cmd"] != args_value
+        || c["User"] != "65532:65532"
+        || c["WorkingDir"] != "/tmp"
+        || c["OpenStdin"] != true
+        || c["Tty"] != false
+    {
+        return Err(PolicyMismatch::Process);
+    }
+    if !exact_strings(&c["Env"], &env) || !empty(&c["Volumes"]) || !empty(&c["ExposedPorts"]) {
+        return Err(PolicyMismatch::Environment);
+    }
+    if !(c["Healthcheck"].is_null() || c["Healthcheck"]["Test"] == serde_json::json!(["NONE"]))
+        || s["Status"] != "created"
+        || s["Running"] != false
+        || s["Pid"] != 0
+        || h["RestartPolicy"]["Name"] != "no"
+        || h["AutoRemove"] != false
+        || !(h["Init"].is_null() || h["Init"] == false)
+    {
+        return Err(PolicyMismatch::Lifecycle);
+    }
+    if h["Runtime"] != "runc"
+        || h["NetworkMode"] != "none"
+        || h["IpcMode"] != "private"
+        || h["CgroupnsMode"] != "private"
+        || !matches!(h["PidMode"].as_str(), Some("" | "private"))
+        || !matches!(h["UTSMode"].as_str(), Some("" | "private"))
+        || h["UsernsMode"] != ""
+    {
+        return Err(PolicyMismatch::Namespace);
+    }
+    if h["Memory"] != 268435456
+        || h["MemorySwap"] != 268435456
+        || h["PidsLimit"] != 64
+        || h["NanoCpus"] != 500000000
+        || h["ShmSize"] != 4194304
+        || !limits
+    {
+        return Err(PolicyMismatch::Resources);
+    }
+    if !masked
+        || !readonly
+        || h["ReadonlyRootfs"] != true
+        || h["Privileged"] != false
+        || !security
+        || !h["CapDrop"]
             .as_array()
             .is_some_and(|v| v.len() == 1 && matches!(v[0].as_str(), Some("ALL" | "CAP_ALL")))
-        && h["Tmpfs"] == serde_json::json!({"/tmp":SCRATCH})
-        && mounts
-        && h["LogConfig"]["Type"] == "none"
-        && empty(&h["LogConfig"]["Config"])
-        && h["RestartPolicy"]["Name"] == "no"
-        && h["PublishAllPorts"] == false
-        && h["AutoRemove"] == false
-        && [
+    {
+        return Err(PolicyMismatch::Security);
+    }
+    if h["Tmpfs"] != serde_json::json!({"/tmp":SCRATCH}) || !mounts {
+        return Err(PolicyMismatch::Mounts);
+    }
+    if h["LogConfig"]["Type"] != "none" || !empty(&h["LogConfig"]["Config"]) {
+        return Err(PolicyMismatch::Logging);
+    }
+    if h["PublishAllPorts"] != false
+        || ![
             "CapAdd",
             "Binds",
             "Devices",
@@ -585,7 +624,10 @@ fn created_policy(
         ]
         .iter()
         .all(|k| empty(&h[*k]))
-        && (h["Init"].is_null() || h["Init"] == false)
+    {
+        return Err(PolicyMismatch::ExtraHost);
+    }
+    Ok(())
 }
 
 impl OfflineFactory {
@@ -658,9 +700,9 @@ impl OfflineFactory {
         let mut cmd = self.command();
         cmd.args(["image", "inspect", "--format", IMAGE_FORMAT, &self.image]);
         let image: Value = serde_json::from_str(
-            &bounded_control_limit(cmd, INSPECT_LIMIT).map_err(|_| FactoryError::ImageRejected)?,
+            &bounded_control_limit(cmd, INSPECT_LIMIT).map_err(|_| FactoryError::ImageInspect)?,
         )
-        .map_err(|_| FactoryError::ImageRejected)?;
+        .map_err(|_| FactoryError::ImageInspect)?;
         if !image_policy(&image, &self.image) {
             return Err(FactoryError::ImageRejected);
         }
@@ -785,26 +827,29 @@ impl OfflineFactory {
                     .and_then(|v| owned_id(&v, &name, &label))
                 {
                     if self.cleanup(&id, &name, &label) {
-                        return Err(FactoryError::PolicyRejected);
+                        return Err(FactoryError::PolicyRejected(PolicyMismatch::Create));
                     }
                 }
                 return Err(uncertain());
             }
         };
-        let accepted = self.inspect(&id).is_ok_and(|v| {
-            created_policy(
-                &v,
-                &id,
-                &self.image,
-                &name,
-                &label,
-                &self.entrypoint,
-                &self.arguments,
-            )
-        });
-        if !accepted {
+        let accepted = self
+            .inspect(&id)
+            .map_err(|_| PolicyMismatch::Inspect)
+            .and_then(|v| {
+                created_policy(
+                    &v,
+                    &id,
+                    &self.image,
+                    &name,
+                    &label,
+                    &self.entrypoint,
+                    &self.arguments,
+                )
+            });
+        if let Err(reason) = accepted {
             return Err(if self.cleanup(&id, &name, &label) {
-                FactoryError::PolicyRejected
+                FactoryError::PolicyRejected(reason)
             } else {
                 uncertain()
             });
@@ -813,7 +858,7 @@ impl OfflineFactory {
             Ok(lease) => lease,
             Err(_) => {
                 return Err(if self.cleanup(&id, &name, &label) {
-                    FactoryError::PolicyRejected
+                    FactoryError::PolicyRejected(PolicyMismatch::Lease)
                 } else {
                     uncertain()
                 })
@@ -891,7 +936,8 @@ mod tests {
                 "PortBindings":null,"Mounts":null,"VolumesFrom":null,"Init":null,"MaskedPaths":["/proc/kcore","/proc/keys","/sys/firmware"],"ReadonlyPaths":["/proc/sys","/proc/sysrq-trigger"]},
             "mounts":[],"state":{"Status":"created","Running":false,"Pid":0}
         });
-        let check = |v: &Value| created_policy(v, &id, &image, &name, &label, "/probe", &args);
+        let check =
+            |v: &Value| created_policy(v, &id, &image, &name, &label, "/probe", &args).is_ok();
         assert!(check(&good));
         for (section, key, untrusted) in [
             ("host", "NetworkMode", serde_json::json!("host")),
@@ -930,14 +976,13 @@ mod tests {
         let mut bad = good.clone();
         bad["config"]["Labels"]["org.axon.lease"] = serde_json::json!("wrong");
         assert!(owned_id(&bad, &name, &label).is_none() && !check(&bad));
-        let image_config =
-            serde_json::json!({"id":image,"os":"linux","env":null,"volumes":null,"ports":null});
+        let image_config = serde_json::json!({"id":image,"os":"linux","config":{}});
         assert!(image_policy(&image_config, &image));
         let mut bad = image_config.clone();
-        bad["env"] = serde_json::json!(["AXON_FORBIDDEN=synthetic"]);
+        bad["config"]["Env"] = serde_json::json!(["AXON_FORBIDDEN=synthetic"]);
         assert!(!image_policy(&bad, &image));
         let mut bad = image_config.clone();
-        bad["volumes"] = serde_json::json!({"/data":{}});
+        bad["config"]["Volumes"] = serde_json::json!({"/data":{}});
         assert!(!image_policy(&bad, &image));
     }
 
