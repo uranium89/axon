@@ -112,6 +112,16 @@ def exercise_agent(binary, directory, docker, image, namespaces, port,
             require(factory_ids()==baseline and source.read_bytes()==original and
                     rejected.read_bytes()==before_profile,"no worker or file change on schema refusal")
             print("PASS: unsupported profile rejected before editor or worker; source/profile unchanged",flush=True)
+            fifo = root / "fifo-profile"
+            os.mkfifo(fifo,0o600)
+            probe = subprocess.run([str(binary),"--offline-agent-config",str(fifo),str(source)],
+                                   stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                                   env=env,timeout=5)
+            require(probe.returncode!=0 and b"explicit offline profile refused: Invalid" in probe.stderr,
+                    "FIFO profile refusal before editor")
+            require(factory_ids()==baseline and source.read_bytes()==original,
+                    "no worker or source change after FIFO refusal")
+            print("PASS: FIFO profile refused promptly before editor or worker",flush=True)
         master, slave=pty.openpty()
         proc=None
         try:
