@@ -97,6 +97,7 @@ pub struct Selection<'a> {
 
 /// Immutable preview entry. Only bytes in the selected range are copied.
 /// The path is a display/routing label, not a host filesystem authorization.
+#[derive(PartialEq, Eq)]
 pub struct Entry {
     id: DocumentId,
     revision: Revision,
@@ -165,6 +166,28 @@ impl Entry {
     }
 }
 
+/// Capture only explicitly selected bytes, never whole documents. Caller
+/// must serialize capture with the authoritative editor revision.
+pub fn capture_entries(selections: &[Selection<'_>]) -> Result<Vec<Entry>, ContextError> {
+    if selections.len() > MAX_SELECTIONS {
+        return Err(ContextError::Limit);
+    }
+    let mut total = 0;
+    let mut entries: Vec<Entry> = Vec::with_capacity(selections.len());
+    for selection in selections {
+        if entries.iter().any(|entry| {
+            entry.id == selection.document.id()
+                || entry.path.eq_ignore_ascii_case(selection.logical_path)
+        }) {
+            return Err(ContextError::DuplicateSelection);
+        }
+        let entry = Entry::capture(selection, MAX_CONTEXT_BYTES - total)?;
+        total += entry.content.len();
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
 /// Present the exact target, prompt and entries to the user locally.
 /// Neither this plan nor the grant or bundle is serializable or clonable.
 pub struct ReviewPlan {
@@ -183,24 +206,33 @@ impl ReviewPlan {
         if prompt.is_empty() || prompt.len() > MAX_PROMPT {
             return Err(ContextError::InvalidPrompt);
         }
-        if selections.len() > MAX_SELECTIONS {
+        Self::prepare_entries(target, prompt, capture_entries(selections)?)
+    }
+
+    /// The trusted frontend captured entries from one stable editor snapshot.
+    /// Entries have no public raw constructor and contain only selected bytes.
+    pub fn prepare_entries(
+        target: Target,
+        prompt: &str,
+        entries: Vec<Entry>,
+    ) -> Result<Self, ContextError> {
+        if prompt.is_empty() || prompt.len() > MAX_PROMPT {
+            return Err(ContextError::InvalidPrompt);
+        }
+        if entries.len() > MAX_SELECTIONS {
             return Err(ContextError::Limit);
         }
         let mut total = 0;
-        let mut entries: Vec<Entry> = Vec::with_capacity(selections.len());
-        for selection in selections {
-            if !valid_path(selection.logical_path) {
-                return Err(ContextError::InvalidPath);
-            }
-            if entries.iter().any(|entry| {
-                entry.id == selection.document.id()
-                    || entry.path.eq_ignore_ascii_case(selection.logical_path)
+        for (index, entry) in entries.iter().enumerate() {
+            if entries[..index].iter().any(|previous| {
+                previous.id == entry.id || previous.path.eq_ignore_ascii_case(&entry.path)
             }) {
                 return Err(ContextError::DuplicateSelection);
             }
-            let entry = Entry::capture(selection, MAX_CONTEXT_BYTES - total)?;
+            if entry.content.len() > MAX_CONTEXT_BYTES - total {
+                return Err(ContextError::Limit);
+            }
             total += entry.content.len();
-            entries.push(entry);
         }
         let digest = review_digest(&target, prompt, &entries);
         Ok(Self {
@@ -286,6 +318,28 @@ impl Grant {
             if ContentHash::compute(text.as_bytes()) != entry.hash || text != entry.content {
                 return Err(ContextError::StaleSelection);
             }
+        }
+        Ok(ContextBundle {
+            target: self.plan.target,
+            prompt: self.plan.prompt,
+            entries: self.plan.entries,
+            review_digest: self.plan.digest,
+        })
+    }
+
+    /// Revalidate fresh captured selected-only entries at the explicit user
+    /// action. The frontend must freeze edits until dispatch acknowledges.
+    pub fn release_entries(
+        self,
+        target: &Target,
+        prompt: &str,
+        current: &[Entry],
+    ) -> Result<ContextBundle, ContextError> {
+        if target != &self.plan.target || prompt != self.plan.prompt {
+            return Err(ContextError::TargetChanged);
+        }
+        if current != self.plan.entries {
+            return Err(ContextError::StaleSelection);
         }
         Ok(ContextBundle {
             target: self.plan.target,

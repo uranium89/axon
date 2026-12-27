@@ -1,7 +1,9 @@
 //! A connection-scoped prompt review boundary for a trusted native I/O worker.
 //! This does not launch, authenticate, or grant a real provider access.
 //! Review/submit must be serialized with the authoritative editor snapshot.
-use crate::context::{ContextBundle, ContextError, Entry, ReviewPlan, Selection, Target};
+use crate::context::{
+    capture_entries, ContextBundle, ContextError, Entry, ReviewPlan, Selection, Target,
+};
 use crate::stdio::{Event, StdioClient, TransportError};
 use crate::{End, State, MAX_PROMPT};
 use axon_platform::ContentHash;
@@ -146,11 +148,19 @@ impl<R: Read, W: Write> Controller<R, W> {
         selections: &[Selection<'_>],
     ) -> Result<&ReviewPlan, DispatchError> {
         self.review = None;
+        self.prepare_entries(prompt, capture_entries(selections)?)
+    }
+
+    pub fn prepare_entries(
+        &mut self,
+        prompt: &str,
+        entries: Vec<Entry>,
+    ) -> Result<&ReviewPlan, DispatchError> {
+        self.review = None;
         let turn = NEXT_TURN
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| DispatchError::TurnExhausted)?;
-        let plan = ReviewPlan::prepare(self.target(turn)?, prompt, selections)?;
-        // Reject an encoded prompt which would not fit before showing approval.
+        let plan = ReviewPlan::prepare_entries(self.target(turn)?, prompt, entries)?;
         encode_text(plan.prompt(), plan.entries())?;
         Ok(self.review.insert(plan))
     }
@@ -175,6 +185,22 @@ impl<R: Read, W: Write> Controller<R, W> {
         let bundle = plan
             .approve(displayed_digest)?
             .release(&target, &prompt, current)?;
+        let text = encode_text(bundle.prompt(), bundle.entries())?;
+        self.transport.prompt(&text)?;
+        Ok(bundle)
+    }
+
+    pub fn submit_entries(
+        &mut self,
+        displayed_digest: ContentHash,
+        current: &[Entry],
+    ) -> Result<ContextBundle, DispatchError> {
+        let plan = self.review.take().ok_or(DispatchError::NoReview)?;
+        let target = self.target(plan.target().turn())?;
+        let prompt = plan.prompt().to_owned();
+        let bundle = plan
+            .approve(displayed_digest)?
+            .release_entries(&target, &prompt, current)?;
         let text = encode_text(bundle.prompt(), bundle.entries())?;
         self.transport.prompt(&text)?;
         Ok(bundle)

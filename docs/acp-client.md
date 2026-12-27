@@ -337,3 +337,51 @@ endpoint drop, and interrupted partial output. Native tests require no
 external process or network. The generic adapter compiles on WASM
 (the native pipe test is cfg-excluded there); compile does not prove
 a browser transport. No new dependency or Cargo.lock change.
+
+## Frontend-ready offline reviewed turn (#96)
+
+Linux `OfflineSession` starts one trusted owner-configured `OfflineFactory`
+worker. The editor captures only selected in-memory `Entry` snapshots with
+`capture_entries`; no whole-document clone, file path lookup, background data
+collection or provider credentials. Initialize and negotiate an actual ACP
+session inside the verified offline sandbox. The worker presents escaped
+profile/generation/session/turn, exact prompt and ordered selected ranges,
+revisions, path labels, SHA-256 and text, plus the reviewed digest. The UI
+must show the complete review and do nothing until explicit approval.
+On approval, capture the current entries again under the editor's stable
+revision and freeze editing until dispatch acknowledges Running or a terminal
+phase. Wrong digest/invalid snapshot consumes the decision as refusal,
+same-revision changed selected text refuses, no prompt goes out. The
+released bundle is move-only; no automatic patch application or permissions.
+A bounded one-item decision channel and bounded current output view avoid
+unbounded UI queues. Review/agent text escapes terminal controls and
+directional/zero-width formatting; never render peer output as terminal code.
+
+The phases distinguish Starting, Reviewing, Submitting, Running, Finishing
+(remote stop before sandbox cleanup), Refused, AuthRequired, Cancelled,
+Ended and Failed. Inspect the actual stop reason; logical stop is not always
+success. No auth request or provider login is made. Owner cancel is a
+hard-stop token polled independently by the supervisor: block or deadline
+removes the exact owned container, reaps attach and joins worker, wakes a
+waiting review and preserves partial escaped output. There is no retry or
+auto replay. UI must poll `try_finish` to verified completion before exiting,
+including on cancel; dropping the handle signals cancellation but does not
+guarantee cleanup before the entire host process exits. CleanupUnverified is
+explicit recovery, not success. This worker is the backend for a future
+integrated TUI review screen, not yet a shipped frontend/provider integration.
+
+CI uses only the original synthetic scratch peer in a disposable Linux
+sandbox: exact byte-for-byte selected-only ACP prompt, permission callback
+denial, escaped streamed text and stop, refusal/stale digest/stale selected
+bytes send no prompt, auth required without credentials, actual explicit
+cancel after approved prompt with independently observed parent/descendant
+gone. No registered provider, user files or model invocation.
+
+The review additionally identifies the exact owner-selected offline image and
+literal container executable/argv (not host config paths). The worker never
+includes this local routing metadata in the ACP prompt. Output is escaped
+incrementally, rather than rescanning the complete transcript for every
+streamed event. A released bundle for subsequent patch review is available
+only after a clean EndTurn; unsuccessful turns retain escaped output but no
+released patch context. The supervisor's bounded wall includes the time spent
+waiting for explicit approval.

@@ -8,6 +8,10 @@ on:
       - 'crates/axon-agent/src/supervisor.rs'
       - 'crates/axon-agent/examples/supervised_acp_fixture.rs'
       - 'crates/axon-agent/examples/offline_factory_fixture.rs'
+      - 'crates/axon-agent/src/offline_session.rs'
+      - 'crates/axon-agent/src/controller.rs'
+      - 'crates/axon-agent/src/context.rs'
+      - 'crates/axon-agent/examples/offline_session_fixture.rs'
   push:
     branches: [main]
     paths:
@@ -16,6 +20,10 @@ on:
       - 'crates/axon-agent/src/supervisor.rs'
       - 'crates/axon-agent/examples/supervised_acp_fixture.rs'
       - 'crates/axon-agent/examples/offline_factory_fixture.rs'
+      - 'crates/axon-agent/src/offline_session.rs'
+      - 'crates/axon-agent/src/controller.rs'
+      - 'crates/axon-agent/src/context.rs'
+      - 'crates/axon-agent/examples/offline_session_fixture.rs'
   workflow_dispatch:
 
 permissions:
@@ -36,6 +44,6 @@ jobs:
       - name: Validate fixture configuration
         run: python3 -B -m unittest discover -s scripts/isolation -p 'test_*.py' -v
       - name: Build trusted ACP supervisor with pinned workspace toolchain
-        run: cargo build -p axon-agent --example supervised_acp_fixture --example offline_factory_fixture --locked
+        run: cargo build -p axon-agent --example supervised_acp_fixture --example offline_factory_fixture --example offline_session_fixture --locked
       - name: Run actual offline isolated process and supervised teardown
-        run: python3 -B scripts/isolation/run.py target/debug/examples/supervised_acp_fixture target/debug/examples/offline_factory_fixture
+        run: python3 -B scripts/isolation/run.py target/debug/examples/supervised_acp_fixture target/debug/examples/offline_factory_fixture target/debug/examples/offline_session_fixture

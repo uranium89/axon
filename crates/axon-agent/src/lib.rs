@@ -4,6 +4,8 @@
 //! No provider, credential collection or executable launch is implemented.
 pub mod context;
 pub mod controller;
+#[cfg(target_os = "linux")]
+pub mod offline_session;
 pub mod patch;
 pub mod stdio;
 #[cfg(target_os = "linux")]

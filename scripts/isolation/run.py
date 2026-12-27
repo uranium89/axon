@@ -145,7 +145,7 @@ def wait_until(predicate, description, seconds=10):
     raise RuntimeError(description)
 
 
-def probe(directory, supervisor, factory):
+def probe(directory, supervisor, factory, session):
     docker = LocalDocker(directory)
     require(docker.run("info", "--format", "{{.OSType}}") == "linux",
             "local Linux daemon unavailable")
@@ -402,6 +402,50 @@ def probe(directory, supervisor, factory):
                     if re.fullmatch(r"[0-9a-f]{32}", label) and info["Name"] == "/axon-offline-" + label and info["Image"] == image:
                         docker.run("container", "rm", "--force", "--volumes", owned)
 
+            # Actual frontend worker sends only the reviewed synthetic selection.
+            def session_args(mode):
+                config = directory / ("axon-isolation-" + uuid.uuid4().hex) / "docker-config"
+                config.mkdir(parents=True, mode=0o700)
+                return [str(session), docker.binary, str(config), image, mode, *namespaces, str(port)]
+
+            for mode in ("normal", "stale", "refuse", "digest", "auth"):
+                result = subprocess.run(session_args(mode), env=env, capture_output=True, timeout=35, check=False)
+                expected = (b"PASS: reviewed exact selected prompt" if mode == "normal" else
+                            b"PASS: auth required" if mode == "auth" else
+                            b"PASS: explicit refusal or stale review emitted no prompt")
+                require(result.returncode == 0 and result.stdout.startswith(expected),
+                        "offline worker " + mode + ": " + result.stderr.decode("utf-8", "replace")[-500:])
+                require(factory_ids() == baseline, "worker left an owned container")
+                print(result.stdout.decode("ascii").strip(), flush=True)
+
+            proc = subprocess.Popen(session_args("cancel"), env=env, stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            owned = None
+            try:
+                import select
+                require(bool(select.select([proc.stdout], [], [], 15)[0]),
+                        "no reviewed blocked worker marker")
+                ready = proc.stdout.readline(256)
+                require(ready == b"READY: approved prompt reached blocked worker\n",
+                        "worker did not reach approved prompt")
+                wait_until(running_factory, "reviewed worker container not present", seconds=4)
+                wait_until(descendants, "reviewed worker descendant not observed", seconds=4)
+                identities = {p: process_start(p) for p in pids}
+                require(all(t is not None for t in identities.values()), "reviewed worker identity missing")
+                stdout, stderr = proc.communicate(input=b"cancel\n", timeout=25)
+                require(proc.returncode == 0 and stdout.startswith(
+                    b"PASS: explicit hard cancellation joined worker and retained partial output"),
+                    "explicit cancellation outcome: " + stderr.decode("utf-8", "replace")[-500:])
+                require(factory_ids() == baseline, "cancelled worker left container")
+                wait_until(lambda: all(process_start(p) != stamp for p, stamp in identities.items()),
+                           "cancelled worker process identity remains")
+                print(stdout.decode("ascii").strip(), flush=True)
+                print("PASS: explicit cancel removed actual blocked parent and descendant", flush=True)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
         finally:
             # Only the exact random fixture names and imported image. No prune,
             # no credential persistence, and no existing image/container removal.
@@ -444,14 +488,16 @@ def main():
             and os.environ.get("RUNNER_OS") == "Linux",
             "actual disposable GitHub-hosted Linux runner required; no local fallback")
     require(os.geteuid() != 0, "run as ordinary CI user, never sudo")
-    require(len(sys.argv) == 3 and sys.argv[1] == "target/debug/examples/supervised_acp_fixture"
-            and sys.argv[2] == "target/debug/examples/offline_factory_fixture",
+    require(len(sys.argv) == 4 and sys.argv[1] == "target/debug/examples/supervised_acp_fixture"
+            and sys.argv[2] == "target/debug/examples/offline_factory_fixture"
+            and sys.argv[3] == "target/debug/examples/offline_session_fixture",
             "exact built supervisor fixture required")
     supervisor = Path(sys.argv[1]).resolve()
     factory = Path(sys.argv[2]).resolve()
-    require(supervisor.is_file() and factory.is_file(), "built supervisor or factory fixture missing")
+    session = Path(sys.argv[3]).resolve()
+    require(supervisor.is_file() and factory.is_file() and session.is_file(), "built supervisor/factory/session fixture missing")
     with tempfile.TemporaryDirectory(prefix="axon-isolation-") as tmp:
-        probe(Path(tmp), supervisor, factory)
+        probe(Path(tmp), supervisor, factory, session)
 
 
 if __name__ == "__main__":
