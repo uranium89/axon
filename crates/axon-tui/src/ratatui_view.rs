@@ -280,7 +280,12 @@ impl<W: Write> TerminalSession for CrosstermSession<W> {
 pub fn run_viewer(session: &mut DocumentSession, fs: &mut dyn FileSystem) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        run_viewer_impl(session, fs, crate::offline_agent::AgentPanel::new(None))
+        run_viewer_impl(
+            session,
+            fs,
+            crate::offline_agent::AgentPanel::new(None),
+            None,
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -298,6 +303,24 @@ pub fn run_viewer_with_offline_agent(
         session,
         fs,
         crate::offline_agent::AgentPanel::new(Some(profile)),
+        None,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub fn run_viewer_with_recovery(
+    session: &mut DocumentSession,
+    fs: &mut dyn FileSystem,
+    journal: axon_platform::native::NativeRecoveryJournal,
+    key: String,
+    restored: bool,
+) -> io::Result<()> {
+    let recovery = crate::recovery_ui::RecoveryController::new(journal, key, session, restored)?;
+    run_viewer_impl(
+        session,
+        fs,
+        crate::offline_agent::AgentPanel::new(None),
+        Some(recovery),
     )
 }
 
@@ -305,6 +328,7 @@ fn run_viewer_impl(
     session: &mut DocumentSession,
     fs: &mut dyn FileSystem,
     #[cfg(target_os = "linux")] mut agent: crate::offline_agent::AgentPanel,
+    #[cfg(target_os = "linux")] mut recovery: Option<crate::recovery_ui::RecoveryController>,
 ) -> io::Result<()> {
     let (width, height) = terminal_size()?;
     let total_lines = session
@@ -326,6 +350,10 @@ fn run_viewer_impl(
         .unwrap_or_else(|| Path::new(".").to_path_buf());
     let mut overlays = OverlayController::new(root);
     overlays.shortcuts = ShortcutConfig::from_env();
+    #[cfg(target_os = "linux")]
+    if recovery.is_some() {
+        overlays.allow_file_switch = false;
+    }
 
     // Keep the final worker join outside the terminal scope, including I/O errors.
     let mut lsp = crate::lsp_ui::LspController::from_env();
@@ -338,10 +366,16 @@ fn run_viewer_impl(
             guard,
             &theme,
             &mut lsp,
-            &mut agent,
+            (&mut agent, recovery.as_mut()),
         );
         let cleanup = agent.shutdown();
+        let recovered = if let Some(controller) = recovery.as_mut() {
+            controller.finish(result.is_ok() && session.viewport.should_quit)
+        } else {
+            Ok(())
+        };
         cleanup?;
+        recovered?;
         result
     }
     #[cfg(not(target_os = "linux"))]
@@ -643,8 +677,13 @@ fn run_loop(
     mut guard: TerminalGuard<CrosstermSession<io::Stdout>>,
     theme: &Theme,
     lsp: &mut crate::lsp_ui::LspController,
-    #[cfg(target_os = "linux")] agent: &mut crate::offline_agent::AgentPanel,
+    #[cfg(target_os = "linux")] controllers: (
+        &mut crate::offline_agent::AgentPanel,
+        Option<&mut crate::recovery_ui::RecoveryController>,
+    ),
 ) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let (agent, mut recovery) = controllers;
     let mut terminal = Terminal::new(CrosstermBackend::new(guard.session_mut().writer_mut()))?;
 
     let mut syntax_worker = None;
@@ -655,6 +694,10 @@ fn run_loop(
         overlays.poll_background(session);
         #[cfg(target_os = "linux")]
         agent.poll();
+        #[cfg(target_os = "linux")]
+        if let Some(controller) = recovery.as_deref_mut() {
+            controller.tick(session);
+        }
         lsp.sync_if_changed(session);
         if matches!(
             lsp.poll(session),
@@ -675,6 +718,12 @@ fn run_loop(
             base_hint
         };
         lsp_completion_open &= !lsp.completions.is_empty();
+        #[cfg(target_os = "linux")]
+        let base_hint = if let Some(controller) = recovery.as_deref() {
+            format!("{} | {base_hint}", controller.badge())
+        } else {
+            base_hint
+        };
         let hint = match lsp.status_badge(current_rev) {
             Some(badge) => format!("{base_hint} | {badge}"),
             None => base_hint,
@@ -691,6 +740,23 @@ fn run_loop(
                 let with_badge = format!("{status} | {badge}");
                 *status = crate::viewport::expand_and_clip_line(
                     &with_badge,
+                    0,
+                    usize::from(frame_data.width),
+                    session.viewport.tab_width,
+                )
+                .0;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let (Some(controller), Some(status), UiMode::Normal) = (
+            recovery.as_deref(),
+            frame_data.status.as_mut(),
+            frame_data.ui_mode,
+        ) {
+            let badge = controller.badge();
+            if !status.contains(&badge) {
+                *status = crate::viewport::expand_and_clip_line(
+                    &format!("{badge} | {status}"),
                     0,
                     usize::from(frame_data.width),
                     session.viewport.tab_width,
