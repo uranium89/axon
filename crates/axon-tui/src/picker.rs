@@ -1,7 +1,8 @@
 //! Bounded, root-contained, cancellable workspace file picker (issue #9).
 
-use crate::viewport::sanitize_control_chars;
+use crate::viewport::{sanitize_control_chars, MAX_PICKER_FILE_BYTES};
 use axon_core::CancelToken;
+use axon_platform::native::{probe_workspace_text, TextProbe};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -14,6 +15,8 @@ pub struct PickerPolicy {
     pub max_visited: usize,
     /// Maximum directory recursion depth relative to the workspace root.
     pub max_depth: usize,
+    /// Maximum bytes read in the background to validate candidate text.
+    pub max_scan_bytes: u64,
     pub include_hidden: bool,
     pub follow_symlinks: bool,
 }
@@ -24,6 +27,7 @@ impl Default for PickerPolicy {
             max_entries: 500,
             max_visited: 5_000,
             max_depth: 6,
+            max_scan_bytes: 32 * 1024 * 1024,
             include_hidden: false,
             follow_symlinks: false,
         }
@@ -39,6 +43,24 @@ pub struct PickerEntry {
     pub full_path: PathBuf,
 }
 
+/// Counts only non-eligible files actually encountered (no source contents).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PickerSkips {
+    pub oversized: usize,
+    pub non_text: usize,
+    pub unreadable: usize,
+    pub byte_budget_exhausted: bool,
+}
+
+impl PickerSkips {
+    pub fn any(self) -> bool {
+        self.oversized != 0
+            || self.non_text != 0
+            || self.unreadable != 0
+            || self.byte_budget_exhausted
+    }
+}
+
 /// Outcome of a bounded workspace scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickerScanState {
@@ -47,6 +69,7 @@ pub enum PickerScanState {
     Entries {
         items: Vec<PickerEntry>,
         truncated: bool,
+        skipped: PickerSkips,
     },
     Empty,
     Cancelled,
@@ -82,11 +105,21 @@ pub fn scan_workspace_bounded(
     let mut items = Vec::new();
     let mut visited = 0usize;
     let mut truncated = false;
+    let mut skipped = PickerSkips::default();
+    let mut budget = policy.max_scan_bytes;
     let mut stack: Vec<(PathBuf, usize)> = vec![(canonical_root.clone(), 0)];
 
     while let Some((dir, depth)) = stack.pop() {
         if cancel.is_cancelled() {
             return PickerScanState::Cancelled;
+        }
+        let Ok(current_dir) = fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !current_dir.starts_with(&canonical_root)
+            || (!policy.follow_symlinks && current_dir != dir)
+        {
+            continue;
         }
         let read = match fs::read_dir(&dir) {
             Ok(rd) => rd,
@@ -143,13 +176,50 @@ pub fn scan_workspace_bounded(
                 continue;
             }
 
-            if !is_contained_canonical(&canonical_root, &path) {
+            let Ok(canonical_candidate) = fs::canonicalize(&path) else {
+                skipped.unreadable += 1;
+                continue;
+            };
+            if !canonical_candidate.starts_with(&canonical_root)
+                || (!policy.follow_symlinks && canonical_candidate != path)
+            {
                 continue;
             }
 
             if items.len() >= policy.max_entries {
                 truncated = true;
                 break;
+            }
+            if meta.len() > MAX_PICKER_FILE_BYTES {
+                skipped.oversized += 1;
+                continue;
+            }
+            match probe_workspace_text(
+                &canonical_root,
+                &canonical_candidate,
+                MAX_PICKER_FILE_BYTES,
+                &mut budget,
+                || cancel.is_cancelled(),
+            ) {
+                Ok(TextProbe::Text) => {}
+                Ok(TextProbe::NonText) => {
+                    skipped.non_text += 1;
+                    continue;
+                }
+                Ok(TextProbe::TooLarge) => {
+                    skipped.oversized += 1;
+                    continue;
+                }
+                Ok(TextProbe::Cancelled) => return PickerScanState::Cancelled,
+                Ok(TextProbe::BudgetExhausted) => {
+                    skipped.byte_budget_exhausted = true;
+                    truncated = true;
+                    break;
+                }
+                Err(_) => {
+                    skipped.unreadable += 1;
+                    continue;
+                }
             }
 
             let rel = path
@@ -173,21 +243,21 @@ pub fn scan_workspace_bounded(
         }
     }
 
-    if items.is_empty() && !truncated {
+    if items.is_empty() && !truncated && !skipped.any() {
         PickerScanState::Empty
-    } else if items.is_empty() {
-        PickerScanState::Entries {
-            items,
-            truncated: true,
-        }
     } else {
         items.sort_by(|a, b| a.display_path.cmp(&b.display_path));
-        PickerScanState::Entries { items, truncated }
+        PickerScanState::Entries {
+            items,
+            truncated,
+            skipped,
+        }
     }
 }
 
-/// Revalidate `candidate` at open time against `root` and `policy` to prevent
-/// symlink escapes, TOCTOU file replacement, or non-UTF-8 path corruption.
+/// Revalidate `candidate` at open time against `root` and `policy`. The native
+/// scoped loader then checks the opened descriptor; Windows path checks are
+/// best-effort against concurrent reparse-point replacement.
 pub fn validate_picker_open_path(
     root: &Path,
     candidate: &Path,
@@ -313,6 +383,51 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn excludes_full_binary_invalid_utf8_and_large_files_with_counts() {
+        let root = make_temp_dir("eligibility");
+        fs::write(root.join("good.txt"), "界\r\n").unwrap();
+        let mut late_binary = vec![b'a'; 65537];
+        late_binary.push(0);
+        fs::write(root.join("binary.txt"), &late_binary).unwrap();
+        late_binary.pop();
+        late_binary.push(255);
+        fs::write(root.join("invalid.txt"), &late_binary).unwrap();
+        let large = fs::File::create(root.join("large.txt")).unwrap();
+        large.set_len(MAX_PICKER_FILE_BYTES + 1).unwrap();
+        drop(large);
+        match scan_workspace_bounded(&root, &PickerPolicy::default(), &CancelToken::new()) {
+            PickerScanState::Entries {
+                items,
+                truncated,
+                skipped,
+            } => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].display_path, "good.txt");
+                assert!(!truncated);
+                assert_eq!(skipped.oversized, 1);
+                assert_eq!(skipped.non_text, 2);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let policy = PickerPolicy {
+            max_scan_bytes: 1,
+            ..PickerPolicy::default()
+        };
+        assert!(matches!(
+            scan_workspace_bounded(&root, &policy, &CancelToken::new()),
+            PickerScanState::Entries {
+                truncated: true,
+                skipped: PickerSkips {
+                    byte_budget_exhausted: true,
+                    ..
+                },
+                ..
+            }
+        ));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
