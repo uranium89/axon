@@ -258,3 +258,12 @@ new-turn cleanup resets the one-use latch. This is a shared UI guard,
 not a replacement for the trusted current-context, revision, exact
 digest, permission and sandbox validation. No web/desktop agent worker
 or provider access is implied.
+
+The explicit profile reader opens the final Linux file component with
+NOFOLLOW, NONBLOCK and CLOEXEC, verifies regular-file identity and
+bounded contents against the initial metadata and rechecks both
+descriptor and selected name after reading, including a second bounded byte comparison for coarse timestamps. A symlink/FIFO or
+replacement refuses before parsing or starting a worker. The parent
+directory and mount namespace must still be trusted; this is not
+adversarial same-UID or device/mount isolation. No path or raw OS error
+is included in profile refusal.
