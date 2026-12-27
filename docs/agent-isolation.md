@@ -246,3 +246,15 @@ V1/V2/V3 formats. Wire messages require exact version and are not silently
 downgraded; recovery can decode supported legacy records for explicit
 review, not automatically overwrite workspace content. No binary or
 transport migration, signing, or release is implied.
+
+The portable editor core owns a digest-bound review coverage guard.
+Frontends bind the exact review digest to the laid-out visible-unit count
+and mark only actual contiguous rendered units; jumping past an unseen
+page is not approval. Layout changes reset coverage even if the unit count
+is unchanged. The TUI consumes the approval before dispatch and marks
+refusal immediately, so a stale reviewing phase cannot resurrect a used
+decision after redraw or resize. A distinct review digest or explicit
+new-turn cleanup resets the one-use latch. This is a shared UI guard,
+not a replacement for the trusted current-context, revision, exact
+digest, permission and sandbox validation. No web/desktop agent worker
+or provider access is implied.

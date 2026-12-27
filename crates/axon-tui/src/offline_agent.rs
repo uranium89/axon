@@ -13,6 +13,7 @@ use axon_agent::{
     proposal::PatchProposal,
     supervisor::FactoryError,
 };
+use axon_core::ReviewCoverage;
 use axon_platform::{ContentHash, FileSystem};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::{io, path::Path, time::Duration};
@@ -37,8 +38,7 @@ pub(crate) struct AgentPanel {
     blocked: bool,
     recovery: Option<String>,
     top: usize,
-    seen_until: usize,
-    reviewed_digest: Option<ContentHash>,
+    coverage: ReviewCoverage,
     cached_rows: Vec<String>,
     size: (usize, usize),
     dirty: bool,
@@ -127,8 +127,7 @@ impl AgentPanel {
             blocked: false,
             recovery: None,
             top: 0,
-            seen_until: 0,
-            reviewed_digest: None,
+            coverage: ReviewCoverage::default(),
             cached_rows: Vec::new(),
             size: (0, 0),
             dirty: true,
@@ -176,12 +175,12 @@ impl AgentPanel {
         self.proposal = None;
         self.patch = None;
         self.notice.clear();
+        self.coverage.reset();
         self.reset_scroll();
     }
     fn reset_scroll(&mut self) {
         self.top = 0;
-        self.seen_until = 0;
-        self.reviewed_digest = None;
+        self.coverage.invalidate_layout();
         self.dirty = true;
     }
     fn start(&mut self, session: &DocumentSession, workspace: &Path, generation: u64) {
@@ -332,19 +331,30 @@ impl AgentPanel {
         }
     }
     fn apply_patch(&mut self, session: &mut DocumentSession, workspace: &Path) {
-        if self.patch.is_none() || !self.can_approve() {
+        if self.patch.is_none() {
+            if self.proposal.is_some() {
+                self.notice = "Review every patch page before F11; unchanged".into();
+            }
+            return;
+        }
+        if !self.can_approve() {
             self.notice = "Review every patch page before F11; unchanged".into();
+            return;
+        }
+        let Some(digest) = self.active_digest() else {
+            return;
+        };
+        if !self.coverage.consume_approval(digest) {
             return;
         }
         let plan = self.patch.take().unwrap();
         let bundle = self.bundle.take();
-        let digest = self.reviewed_digest;
         self.reset_scroll();
         if session.viewport.readonly {
             self.notice = "Read-only; patch rejected".into();
             return;
         }
-        let (Some(bundle), Some(digest)) = (bundle, digest) else {
+        let Some(bundle) = bundle else {
             return;
         };
         let Ok(path) = logical_label(Path::new(&session.saved.path), workspace) else {
@@ -371,9 +381,9 @@ impl AgentPanel {
     fn can_approve(&self) -> bool {
         self.size.0 >= MIN_COLS
             && self.size.1 >= MIN_ROWS
-            && self.seen_until >= self.cached_rows.len()
-            && self.active_digest().is_some()
-            && self.active_digest() == self.reviewed_digest
+            && self
+                .active_digest()
+                .is_some_and(|digest| self.coverage.can_approve(digest))
             && (self.patch.is_some()
                 || self
                     .view
@@ -381,16 +391,32 @@ impl AgentPanel {
                     .is_some_and(|v| v.phase == SessionPhase::Reviewing))
     }
     fn approve(&mut self, session: &DocumentSession, workspace: &Path) {
-        if self.patch.is_some() || !self.can_approve() {
+        if self.patch.is_some()
+            || self
+                .view
+                .as_ref()
+                .is_none_or(|view| view.phase != SessionPhase::Reviewing)
+            || self
+                .active_digest()
+                .is_some_and(|digest| self.coverage.decided(digest))
+        {
+            // A repeated key or stale event must not replace the outcome,
+            // start another decision or approve a separate patch.
+            return;
+        }
+        if !self.can_approve() {
             self.notice = "Review every page (PgDn) before F9; nothing sent".into();
             return;
         }
         let Some(worker) = self.worker.as_ref() else {
             return;
         };
-        let Some(digest) = self.reviewed_digest else {
+        let Some(digest) = self.active_digest() else {
             return;
         };
+        if !self.coverage.consume_approval(digest) {
+            return;
+        }
         let fresh = match selected(session, workspace) {
             Ok(entries) => entries,
             Err(_) => {
@@ -420,10 +446,16 @@ impl AgentPanel {
                 .as_ref()
                 .is_some_and(|v| v.phase == SessionPhase::Reviewing)
             {
-                if worker.refuse() {
+                let already_decided = self.active_digest().is_some_and(|digest| {
+                    let used = self.coverage.decided(digest);
+                    let addressed = self.coverage.mark_refused(digest);
+                    used || !addressed
+                });
+                if !already_decided && worker.refuse() {
                     self.notice = "Refusing review; waiting for verified cleanup".into();
                 } else {
                     worker.cancel();
+                    self.notice = "Cancelling sandbox; waiting for verified cleanup".into();
                 }
             } else {
                 worker.cancel();
@@ -438,6 +470,7 @@ impl AgentPanel {
             self.view = None;
             self.notice.clear();
             self.cached_rows.clear();
+            self.coverage.reset();
             self.reset_scroll();
         }
         self.dirty = true;
@@ -556,9 +589,8 @@ impl AgentPanel {
                 .as_ref()
                 .is_some_and(|v| v.phase == SessionPhase::Reviewing);
         let digest = self.active_digest();
-        if reviewing && self.reviewed_digest != digest {
+        if reviewing && self.coverage.digest() != digest {
             self.reset_scroll();
-            self.reviewed_digest = digest;
         }
         if self.dirty {
             let text = if let Some(plan) = self.patch.as_ref() {
@@ -626,8 +658,13 @@ impl AgentPanel {
             .top
             .min(self.cached_rows.len().saturating_sub(capacity));
         let end = (self.top + capacity).min(self.cached_rows.len());
-        if reviewing && self.top <= self.seen_until {
-            self.seen_until = self.seen_until.max(end);
+        if reviewing {
+            if let Some(digest) = digest {
+                self.coverage.bind(digest, self.cached_rows.len());
+                self.coverage.mark_visible(self.top..end);
+            }
+        } else {
+            self.coverage.reset();
         }
         let mut output = self.cached_rows[self.top..end].to_vec();
         let instruction = if patch_mode {
@@ -637,7 +674,9 @@ impl AgentPanel {
                 "PgDn through patch review · Esc reject"
             }
         } else if reviewing {
-            if self.can_approve() {
+            if digest.is_some_and(|digest| self.coverage.decided(digest)) {
+                "Review decision used · Esc cancel"
+            } else if self.can_approve() {
                 "F9 approve exact review · Esc refuse"
             } else {
                 "PgDn through complete review · Esc refuse"
@@ -721,13 +760,44 @@ mod tests {
             if panel.can_approve() {
                 break;
             }
-            panel.top = panel.seen_until;
+            panel.top = panel.coverage.seen_until();
         }
         assert!(panel.can_approve());
         panel.build_view(40, 7);
         assert!(!panel.can_approve());
         panel.build_view(80, 14);
         assert!(!panel.can_approve(), "layout change reset coverage");
+    }
+
+    #[test]
+    fn decision_latch_survives_stale_review_redraw_and_resize() {
+        let mut panel = AgentPanel::new(None);
+        panel.active = true;
+        panel.view = Some(view());
+        panel.build_view(60, 14);
+        for _ in 0..200 {
+            panel.top = panel.coverage.seen_until();
+            panel.build_view(60, 14);
+            if panel.can_approve() {
+                break;
+            }
+        }
+        let digest = panel.active_digest().unwrap();
+        assert!(panel.can_approve());
+        assert!(panel.coverage.consume_approval(digest));
+        panel.build_view(60, 14);
+        assert!(!panel.can_approve());
+        panel.build_view(80, 20);
+        for _ in 0..200 {
+            panel.top = panel.coverage.seen_until();
+            panel.build_view(80, 20);
+        }
+        assert!(!panel.can_approve());
+        assert!(panel.coverage.decided(digest));
+        panel.coverage.reset();
+        assert!(panel.coverage.mark_refused(digest));
+        panel.build_view(60, 14);
+        assert!(!panel.can_approve());
     }
 
     #[test]
