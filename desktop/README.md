@@ -88,3 +88,11 @@ Synthetic native-window handler callbacks exercise Vietnamese preedit/update,
 commit, undo and cancel with a stale callback. This is **not** proof of a real
 OS IME service, candidate-window interoperability, mixed-direction geometry,
 multiline preedit, accessibility or device support.
+
+Editor font sizes 11–24 logical px (Ctrl+=, Ctrl+−, Ctrl+0 and toolbar),
+semantic light/dark palettes (Alt+T and toolbar). Row height, visible rows,
+gutter, glyph layout, hit-test and wheel distance share the current font size.
+Changing preferences preserves the current document and selection; manually
+scrolled panes retain their position unless a previously visible caret would
+be clipped. Palette text/selected/syntax colors are contrast-tested numerically;
+physical HiDPI, OS accessibility and preference persistence are not claimed.
