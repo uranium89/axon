@@ -12,10 +12,16 @@ use gpui::{
     Modifiers, PathPromptOptions, PlatformInput, Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 const DEMO: &str =
     "// Axon native desktop preview\nfn main() {\n    println!(\"Hello, Unicode: 界🦀\");\n}\n";
+fn smoke_demo() -> String {
+    format!("{DEMO}{}", "// scroll fixture\n".repeat(100))
+}
 const BG: u32 = 0x10151c;
 const PANEL: u32 = 0x17202b;
 const BORDER: u32 = 0x33465d;
@@ -24,7 +30,30 @@ const MUTED: u32 = 0x9fafbd;
 const ACCENT: u32 = 0x83c9ff;
 const FOCUSED: u32 = 0x1c3045;
 const SELECTED: u32 = 0x284b67;
-const ROWS: usize = 22;
+const ROW_HEIGHT: f32 = 23.;
+const CHROME_HEIGHT: f32 = 42. + 38. + 64. + 2.;
+const MAX_ROWS: usize = 256;
+
+fn visible_rows(height: f32) -> usize {
+    if !height.is_finite() {
+        return 0;
+    }
+    ((height - CHROME_HEIGHT).max(0.) / ROW_HEIGHT)
+        .floor()
+        .min(MAX_ROWS as f32) as usize
+}
+
+fn scroll_step(remainder: &mut f32, delta_pixels: f32) -> isize {
+    if !delta_pixels.is_finite() {
+        return 0;
+    }
+    // GPUI positive scroll moves content down (toward earlier lines).
+    let next = (*remainder - delta_pixels / ROW_HEIGHT).clamp(-256., 256.);
+    let whole = next.trunc();
+    *remainder = next - whole;
+    whole as isize
+}
+
 const OPEN_PATH_LIMIT: usize = 4096;
 const SMOKE_OPEN_TEXT: &str = "new desktop file\r\n界🦀\r\n";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +117,8 @@ struct Desktop {
     demo_documents: BTreeSet<DocumentId>,
     open_gate: OpenGate,
     open_text: String,
+    rows: usize,
+    scroll_remainders: BTreeMap<ViewId, f32>,
     smoke_file: Option<SmokeFile>,
     smoke_previous: Option<DocumentId>,
     smoke_stage: u8,
@@ -109,7 +140,14 @@ impl Desktop {
                 "notes.txt",
                 b"Second tab - local demo, never written to disk.\n".to_vec(),
             );
-            memory.seed_file("demo.rs", DEMO.as_bytes().to_vec());
+            memory.seed_file(
+                "demo.rs",
+                if smoke {
+                    smoke_demo().into_bytes()
+                } else {
+                    DEMO.as_bytes().to_vec()
+                },
+            );
             demo_documents.insert(
                 model
                     .open_path(&memory, "notes.txt")
@@ -142,6 +180,8 @@ impl Desktop {
             demo_documents,
             open_gate: OpenGate::new(),
             open_text: String::new(),
+            rows: 22,
+            scroll_remainders: BTreeMap::new(),
             smoke_file: smoke.then(SmokeFile::create),
             smoke_previous: None,
             smoke_stage: 0,
@@ -394,7 +434,83 @@ impl Desktop {
         let _ = self.model.activate(tabs[(at + 1) % tabs.len()].document);
     }
 
+    fn caret_visible(&self, rows: usize) -> bool {
+        let Some(view) = self.model.active_view() else {
+            return false;
+        };
+        let Ok(state) = self.model.editor().view(view) else {
+            return false;
+        };
+        let Ok(doc) = self.model.editor().document(state.document) else {
+            return false;
+        };
+        let Ok(line) = doc.buffer().byte_to_line(state.selections.primary().head) else {
+            return false;
+        };
+        self.model
+            .tabs()
+            .iter()
+            .flat_map(|tab| &tab.panes)
+            .find(|pane| pane.view == view)
+            .is_some_and(|pane| {
+                line >= pane.first_line && line < pane.first_line.saturating_add(rows)
+            })
+    }
+
+    fn resize_rows(&mut self, height: f32) {
+        let rows = visible_rows(height);
+        if rows != self.rows {
+            let was_visible = self.caret_visible(self.rows);
+            self.rows = rows;
+            // Preserve manual scroll if its caret was deliberately offscreen.
+            if was_visible && rows > 0 {
+                self.follow_caret();
+            }
+        }
+    }
+
+    fn scroll_pane(&mut self, view: ViewId, delta: f32) {
+        if self.pending_close.is_some() || self.open_gate.phase != OpenPhase::Idle {
+            return;
+        }
+        let Some(pane) = self
+            .model
+            .tabs()
+            .iter()
+            .filter(|tab| Some(tab.document) == self.model.active_document())
+            .flat_map(|tab| &tab.panes)
+            .find(|pane| pane.view == view)
+            .copied()
+        else {
+            return;
+        };
+        let step = scroll_step(self.scroll_remainders.entry(view).or_default(), delta);
+        if step != 0 {
+            let _ = self
+                .model
+                .scroll_to(view, pane.first_line.saturating_add_signed(step));
+        }
+    }
+
+    fn close_focused_split(&mut self) {
+        if self.pending_close.is_some() || self.open_gate.phase != OpenPhase::Idle {
+            return;
+        }
+        if let Some(view) = self.model.active_view() {
+            self.notice = match self.model.close_split(view) {
+                Ok(()) => {
+                    self.scroll_remainders.remove(&view);
+                    "Closed pane · document and edits retained".into()
+                }
+                Err(error) => format!("Close pane unavailable · {error:?}"),
+            };
+        }
+    }
+
     fn follow_caret(&mut self) {
+        if self.rows == 0 {
+            return;
+        }
         let Some(view) = self.model.active_view() else {
             return;
         };
@@ -420,8 +536,10 @@ impl Desktop {
         };
         if line < pane.first_line {
             let _ = self.model.scroll_to(view, line);
-        } else if line >= pane.first_line.saturating_add(ROWS) {
-            let _ = self.model.scroll_to(view, line.saturating_sub(ROWS - 1));
+        } else if line >= pane.first_line.saturating_add(self.rows) {
+            let _ = self
+                .model
+                .scroll_to(view, line.saturating_sub(self.rows - 1));
         }
     }
 
@@ -512,6 +630,10 @@ impl Desktop {
                 }
                 "w" => {
                     self.close_active();
+                    true
+                }
+                "\\" | "backslash" if m.shift => {
+                    self.close_focused_split();
                     true
                 }
                 "\\" | "backslash" => {
@@ -678,7 +800,8 @@ impl Desktop {
         }
         div()
             .flex()
-            .h(px(23.))
+            .h(px(ROW_HEIGHT))
+            .flex_shrink_0()
             .items_center()
             .bg(rgb(if active_line { FOCUSED } else { BG }))
             .child(
@@ -717,8 +840,44 @@ fn smoke_key(key: &str, text: Option<&str>, control: bool) -> PlatformInput {
     })
 }
 
+/// The platform resize is asynchronous. Wait for an actual changed, rendered
+/// viewport (bounded by the CI process timeout), rather than assuming its size.
+fn smoke_after_resize(
+    window: &mut Window,
+    entity: gpui::Entity<Desktop>,
+    old_rows: usize,
+    prior_scroll: usize,
+    frames_left: usize,
+) {
+    window.on_next_frame(move |window, app| {
+        let desktop = entity.read(app);
+        let actual_rows = visible_rows(f32::from(window.viewport_size().height));
+        if actual_rows >= old_rows || desktop.rows != actual_rows {
+            assert!(frames_left > 0, "native resize did not produce a smaller viewport");
+            window.refresh();
+            smoke_after_resize(window, entity, old_rows, prior_scroll, frames_left - 1);
+            return;
+        }
+        let tab = desktop.model.tabs().into_iter().find(|tab| Some(tab.document) == desktop.model.active_document()).unwrap();
+        assert_eq!(tab.panes[0].first_line, prior_scroll);
+        assert!(tab.dirty);
+        assert_eq!(desktop.model.editor().document(tab.document).unwrap().text(), smoke_demo());
+        println!("PASS: GPUI native resize changed visible rows and retained manually scrolled dirty pane");
+        window.dispatch_event(smoke_key("o", None, true), app);
+        assert_eq!(entity.read(app).open_gate.phase, OpenPhase::Entry);
+        window.dispatch_event(smoke_key("escape", None, false), app);
+        assert_eq!(entity.read(app).open_gate.phase, OpenPhase::Idle);
+        window.dispatch_event(smoke_key("o", None, true), app);
+        let path = entity.read(app).smoke_file.as_ref().unwrap().path.to_str().unwrap().to_owned();
+        entity.update(app, |view, cx| { view.smoke_previous = view.model.active_document(); cx.notify(); });
+        window.dispatch_event(smoke_key("x", Some(&path), false), app);
+        window.dispatch_event(smoke_key("enter", None, false), app);
+    });
+}
+
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.resize_rows(f32::from(window.viewport_size().height));
         if self.first_frame {
             self.first_frame = false;
             let focus = self.focus.clone();
@@ -735,24 +894,48 @@ impl Render for Desktop {
                             is_held: false, prefer_character_input: !control,
                         });
                         window.dispatch_event(key("x", Some("x"), false), app);
-                        assert_eq!(entity.read(app).model.editor().document(entity.read(app).model.active_document().unwrap()).unwrap().text(), format!("{DEMO}x"));
+                        assert_eq!(entity.read(app).model.editor().document(entity.read(app).model.active_document().unwrap()).unwrap().text(), format!("{}x", smoke_demo()));
                         window.dispatch_event(key("z", None, true), app);
-                        assert_eq!(entity.read(app).model.editor().document(entity.read(app).model.active_document().unwrap()).unwrap().text(), DEMO);
+                        assert_eq!(entity.read(app).model.editor().document(entity.read(app).model.active_document().unwrap()).unwrap().text(), smoke_demo());
                         window.dispatch_event(key("\\", None, true), app);
                         assert_eq!(entity.read(app).model.tabs().iter().find(|t| Some(t.document)==entity.read(app).model.active_document()).unwrap().panes.len(), 2);
                         println!("PASS: GPUI native frame and focused synthetic keyboard edit/undo/split");
-                        window.dispatch_event(key("o", None, true), app);
-                        assert_eq!(entity.read(app).open_gate.phase, OpenPhase::Entry);
-                        window.dispatch_event(key("escape", None, false), app);
-                        assert_eq!(entity.read(app).open_gate.phase, OpenPhase::Idle);
-                        window.dispatch_event(key("o", None, true), app);
-                        let path = entity.read(app).smoke_file.as_ref().unwrap().path.to_str().unwrap().to_owned();
-                        entity.update(app, |view, cx| {
-                            view.smoke_previous = view.model.active_document();
-                            cx.notify();
+                        // Render both panes before routing a real scroll input to the left hitbox.
+                        window.on_next_frame(move |window, app| {
+                            let desktop = entity.read(app);
+                            let tab = desktop.model.tabs().into_iter().find(|t| Some(t.document)==desktop.model.active_document()).unwrap();
+                            let left = tab.panes[0];
+                            let right = tab.panes[1];
+                            assert!(left.first_line >= 3);
+                            assert_eq!(desktop.model.active_view(), Some(right.view));
+                            assert_eq!(desktop.rows, visible_rows(f32::from(window.viewport_size().height)));
+                            window.dispatch_event(PlatformInput::Scroll(gpui::ScrollEvent {
+                                position: gpui::point(px(120.), px(150.)),
+                                delta: gpui::ScrollDelta::Lines(gpui::point(0., 3.)),
+                                ..Default::default()
+                            }), app);
+                            let desktop = entity.read(app);
+                            let tab = desktop.model.tabs().into_iter().find(|t| Some(t.document)==desktop.model.active_document()).unwrap();
+                            assert_eq!(tab.panes[0].first_line, left.first_line - 3);
+                            assert_eq!(tab.panes[1].first_line, right.first_line);
+                            assert_eq!(desktop.model.active_view(), Some(right.view));
+                            let close = KeyDownEvent { keystroke: Keystroke {
+                                modifiers: Modifiers { control: true, shift: true, ..Default::default() },
+                                key: "backslash".into(), key_char: None }, is_held: false, prefer_character_input: false };
+                            window.dispatch_event(PlatformInput::KeyDown(close), app);
+                            let desktop = entity.read(app);
+                            let tab = desktop.model.tabs().into_iter().find(|t| Some(t.document)==desktop.model.active_document()).unwrap();
+                            assert_eq!(tab.panes.len(), 1);
+                            assert_eq!(tab.panes[0].view, left.view);
+                            assert_eq!(tab.panes[0].first_line, left.first_line - 3);
+                            assert!(tab.dirty);
+                            assert_eq!(desktop.model.editor().document(tab.document).unwrap().text(), smoke_demo());
+                            println!("PASS: GPUI independent native scroll hitbox and keyboard close pane preserve dirty document");
+                            let old_rows = desktop.rows;
+                            let prior_scroll = tab.panes[0].first_line;
+                            window.resize(size(px(900.), px(460.)));
+                            smoke_after_resize(window, entity.clone(), old_rows, prior_scroll, 120);
                         });
-                        window.dispatch_event(key("x", Some(&path), false), app);
-                        window.dispatch_event(key("enter", None, false), app);
                     });
                 }
             });
@@ -860,11 +1043,16 @@ impl Render for Desktop {
             }
         }
         let tabs = self.model.tabs();
+        self.scroll_remainders.retain(|view, _| {
+            tabs.iter()
+                .any(|tab| tab.panes.iter().any(|pane| pane.view == *view))
+        });
         let active = self.model.active_document();
         let focused = self.model.active_view();
         let mut tab_bar = div()
             .flex()
             .h(px(38.))
+            .flex_shrink_0()
             .gap_1()
             .items_center()
             .px_2()
@@ -926,8 +1114,15 @@ impl Render for Desktop {
                             this.focus.focus(window, cx);
                             cx.notify();
                         }),
-                    );
-                match self.model.snapshot(view, ROWS) {
+                    )
+                    .on_scroll(cx.listener(move |this, event: &gpui::ScrollEvent, _, cx| {
+                        this.scroll_pane(
+                            view,
+                            f32::from(event.delta.pixel_delta(px(ROW_HEIGHT)).y),
+                        );
+                        cx.notify();
+                    }));
+                match self.model.snapshot(view, self.rows) {
                     Ok(snapshot) => {
                         for (i, line) in snapshot.lines.iter().enumerate() {
                             panel = panel.child(self.line_row(
@@ -992,6 +1187,7 @@ impl Render for Desktop {
                     .flex()
                     .items_center()
                     .h(px(42.))
+                    .flex_shrink_0()
                     .px_4()
                     .bg(rgb(PANEL))
                     .child("Axon  ·  Native desktop preview")
@@ -1008,6 +1204,26 @@ impl Render for Desktop {
                                 this.focus.focus(window, cx);
                                 cx.notify();
                             })),
+                    )
+                    .when(
+                        tabs.iter()
+                            .any(|tab| Some(tab.document) == active && tab.panes.len() == 2),
+                        |bar| {
+                            bar.child(
+                                div()
+                                    .id("close-pane")
+                                    .px_3()
+                                    .py_2()
+                                    .bg(rgb(BORDER))
+                                    .cursor_pointer()
+                                    .child("Close pane [Ctrl+Shift+\\]")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_focused_split();
+                                        this.focus.focus(window, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                        },
                     ),
             )
             .child(tab_bar)
@@ -1131,7 +1347,7 @@ impl Render for Desktop {
                     ),
             );
         }
-        root.child(div().flex().flex_col().bg(rgb(PANEL)).px_3().py_2().text_color(rgb(MUTED))
+        root.child(div().flex().flex_col().h(px(64.)).flex_shrink_0().bg(rgb(PANEL)).px_3().py_2().text_color(rgb(MUTED))
             .child(format!("{status}   Ctrl+O open · Ctrl+S save · Ctrl+Z undo · Ctrl+Tab tab · Ctrl+\\ split · Ctrl+W close"))
             .child(self.notice.clone()))
     }
@@ -1146,6 +1362,7 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(640.), px(320.))),
                 ..Default::default()
             },
             move |window, cx| {
@@ -1186,5 +1403,19 @@ mod tests {
         let c = gate.begin(OpenPhase::Loading).unwrap();
         assert!(!gate.is_current(b, OpenPhase::Choosing));
         assert!(gate.is_current(c, OpenPhase::Loading));
+    }
+    #[test]
+    fn bounded_rows_and_fractional_scroll() {
+        assert_eq!(visible_rows(0.), 0);
+        assert_eq!(visible_rows(CHROME_HEIGHT + ROW_HEIGHT * 4. + 2.), 4);
+        assert_eq!(visible_rows(100000.), MAX_ROWS);
+        assert_eq!(visible_rows(f32::NAN), 0);
+        let mut remainder = 0.;
+        for _ in 0..3 {
+            assert_eq!(scroll_step(&mut remainder, -ROW_HEIGHT / 4.), 0);
+        }
+        assert_eq!(scroll_step(&mut remainder, -ROW_HEIGHT / 4.), 1);
+        assert_eq!(scroll_step(&mut remainder, ROW_HEIGHT * 2.), -2);
+        assert_eq!(scroll_step(&mut remainder, f32::INFINITY), 0);
     }
 }
