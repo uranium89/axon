@@ -60,3 +60,4 @@ jobs:
           grep 'PASS: GPUI async save preserves newer edits, blocks in-flight close, and refuses external conflict' "$OUT" >> "$GITHUB_STEP_SUMMARY"
           grep 'PASS: GPUI independent native scroll hitbox and keyboard close pane preserve dirty document' "$OUT" >> "$GITHUB_STEP_SUMMARY"
           grep 'PASS: GPUI native resize changed visible rows and retained manually scrolled dirty pane' "$OUT" >> "$GITHUB_STEP_SUMMARY"
+          grep 'PASS: GPUI native clipboard copy cut paste Unicode CRLF undo local fallback and cancel' "$OUT" >> "$GITHUB_STEP_SUMMARY"

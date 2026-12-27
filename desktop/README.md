@@ -53,3 +53,11 @@ while saving, a second save, and an external on-disk conflict without
 overwriting the external file, then exits the disposable window.
 No OS IME, graphical accessibility, actual native portal chooser test, syntax rendering,
 hardware GPU, HiDPI or cross-platform acceptance is claimed yet.
+
+Clipboard: Ctrl+C / Ctrl+X copy or cut one bounded nonempty selection as exact UTF-8.
+Ctrl+V requests system plain text only on the explicit gesture; later keyboard
+or pane/tab focus input cancels the request and a completion must match the
+original document, view, selection and revision. Ctrl+Shift+V pastes the
+latest copied/cut in-memory recovery copy even if platform clipboard writes
+were unavailable. No image or path import and no background clipboard polling.
+The native Xvfb smoke exercises Unicode/CRLF copy, cut, paste, undo and fallback.
