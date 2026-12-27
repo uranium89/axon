@@ -95,9 +95,14 @@ and no push-triggered downloads. The preinstalled official GitHub CLI
 must be >=2.93.0 (the
 [credential-header advisory](https://github.com/advisories/GHSA-8xvp-7hj6-mcj9)
 was patched there). A clean empty CLI config and scrubbed environment
-carry no user or provider tokens; verify the signed release first,
-then download the exact public asset over HTTPS with explicit size/time
-bounds, compare its pinned hash, and use
+carry no user or provider tokens. The initial anonymous verification
+failed before downloading because gh requires authentication; the owner
+approved the workflow's short-lived contents-read token solely for
+release/asset verification. The host removes it from its process
+environment and passes it only to the two patched gh verification
+subprocesses, never curl, Docker, the Rust probe or the container.
+Verify the signed release first, then download the exact public asset
+over HTTPS with explicit size/time bounds, compare its pinned hash, and use
 [`gh release verify-asset`](https://cli.github.com/manual/gh_release_verify-asset)
 before extraction. Verification failure stops the test, including an
 authentication requirement; there is no unsigned fallback. This public
