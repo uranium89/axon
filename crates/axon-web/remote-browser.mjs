@@ -11,7 +11,9 @@ if (!/^http:\/\/127\.0\.0\.1:[0-9]+$/.test(origin)) throw Error("Loopback requir
 const reconnect = process.argv[3] === "reconnect";
 const owner = process.argv[3] === "owner";
 const performanceMode = process.argv[3] === "performance";
-if (!reconnect && !owner && !performanceMode && process.argv[3] !== "normal") throw Error("Unknown fixture case");
+const draftMode = process.argv[3] === "draft";
+const selectionCase = !reconnect && !owner && !performanceMode && !draftMode;
+if (!reconnect && !owner && !performanceMode && !draftMode && process.argv[3] !== "normal") throw Error("Unknown fixture case");
 const input = createInterface({input:process.stdin, terminal:false, crlfDelay:Infinity});
 const lines = input[Symbol.asyncIterator]();
 async function readTicket() {
@@ -180,9 +182,60 @@ try {
     metrics.rule_applied_resources = appliedPaths().size;
     if (metrics.rule_applied_resources !== profilePaths.size || metrics.encoded_bytes > 10 * (1 << 20)) throw Error("Initial route measurement/profile/budget");
   }
+  if (draftMode) {
+    stage = "local draft keyboard";
+    await devtools("Page.bringToFront", {}, sessionId);
+    const original = "fixture\r\n界🦀";
+    const local = original + " local";
+    const revised = local + " more";
+    const literal = value => JSON.stringify(value);
+    async function appendText(text) {
+      if (!await evaluate(`(() => {
+        const box=document.getElementById("draft-editor");
+        box.focus(); box.setSelectionRange(box.value.length,box.value.length);
+        return !box.disabled && document.activeElement === box;
+      })()`)) throw Error("Draft editor focus");
+      await devtools("Input.insertText", {text}, sessionId);
+    }
+    async function press(id) {
+      if (!await evaluate(`(() => {
+        const button=document.getElementById(${literal(id)});
+        button.focus();
+        return !button.disabled && document.activeElement === button;
+      })()`)) throw Error("Draft action focus");
+      await devtools("Input.dispatchKeyEvent", {type:"keyDown",key:"Enter",code:"Enter",text:"\r",unmodifiedText:"\r",windowsVirtualKeyCode:13,nativeVirtualKeyCode:13}, sessionId);
+      await devtools("Input.dispatchKeyEvent", {type:"keyUp",key:"Enter",code:"Enter",windowsVirtualKeyCode:13,nativeVirtualKeyCode:13}, sessionId);
+    }
+    await appendText(" local");
+    await until(`document.getElementById("confirmed").textContent === ${literal(original)} &&
+      document.getElementById("draft").textContent === ${literal(local)} &&
+      document.getElementById("status").textContent.includes("nothing sent")`);
+    stage = "local draft review and cancel";
+    await press("review-draft");
+    await until(`!document.getElementById("draft-review").hidden &&
+      document.getElementById("review-removed").textContent === ${literal(JSON.stringify(""))} &&
+      document.getElementById("review-inserted").textContent === ${literal(JSON.stringify(" local"))} &&
+      document.getElementById("review-range").textContent.includes("16..16") &&
+      document.activeElement === document.getElementById("cancel-draft-review")`);
+    await press("cancel-draft-review");
+    await until(`document.getElementById("draft-review").hidden &&
+      document.getElementById("confirmed").textContent === ${literal(original)} &&
+      document.getElementById("draft").textContent === ${literal(local)} &&
+      document.getElementById("status").textContent.includes("nothing sent")`);
+    await appendText(" more");
+    await until(`document.getElementById("draft").textContent === ${literal(revised)}`);
+    stage = "explicit reviewed draft send";
+    await press("review-draft");
+    await until(`!document.getElementById("draft-review").hidden &&
+      document.getElementById("review-inserted").textContent === ${literal(JSON.stringify(" local more"))} &&
+      document.getElementById("confirmed").textContent === ${literal(original)}`);
+    await press("send-draft-review");
+    await until('document.getElementById("status").textContent === "Memory confirmed · revision 1"');
+    if (!await evaluate(`document.getElementById("confirmed").textContent === ${literal(revised)} &&
+      document.getElementById("draft").textContent === ${literal(revised)}`)) throw Error("Exact reviewed draft missing");
+  } else {
   stage = "keyboard focus";
   await devtools("Page.bringToFront", {}, sessionId);
-  const selectionCase = !reconnect && !owner && !performanceMode;
   if (selectionCase) {
     stage = "keyboard selection";
     const selectedFocus = await evaluate(`(() => {
@@ -288,6 +341,7 @@ try {
   if (performanceMode) metrics.edit_ack_ms = performance.now() - editStarted;
   stage = "keyboard document";
   if (!await evaluate('document.getElementById("confirmed").textContent === "fixture\\r\\n中🦀" && document.getElementById("draft").textContent === "fixture\\r\\n中🦀"')) throw Error("Exact edited bytes missing");
+  }
   stage = "replay denial";
   if (owner) {
     await evaluate('document.getElementById("disconnect").focus()');
@@ -299,6 +353,7 @@ try {
   ticket = "";
   console.log(reconnect
     ? "PASS: Chrome lost ACK, fresh ticket, retained draft and explicit keyboard retry"
+    : draftMode ? "PASS: Chrome local draft, cancel review, explicit send and exact CRLF"
     : owner ? "PASS: Chrome owner-auth form and keyboard edit on runtime preview" : performanceMode ? "PASS: Chrome throttled authenticated snapshot and keyboard edit" : "PASS: Chrome WebSocket auth/replay denial, WASM snapshot and keyboard edit");
   if (selectionCase) console.log("PASS: actual keyboard UTF-16 selection mapped to exact UTF-8/CRLF range and text entry");
   // Only numeric, validated measurements; no URLs, tickets or content.

@@ -71,3 +71,30 @@ if (w.axon_remote_state() !== 6 || command(5) !== "fixture\r\n海🦀") throw Er
 command(9,1);
 if (w.axon_remote_dirty() || command(5) !== "fixture\r\n山🦀") throw Error("Use confirmed failed");
 console.log("WASM Replica exact retry and conflict choices passed");
+
+
+// Edit the normalized local textarea without sending; use exact raw
+// revision-bound review and explicit send. Later local typing survives ACK.
+const baseline = command(4);
+command(12,0,0,"fixture\n山🦀 local");
+if (command(4)!==baseline || command(5)!=="fixture\r\n山🦀 local" || !w.axon_remote_dirty()) throw Error("Local draft mutated confirmed");
+const firstReview=command(13);
+if (firstReview!=="16:16:0:6\n local") throw Error("Wrong raw review");
+command(15);
+if (w.axon_remote_call(14,0,0)!==0 || command(5)!=="fixture\r\n山🦀 local") throw Error("Cancelled review leaked");
+command(13);
+command(12,0,0,"fixture\n山🦀 local more");
+if (w.axon_remote_call(14,0,0)!==0) throw Error("Stale review sent");
+if (command(13)!=="16:16:0:11\n local more") throw Error("Incorrect re-review");
+const reviewed=JSON.parse(command(14));
+if (reviewed.body.edit.baseRev!=="4" || reviewed.body.edit.start!==16 || reviewed.body.edit.end!==16 ||
+    reviewed.body.edit.text!==" local more") throw Error("Incorrect reviewed edit");
+command(12,0,0,"fixture\n山🦀 local more later");
+command(2,0,0,reply(reviewed.id,{ack:{revision:"5"}}));
+if (command(4)!=="fixture\r\n山🦀 local more" || command(5)!=="fixture\r\n山🦀 local more later" ||
+    !w.axon_remote_dirty()) throw Error("ACK overwrote later local input");
+command(13);
+const remaining=JSON.parse(command(14));
+command(2,0,0,reply(remaining.id,{ack:{revision:"6"}}));
+if (command(4)!=="fixture\r\n山🦀 local more later" || w.axon_remote_dirty()) throw Error("Second reviewed edit mismatch");
+console.log("WASM local draft, exact review, cancelled/stale refusal and later typing passed");

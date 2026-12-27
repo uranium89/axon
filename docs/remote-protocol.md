@@ -520,3 +520,38 @@ selection-and-replacement UX, not a full graphical code editor or
 browser accessibility/clipboard permission certification.
 
 Unpaired UTF-16 replacement input is refused rather than silently encoded as U+FFFD.
+
+## Local editable browser draft and explicit reviewed send (M4.3)
+
+The bounded DOM fallback also provides an editable draft for a verified
+document of at most 128 KiB. Input updates the local WASM replica only
+(opcode 12), including when a connection is unavailable or an edit awaits
+acknowledgment. It does not initiate a network edit. The normalized
+textarea shadow uses LF; the previous raw draft's unchanged common
+prefix/suffix retain their exact UTF-8 and line endings. Inserted LF uses
+CRLF in a purely CRLF draft, LF otherwise. Ambiguous mixed/lone-CR multiline
+changes, invalid Unicode, NUL and over-limit drafts are refused, not
+silently normalized. The user's unsynchronized text stays in the textarea
+until adjusted or explicitly reset; the exact byte-range form remains
+available after resetting/discarding the local draft. No persistence
+across page reload or browser process termination is claimed.
+
+Review (opcode 13) computes one scalar-aligned raw byte replacement,
+expanding boundaries around CRLF pairs. The UI displays the confirmed
+revision, exact removed and inserted content with JSON-style escaping,
+and byte range. Cancel is focused by default and sends nothing (15).
+The explicit Send reviewed edit action (14) consumes the review only
+if confirmed revision, baseline bytes and draft bytes still match;
+new input, changes in connection or incoming messages invalidate it.
+Typing later while awaiting ACK is retained as a new local draft and
+requires a fresh review. The existing conflict/retry choices remain
+explicit. Composition events suppress review and sending while active;
+this is not certification of native OS IME or clipboard permissions.
+
+The native bridge tests and actual WASM Node smoke cover exact CRLF,
+stale/cancelled review refusal, and later local typing through ACK.
+The separate Chrome case uses keyboard activation and CDP text insertion
+to demonstrate typing without sending, exact raw diff inspection,
+cancellation with retained draft, explicit reviewed send, and independent
+native authority verification. This is still a bounded loopback fallback,
+not a full graphical editor, secure WAN transport or desktop renderer.

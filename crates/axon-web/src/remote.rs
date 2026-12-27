@@ -12,6 +12,7 @@ struct Bridge {
     binding: Option<Binding>,
     input: Option<Vec<u8>>,
     output: Vec<u8>,
+    review: Option<DraftReview>,
 }
 thread_local! { static BRIDGE: RefCell<Bridge> = RefCell::new(Bridge::default()); }
 
@@ -127,6 +128,174 @@ fn textarea_range(raw: &str, start: usize, end: usize) -> Option<(usize, usize)>
     Some((textarea_offset(raw, start)?, textarea_offset(raw, end)?))
 }
 
+fn normalized(raw: &str) -> String {
+    raw.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Common scalar-aligned prefix and suffix lengths, without overlap.
+fn shared_edges(old: &str, new: &str) -> (usize, usize) {
+    let prefix = old
+        .chars()
+        .zip(new.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(ch, _)| ch.len_utf8())
+        .sum();
+    let suffix = old[prefix..]
+        .chars()
+        .rev()
+        .zip(new[prefix..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(ch, _)| ch.len_utf8())
+        .sum();
+    (prefix, suffix)
+}
+
+fn prefers_crlf(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let mut seen = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' if bytes.get(i + 1) == Some(&b'\n') => {
+                seen = true;
+                i += 2;
+            }
+            b'\r' | b'\n' => return false,
+            _ => i += 1,
+        }
+    }
+    seen
+}
+
+/// Apply a DOM value as one minimal shadow replacement. Untouched raw
+/// newline bytes are not regenerated. New LF uses CRLF for purely CRLF
+/// drafts, LF otherwise (same default as terminal). Refuse ambiguous joins
+/// instead of silently changing the user's normalized text.
+fn update_shadow(raw: &str, incoming: &str) -> Option<String> {
+    if raw.len() > MAX_SELECTION_DOC
+        || incoming.len() > MAX_SELECTION_DOC
+        || incoming.contains(['\r', '\0'])
+    {
+        return None;
+    }
+    let previous = normalized(raw);
+    if previous == incoming {
+        return Some(raw.to_owned());
+    }
+    let (prefix, suffix) = shared_edges(&previous, incoming);
+    let old_end = previous.len() - suffix;
+    let (start, end) = textarea_range(
+        raw,
+        previous[..prefix].encode_utf16().count(),
+        previous[..old_end].encode_utf16().count(),
+    )?;
+    let inserted = &incoming[prefix..incoming.len() - suffix];
+    let pure_crlf = prefers_crlf(raw);
+    // When mixed or lone-CR styles overlap an incoming multi-line change,
+    // the normalized DOM cannot tell which non-default newline was intended
+    // to survive. Use the exact byte-range form instead of guessing.
+    if !pure_crlf && raw[start..end].contains('\r') && inserted.contains('\n') {
+        return None;
+    }
+    let replacement = if pure_crlf {
+        inserted.replace('\n', "\r\n")
+    } else {
+        inserted.to_owned()
+    };
+    let len = raw
+        .len()
+        .checked_sub(end - start)?
+        .checked_add(replacement.len())?;
+    if len > MAX_SELECTION_DOC {
+        return None;
+    }
+    let mut next = String::with_capacity(len);
+    next.push_str(&raw[..start]);
+    next.push_str(&replacement);
+    next.push_str(&raw[end..]);
+    (normalized(&next) == incoming).then_some(next)
+}
+
+struct DraftReview {
+    revision: u64,
+    base: String,
+    draft: String,
+    start: usize,
+    end: usize,
+    inserted_end: usize,
+}
+
+impl DraftReview {
+    fn preview(&self) -> Vec<u8> {
+        let removed = &self.base[self.start..self.end];
+        let inserted = &self.draft[self.start..self.inserted_end];
+        let mut bytes = format!(
+            "{}:{}:{}:{}\n",
+            self.start,
+            self.end,
+            removed.len(),
+            inserted.len()
+        )
+        .into_bytes();
+        bytes.extend_from_slice(removed.as_bytes());
+        bytes.extend_from_slice(inserted.as_bytes());
+        bytes
+    }
+}
+
+fn raw_change(base: &str, draft: &str) -> Option<(usize, usize, usize)> {
+    if base == draft {
+        return None;
+    }
+    let (mut prefix, mut suffix) = shared_edges(base, draft);
+    // The shared edges are scalar-aligned; expand over any CRLF pair
+    // they would split, on either side of the replacement.
+    while split_crlf(base, prefix) || split_crlf(draft, prefix) {
+        prefix = prefix.checked_sub(1)?;
+    }
+    while split_crlf(base, base.len() - suffix) || split_crlf(draft, draft.len() - suffix) {
+        suffix = suffix.checked_sub(1)?;
+    }
+    Some((prefix, base.len() - suffix, draft.len() - suffix))
+}
+
+fn review_draft(replica: &Replica) -> Option<DraftReview> {
+    if replica.state() != ReplicaState::Ready || !replica.dirty() {
+        return None;
+    }
+    let confirmed = replica.confirmed()?;
+    let (base, draft) = (confirmed.text(), replica.draft());
+    if base.len() > MAX_SELECTION_DOC || draft.len() > MAX_SELECTION_DOC {
+        return None;
+    }
+    let (start, end, inserted_end) = raw_change(base, draft)?;
+    Some(DraftReview {
+        revision: confirmed.revision(),
+        base: base.into(),
+        draft: draft.into(),
+        start,
+        end,
+        inserted_end,
+    })
+}
+
+fn send_review(replica: &mut Replica, review: DraftReview) -> Option<Vec<u8>> {
+    let confirmed = replica.confirmed()?;
+    if replica.state() != ReplicaState::Ready
+        || confirmed.revision() != review.revision
+        || confirmed.text() != review.base
+        || replica.draft() != review.draft
+    {
+        return None;
+    }
+    replica
+        .edit(
+            review.start..review.end,
+            &review.draft[review.start..review.inserted_end],
+        )
+        .ok()
+}
+
 fn replace(replica: &mut Replica, start: usize, end: usize, input: Vec<u8>) -> Option<Vec<u8>> {
     if replica.state() != ReplicaState::Ready || replica.dirty() || start > end {
         return None;
@@ -158,7 +327,9 @@ fn replace(replica: &mut Replica, start: usize, end: usize, input: Vec<u8>) -> O
 /// Opcode contract: hello(1), receive(2), page(3), confirmed(4), draft(5),
 /// replacement(6), disconnect(7), explicit retry(8), conflict resolve(9),
 /// discard an explicitly retained local-only draft(10), map current confirmed
-/// textarea UTF-16 range to raw byte offsets (11). No hidden replay.
+/// textarea UTF-16 range to raw byte offsets (11), local shadow draft (12),
+/// review (13), explicit send reviewed draft (14), cancel review (15).
+/// No hidden replay or transmission.
 /// On any failure no output frame is returned.
 /// The host must stop on failure; no hidden reconnect/replay or reset.
 #[no_mangle]
@@ -167,6 +338,14 @@ pub extern "C" fn axon_remote_call(op: u32, a: usize, b: usize) -> bool {
         let mut bridge = cell.borrow_mut();
         let input = bridge.input.take();
         bridge.output.clear();
+        let prior_review = if op == 14 { bridge.review.take() } else { None };
+        if !matches!(op, 4 | 5 | 11 | 14) {
+            bridge.review = None;
+        }
+        if op == 15 {
+            return true;
+        }
+        let mut prepared = None;
         let binding = bridge.binding;
         let Some(replica) = bridge.replica.as_mut() else {
             return false;
@@ -211,9 +390,23 @@ pub extern "C" fn axon_remote_call(op: u32, a: usize, b: usize) -> bool {
                     .and_then(|c| textarea_range(c.text(), a, b))
                     .map(|(start, end)| format!("{start}:{end}").into_bytes())
             }
+            12 => input
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .and_then(|shadow| update_shadow(replica.draft(), &shadow))
+                .and_then(|draft| replica.set_draft(draft).ok())
+                .map(|()| Vec::new()),
+            13 if input.is_none() => review_draft(replica).map(|review| {
+                let output = review.preview();
+                prepared = Some(review);
+                output
+            }),
+            14 if input.is_none() => prior_review.and_then(|review| send_review(replica, review)),
             _ => None,
         };
         if let Some(output) = result {
+            if prepared.is_some() {
+                bridge.review = prepared;
+            }
             bridge.output = output;
             true
         } else {
@@ -249,6 +442,42 @@ mod tests {
             textarea_range(&"a".repeat(MAX_SELECTION_DOC + 1), 0, 1),
             None
         );
+    }
+
+    #[test]
+    fn local_shadow_updates_preserve_untouched_eols_and_refuse_ambiguous_joins() {
+        assert_eq!(
+            update_shadow("a\r\n界🦀\r\n", "a\n中🦀\nnew\n").as_deref(),
+            Some("a\r\n中🦀\r\nnew\r\n")
+        );
+        assert_eq!(
+            update_shadow("A\r\nB\nC\rD", "A\nX\nC\nD").as_deref(),
+            Some("A\r\nX\nC\rD")
+        );
+        assert_eq!(update_shadow("a\rX\nb", "a\n\nb"), None);
+        assert_eq!(update_shadow("A\nB\r\nC", "X\nY\nZ"), None);
+        assert_eq!(update_shadow("a", "a\0"), None);
+        assert_eq!(update_shadow("a", "a\r"), None);
+        assert_eq!(update_shadow("a", &"x".repeat(MAX_SELECTION_DOC + 1)), None);
+    }
+
+    #[test]
+    fn raw_review_edges_expand_crlf_and_reconstruct_exact_draft() {
+        for (base, draft) in [
+            ("a\rX", "a\r\nX"),
+            ("a\r\nX", "a\rX"),
+            ("a界🦀\r\n", "a中🦀\r\n"),
+            ("", "x"),
+            ("x", ""),
+        ] {
+            let (start, end, inserted_end) = raw_change(base, draft).unwrap();
+            assert!(!split_crlf(base, start) && !split_crlf(base, end));
+            assert!(!split_crlf(draft, start) && !split_crlf(draft, inserted_end));
+            let mut actual = base.to_owned();
+            actual.replace_range(start..end, &draft[start..inserted_end]);
+            assert_eq!(actual, draft);
+        }
+        assert_eq!(raw_change("same", "same"), None);
     }
 
     #[test]

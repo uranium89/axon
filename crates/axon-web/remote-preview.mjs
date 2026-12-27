@@ -9,6 +9,8 @@ const maxFrame = 1 << 20, maxDoc = 20 * maxFrame, selectionLimit = 128 * 1024;
 let ownerMode = false;
 let wasm, socket = null, started = false, binding = null, offered = "";
 let selectionRaw = null, selectionRevision = null;
+let draftRaw = null, draftInputValid = true, composing = false;
+let reviewOpen = false, reviewRevision = null, reviewedDraft = null;
 function put(bytes) {
   if (bytes.byteLength > maxFrame) throw Error("Input exceeds frame bound");
   const ptr = wasm.axon_remote_input(bytes.byteLength);
@@ -26,9 +28,18 @@ function updateActions() {
   const state = wasm?.axon_remote_state() ?? 0, dirty = !!wasm?.axon_remote_dirty();
   const open = socket?.readyState === WebSocket.OPEN;
   $("disconnect").disabled = socket === null;
-  $("apply").disabled = state !== 3 || dirty || !open;
+  $("apply").disabled = state !== 3 || dirty || !open || !draftInputValid || composing;
   $("confirmed-selection").disabled = selectionRaw === null || $("apply").disabled;
   $("use-selection").disabled = $("confirmed-selection").disabled;
+  $("draft-editor").disabled = draftRaw === null;
+  $("reset-unsynced").hidden = draftInputValid;
+  const canReview = draftRaw !== null && draftInputValid && !composing && state === 3 && dirty && open;
+  $("review-draft").disabled = !canReview || reviewOpen;
+  $("send-draft-review").disabled = !canReview || !reviewOpen;
+  if (reviewOpen && (!canReview || reviewRevision !== wasm.axon_remote_revision() || reviewedDraft !== draftRaw)) {
+    cancelDraftReview();
+    $("review-draft").disabled = !canReview;
+  }
   $("retry").disabled = state !== 5 || !open;
   $("keep").disabled = state !== 6 || !open;
   $("use-confirmed").disabled = !(open && (state === 6 || (state === 3 && dirty)));
@@ -54,13 +65,50 @@ function refreshSelection(raw, byteLength) {
   }
   $("selection-help").textContent = "Select with keyboard or pointer, then use the range. No edit is sent.";
 }
+function hideDraftReview() {
+  reviewOpen = false; reviewRevision = null; reviewedDraft = null;
+  $("draft-review").hidden = true;
+  $("send-draft-review").disabled = true;
+  $("review-removed").textContent = ""; $("review-inserted").textContent = "";
+}
+function cancelDraftReview() {
+  if (wasm) { try { call(15); } catch { /* no frame sent */ } }
+  hideDraftReview();
+}
+function refreshDraft(raw, byteLength, confirmedAvailable) {
+  const box = $("draft-editor");
+  draftRaw = confirmedAvailable && byteLength <= selectionLimit ? raw : null;
+  if (!draftInputValid) {
+    $("draft-help").textContent = "Unsynced text retained locally · adjust it or explicitly reset to last valid draft.";
+    return;
+  }
+  if (draftRaw === null) {
+    if (box.value !== "") box.value = "";
+    $("draft-help").textContent = confirmedAvailable ? "Draft editor limited to 128 KiB." : "No verified baseline yet.";
+    return;
+  }
+  const next = normalizeTextarea(raw);
+  if (box.value !== next) {
+    if (composing) {
+      draftInputValid = false;
+      $("draft-help").textContent = "Composition retained locally · finish or reset before sending.";
+      return;
+    }
+    box.value = next;
+  }
+  $("draft-help").textContent = "Local typing only. Review raw removed/inserted text before explicit send.";
+}
 function view() {
+  let confirmedAvailable = false;
   try {
     const bytes = call(4), raw = decoder.decode(bytes);
     $("confirmed").textContent = raw;
     refreshSelection(raw, bytes.byteLength);
+    confirmedAvailable = true;
   } catch { refreshSelection(null,0); /* No verified baseline yet. */ }
-  $("draft").textContent = decoder.decode(call(5));
+  const draftBytes = call(5), rawDraft = decoder.decode(draftBytes);
+  $("draft").textContent = rawDraft;
+  refreshDraft(rawDraft, draftBytes.byteLength, confirmedAvailable);
   const {state,dirty} = updateActions();
   if (state === 3 && !dirty) status("Memory confirmed · revision " + wasm.axon_remote_revision());
   else if (state === 4) status("Awaiting acknowledgment · local draft retained");
@@ -68,6 +116,8 @@ function view() {
   else if (state === 5) status("Retry available · retained edit · nothing sent automatically");
   else if (state === 6) status("Conflict · compare confirmed and local draft");
   else if (dirty) status("Not confirmed · local draft retained");
+  if (!draftInputValid) status("Unsynced local text retained · adjust or reset before sending");
+  else if (composing) status("Composing locally · review disabled");
 }
 function transmit(bytes, current=socket) {
   if (bytes.byteLength > maxFrame || socket !== current || current?.readyState !== WebSocket.OPEN ||
@@ -79,6 +129,7 @@ function disconnected(current, message) {
   if (current !== socket) return;
   socket = null;
   offered = "";
+  hideDraftReview();
   $("discard-review").hidden = true;
   if (wasm) { try { call(7); view(); } catch { /* No initialized replica. */ } }
   updateActions();
@@ -182,6 +233,7 @@ $("confirm-discard").addEventListener("click", () => {
   if (state === 6) call(9,1);
   else if (state === 3 && wasm.axon_remote_dirty()) call(10);
   else return;
+  draftInputValid = true; composing = false; hideDraftReview();
   $("discard-review").hidden = true;
   view(); $("start").focus();
 });
@@ -199,6 +251,85 @@ $("use-selection").addEventListener("click", () => {
     status("Selected UTF-8 bytes " + range + " · review replacement · nothing sent");
     $("replacement").focus();
   } catch { status("Selection stale or not on a scalar boundary · nothing sent"); }
+});
+function syncLocalDraft() {
+  if (draftRaw === null || !wasm) return;
+  cancelDraftReview();
+  const text = $("draft-editor").value;
+  try {
+    if (text.length > selectionLimit) throw Error("Draft too large");
+    for (const ch of text) {
+      const code = ch.charCodeAt(0);
+      if (ch.length === 1 && code >= 0xd800 && code <= 0xdfff) throw Error("Malformed Unicode");
+    }
+    const bytes = encoder.encode(text);
+    if (bytes.length > selectionLimit) throw Error("Draft too large");
+    call(12,0,0,bytes);
+    draftInputValid = true;
+    view();
+    if (composing) status("Composing locally · review disabled");
+    else status("Local draft retained · nothing sent");
+  } catch {
+    draftInputValid = false;
+    // Never replace unsynchronized user typing with the last valid draft.
+    updateActions();
+    $("draft-help").textContent = "Text cannot be mapped exactly within bounds. Adjust or explicitly reset unsynced text; byte-range edits remain available after reset.";
+    status("Unsynced local text retained · nothing sent");
+  }
+}
+$("draft-editor").addEventListener("compositionstart", () => { composing = true; cancelDraftReview(); updateActions(); });
+$("draft-editor").addEventListener("input", event => { if (event.isComposing) composing = true; syncLocalDraft(); });
+$("draft-editor").addEventListener("compositionend", () => { composing = false; syncLocalDraft(); });
+$("reset-unsynced").addEventListener("click", () => {
+  if (draftInputValid) return;
+  draftInputValid = true; composing = false;
+  cancelDraftReview(); view();
+  status("Unsynced text reset to last valid local draft · nothing sent");
+  $("draft-editor").focus();
+});
+// JSON-style escaping makes line endings, tabs and invisible controls
+// reviewable without changing the raw bytes retained by the WASM bridge.
+const escapedReview = text => JSON.stringify(text).replace(/[\u00a0\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g,
+  ch=>"\\u"+ch.charCodeAt(0).toString(16).padStart(4,"0"));
+$("review-draft").addEventListener("click", () => {
+  if ($("review-draft").disabled) return;
+  try {
+    const bytes = call(13);
+    const line = bytes.indexOf(10);
+    if (line < 0 || line > 100) throw Error("Invalid review header");
+    const header = decoder.decode(bytes.slice(0,line));
+    const match = /^(0|[1-9][0-9]*):(0|[1-9][0-9]*):(0|[1-9][0-9]*):(0|[1-9][0-9]*)$/.exec(header);
+    if (!match) throw Error("Invalid review range");
+    const [start,end,removed,inserted] = match.slice(1).map(Number);
+    if (![start,end,removed,inserted].every(Number.isSafeInteger) || start>end || removed!==end-start ||
+        removed>selectionLimit || inserted>selectionLimit || bytes.length!==line+1+removed+inserted) throw Error("Invalid review size");
+    $("review-range").textContent = "Confirmed revision "+wasm.axon_remote_revision()+" · bytes "+start+".."+end+" · nothing sent";
+    $("review-removed").textContent = escapedReview(decoder.decode(bytes.slice(line+1,line+1+removed)));
+    $("review-inserted").textContent = escapedReview(decoder.decode(bytes.slice(line+1+removed)));
+    reviewRevision=wasm.axon_remote_revision(); reviewedDraft=draftRaw; reviewOpen=true;
+    $("draft-review").hidden=false;
+    updateActions();
+    $("cancel-draft-review").focus();
+  } catch {
+    cancelDraftReview(); updateActions();
+    status("Draft review unavailable · local draft retained");
+  }
+});
+$("cancel-draft-review").addEventListener("click", () => {
+  cancelDraftReview(); updateActions();
+  status("Review cancelled · local draft retained · nothing sent");
+  $("review-draft").focus();
+});
+$("send-draft-review").addEventListener("click", () => {
+  if ($("send-draft-review").disabled) return;
+  hideDraftReview(); // consume Rust review only through explicit opcode14
+  try {
+    const frame=call(14);
+    view(); transmit(frame);
+  } catch {
+    if (wasm.axon_remote_state() === 4) disconnected(socket,"Edit unconfirmed · local draft retained");
+    else { view(); status("Reviewed edit stale or too large · local draft retained"); }
+  }
 });
 $("edit").addEventListener("submit", event => {
   event.preventDefault();

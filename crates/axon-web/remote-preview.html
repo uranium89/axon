@@ -25,7 +25,18 @@ textarea{display:block;width:min(95%,36rem)} #status{font-weight:bold;color:#9be
 <textarea id="confirmed-selection" aria-describedby="selection-help" rows="5" readonly disabled spellcheck="false"></textarea>
 <p id="selection-help">Connect and verify the document to select text.</p>
 <button type="button" id="use-selection" disabled>Use selected range (review only)</button>
-<h2>Local draft</h2><pre id="draft" aria-label="Local draft"></pre>
+<h2>Local draft</h2><pre id="draft" aria-label="Exact local draft"></pre>
+<label for="draft-editor">Edit local draft (128 KiB or smaller)</label>
+<textarea id="draft-editor" rows="6" disabled spellcheck="false" maxlength="131072" aria-describedby="draft-help"></textarea>
+<p id="draft-help">Local typing is never sent automatically. Review the exact bytes before sending.</p>
+<button type="button" id="reset-unsynced" hidden>Reset unsynced text to last valid draft</button>
+<button type="button" id="review-draft" disabled>Review local draft edit</button>
+<section id="draft-review" hidden aria-label="Review exact local draft edit">
+<p id="review-range"></p><p>Removed raw text (escaped)</p><pre id="review-removed"></pre>
+<p>Inserted raw text (escaped)</p><pre id="review-inserted"></pre>
+<button type="button" id="cancel-draft-review">Cancel review (keep draft)</button>
+<button type="button" id="send-draft-review" disabled>Send reviewed edit</button>
+</section>
 <section aria-label="Recovery actions">
 <button type="button" id="disconnect" disabled>Disconnect (keep draft)</button>
 <button type="button" id="reconnect" disabled>Reconnect with fresh ticket</button>
