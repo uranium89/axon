@@ -55,7 +55,7 @@ function devtools(method, params = {}, sessionId) {
   });
 }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-let stage = "launch";
+let stage = "launch", keyboardDiagnostics;
 try {
   const {targetId} = await devtools("Target.createTarget", {url:"about:blank"});
   const {sessionId} = await devtools("Target.attachToTarget", {targetId, flatten:true});
@@ -91,14 +91,45 @@ try {
   await evaluate(`window.axonConnect(${JSON.stringify(ticket)}, {session:"11",client:"3",doc:"7"})`);
   await until('document.getElementById("status").textContent === "Memory confirmed · revision 0"');
   if (!await evaluate('document.getElementById("confirmed").textContent === "fixture\\r\\n界🦀"')) throw Error("Wrong initial bytes");
-  stage = "keyboard replacement";
-  await evaluate(`document.getElementById("start").value="9";
+  stage = "keyboard focus";
+  await devtools("Page.bringToFront", {}, sessionId);
+  const focused = await evaluate(`document.getElementById("start").value="9";
     document.getElementById("end").value="12";
     document.getElementById("replacement").value="中";
-    document.getElementById("apply").focus(); true`);
-  await devtools("Input.dispatchKeyEvent", {type:"keyDown",key:"Enter",code:"Enter",windowsVirtualKeyCode:13}, sessionId);
-  await devtools("Input.dispatchKeyEvent", {type:"keyUp",key:"Enter",code:"Enter",windowsVirtualKeyCode:13}, sessionId);
+    const button = document.getElementById("apply");
+    window.axonTestKeyboard = {keydown:0, click:0, submit:0};
+    button.addEventListener("keydown", e => {
+      if (e.isTrusted && e.key === "Enter") window.axonTestKeyboard.keydown++;
+    });
+    button.addEventListener("click", e => {
+      if (e.isTrusted) window.axonTestKeyboard.click++;
+    });
+    document.getElementById("edit").addEventListener("submit", e => {
+      if (e.isTrusted) window.axonTestKeyboard.submit++;
+    }, true);
+    button.focus();
+    document.hasFocus() && document.activeElement === button && !button.disabled`);
+  keyboardDiagnostics = () => evaluate(`(() => {
+    const s = document.getElementById("status").textContent;
+    const status = ["Memory confirmed · revision 0", "Memory confirmed · revision 1",
+      "Awaiting acknowledgment · local draft retained", "Disconnected or refused · local draft retained",
+      "Disconnected · local draft retained", "Edit unconfirmed · local draft retained",
+      "Invalid range · nothing sent"].includes(s) ? s : "other";
+    return {...window.axonTestKeyboard, status,
+      focus:document.activeElement === document.getElementById("apply"),
+      disabled:document.getElementById("apply").disabled};
+  })()`);
+  if (!focused) throw Error("Apply did not receive browser focus");
+  stage = "keyboard activation";
+  // CDP Enter: supply the actual key text, as a real physical Enter does.
+  await devtools("Input.dispatchKeyEvent", {type:"keyDown",key:"Enter",code:"Enter",
+    text:"\r",unmodifiedText:"\r",windowsVirtualKeyCode:13,nativeVirtualKeyCode:13}, sessionId);
+  await devtools("Input.dispatchKeyEvent", {type:"keyUp",key:"Enter",code:"Enter",
+    windowsVirtualKeyCode:13,nativeVirtualKeyCode:13}, sessionId);
+  await until("window.axonTestKeyboard.keydown === 1 && window.axonTestKeyboard.submit === 1");
+  stage = "keyboard acknowledgment";
   await until('document.getElementById("status").textContent === "Memory confirmed · revision 1"');
+  stage = "keyboard document";
   if (!await evaluate('document.getElementById("confirmed").textContent === "fixture\\r\\n中🦀" && document.getElementById("draft").textContent === "fixture\\r\\n中🦀"')) throw Error("Exact edited bytes missing");
   stage = "replay denial";
   await evaluate("window.axonClose()");
@@ -108,6 +139,10 @@ try {
   console.log("PASS: Chrome WebSocket auth/replay denial, WASM snapshot and keyboard edit");
 } catch {
   console.error("Remote browser failed: " + stage);
+  if (keyboardDiagnostics) {
+    try { console.error("Keyboard diagnostic: " + JSON.stringify(await keyboardDiagnostics())); }
+    catch { /* Only fixed status/counters; no raw peer data or ticket. */ }
+  }
   process.exitCode = 1;
 } finally {
   ticket = "";
