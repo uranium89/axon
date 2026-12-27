@@ -2,7 +2,9 @@
 //! policy-inspected offline container. Not a sandbox factory or provider
 //! authorization. Never expose this API or Docker access to the agent.
 use crate::stdio::StdioClient;
+use serde_json::Value;
 use std::io::{self, Read};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
@@ -65,7 +67,11 @@ fn finish<T>(handle: JoinHandle<T>) -> Option<T> {
 /// Retains at most the cap plus one byte to detect overflow, no raw logging.
 /// Docker control commands and their local attachment are trusted host tools,
 /// not commands supplied by peer messages.
-fn bounded_control(mut command: Command) -> Result<String, Failure> {
+fn bounded_control(command: Command) -> Result<String, Failure> {
+    bounded_control_limit(command, OUTPUT_LIMIT)
+}
+
+fn bounded_control_limit(mut command: Command, cap: usize) -> Result<String, Failure> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -80,10 +86,8 @@ fn bounded_control(mut command: Command) -> Result<String, Failure> {
         });
     };
     let reader = thread::Builder::new().spawn(move || {
-        let mut data = Vec::with_capacity(OUTPUT_LIMIT + 1);
-        stdout
-            .take((OUTPUT_LIMIT + 1) as u64)
-            .read_to_end(&mut data)?;
+        let mut data = Vec::with_capacity(cap + 1);
+        stdout.take((cap + 1) as u64).read_to_end(&mut data)?;
         Ok::<_, io::Error>(data)
     });
     let reader = match reader {
@@ -112,7 +116,7 @@ fn bounded_control(mut command: Command) -> Result<String, Failure> {
     let bytes = bytes
         .ok_or(Failure::Preflight)?
         .map_err(|_| Failure::Preflight)?;
-    if !status.is_some_and(|status| status.success()) || bytes.len() > OUTPUT_LIMIT {
+    if !status.is_some_and(|status| status.success()) || bytes.len() > cap {
         return Err(Failure::Preflight);
     }
     String::from_utf8(bytes).map_err(|_| Failure::Preflight)
@@ -206,16 +210,7 @@ impl DockerLease {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(&self.docker);
-        command
-            .arg("--config")
-            .arg(&self.config)
-            .args(["--host", "unix:///var/run/docker.sock"])
-            .env_clear()
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .env("HOME", &self.config)
-            .env("LANG", "C");
-        command
+        host_command(&self.docker, &self.config)
     }
 
     fn inspect(&self) -> Result<ContainerState, Failure> {
@@ -363,6 +358,480 @@ impl DockerLease {
     }
 }
 
+const FACTORY_LABEL: &str = "org.axon.factory";
+const FACTORY_VERSION: &str = "offline-v1";
+const SCRATCH: &str = "rw,nosuid,nodev,noexec,size=32m,mode=1777";
+const INSPECT_LIMIT: usize = 64 << 10;
+const INSPECT_FORMAT: &str = r#"{"id":{{json .Id}},"image":{{json .Image}},"name":{{json .Name}},"path":{{json .Path}},"args":{{json .Args}},"config":{{json .Config}},"host":{{json .HostConfig}},"mounts":{{json .Mounts}},"state":{{json .State}}}"#;
+const IMAGE_FORMAT: &str = r#"{"id":{{json .Id}},"os":{{json .Os}},"volumes":{{json .Config.Volumes}},"env":{{json .Config.Env}},"ports":{{json .Config.ExposedPorts}}}"#;
+
+fn host_command(docker: &Path, config: &Path) -> Command {
+    let mut command = Command::new(docker);
+    command
+        .arg("--config")
+        .arg(config)
+        .args(["--host", "unix:///var/run/docker.sock"])
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", config)
+        .env("LANG", "C");
+    command
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FactoryError {
+    InvalidConfig,
+    UnsupportedDaemon,
+    ImageRejected,
+    PolicyRejected,
+    Supervision(Failure),
+    /// Nonsecret ownership label for explicit trusted-host recovery. Never
+    /// retry an ambiguously created object or remove one lacking exact label.
+    CleanupUnverified {
+        lease: String,
+    },
+}
+
+/// Trusted local configuration only; never construct from ACP messages.
+/// No credentials, volumes, ports, network, arbitrary Docker flags or shell.
+pub struct OfflineFactory {
+    docker: PathBuf,
+    config: PathBuf,
+    image: String,
+    entrypoint: String,
+    arguments: Vec<String>,
+}
+
+fn empty_private_config(path: &Path) -> bool {
+    path.is_absolute()
+        && path.file_name().and_then(|s| s.to_str()) == Some("docker-config")
+        && std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o077 == 0)
+        && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+}
+
+fn fresh_lease() -> Result<String, FactoryError> {
+    // Kernel CSPRNG in the trusted host namespace; no time/PID fallback.
+    let mut source =
+        std::fs::File::open("/dev/urandom").map_err(|_| FactoryError::InvalidConfig)?;
+    if !source
+        .metadata()
+        .is_ok_and(|m| m.file_type().is_char_device())
+    {
+        return Err(FactoryError::InvalidConfig);
+    }
+    let mut bytes = [0u8; 16];
+    source
+        .read_exact(&mut bytes)
+        .map_err(|_| FactoryError::InvalidConfig)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn empty(value: &Value) -> bool {
+    value.is_null()
+        || value.as_array().is_some_and(Vec::is_empty)
+        || value.as_object().is_some_and(serde_json::Map::is_empty)
+}
+
+fn exact_strings(value: &Value, expected: &[&str]) -> bool {
+    let Some(values) = value.as_array() else {
+        return false;
+    };
+    values.len() == expected.len()
+        && expected
+            .iter()
+            .all(|s| values.iter().filter(|v| v.as_str() == Some(*s)).count() == 1)
+}
+
+fn permitted_image_env(value: &Value) -> bool {
+    if value.is_null() {
+        return true;
+    }
+    let Some(values) = value.as_array() else {
+        return false;
+    };
+    let mut names = std::collections::BTreeSet::new();
+    values.iter().all(|v| {
+        v.as_str()
+            .and_then(|s| s.split_once('='))
+            .is_some_and(|(name, _)| matches!(name, "PATH" | "HOME" | "LANG") && names.insert(name))
+    })
+}
+
+fn image_policy(value: &Value, image: &str) -> bool {
+    value["id"] == image
+        && value["os"] == "linux"
+        && empty(&value["volumes"])
+        && empty(&value["ports"])
+        && permitted_image_env(&value["env"])
+}
+
+fn owned_id(value: &Value, name: &str, label: &str) -> Option<String> {
+    let id = value["id"].as_str()?;
+    if lowercase_hex(id, 64)
+        && value["name"] == format!("/{name}")
+        && value["config"]["Labels"]["org.axon.lease"] == label
+        && value["config"]["Labels"][FACTORY_LABEL] == FACTORY_VERSION
+    {
+        Some(id.into())
+    } else {
+        None
+    }
+}
+
+fn created_policy(
+    value: &Value,
+    id: &str,
+    image: &str,
+    name: &str,
+    label: &str,
+    entry: &str,
+    args: &[String],
+) -> bool {
+    let c = &value["config"];
+    let h = &value["host"];
+    let s = &value["state"];
+    let env = ["PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp", "LANG=C"];
+    let args_value = serde_json::json!(args);
+    let security = h["SecurityOpt"].as_array().is_some_and(|v| {
+        v.len() == 1
+            && matches!(
+                v[0].as_str(),
+                Some("no-new-privileges" | "no-new-privileges=true")
+            )
+    });
+    let mounts = value["mounts"].as_array().is_some_and(|m| {
+        m.iter()
+            .all(|v| v["Type"] == "tmpfs" && v["Destination"] == "/tmp")
+    });
+    let limits = h["Ulimits"].as_array().is_some_and(|v| {
+        v.len() == 2
+            && v.iter()
+                .any(|u| u["Name"] == "nofile" && u["Soft"] == 64 && u["Hard"] == 64)
+            && v.iter()
+                .any(|u| u["Name"] == "core" && u["Soft"] == 0 && u["Hard"] == 0)
+    });
+    let masked = h["MaskedPaths"].as_array().is_some_and(|v| {
+        ["/proc/kcore", "/proc/keys", "/sys/firmware"]
+            .iter()
+            .all(|path| v.iter().any(|item| item.as_str() == Some(*path)))
+    });
+    let readonly = h["ReadonlyPaths"].as_array().is_some_and(|v| {
+        ["/proc/sys", "/proc/sysrq-trigger"]
+            .iter()
+            .all(|path| v.iter().any(|item| item.as_str() == Some(*path)))
+    });
+    masked
+        && readonly
+        && owned_id(value, name, label).as_deref() == Some(id)
+        && value["image"] == image
+        && value["path"] == entry
+        && value["args"] == args_value
+        && c["Entrypoint"] == serde_json::json!([entry])
+        && c["Cmd"] == args_value
+        && c["User"] == "65532:65532"
+        && c["WorkingDir"] == "/tmp"
+        && c["OpenStdin"] == true
+        && c["Tty"] == false
+        && exact_strings(&c["Env"], &env)
+        && empty(&c["Volumes"])
+        && empty(&c["ExposedPorts"])
+        && (c["Healthcheck"].is_null() || c["Healthcheck"]["Test"] == serde_json::json!(["NONE"]))
+        && s["Status"] == "created"
+        && s["Running"] == false
+        && s["Pid"] == 0
+        && h["Runtime"] == "runc"
+        && h["NetworkMode"] == "none"
+        && h["IpcMode"] == "private"
+        && h["CgroupnsMode"] == "private"
+        && matches!(h["PidMode"].as_str(), Some("" | "private"))
+        && matches!(h["UTSMode"].as_str(), Some("" | "private"))
+        && h["UsernsMode"] == ""
+        && h["ReadonlyRootfs"] == true
+        && h["Privileged"] == false
+        && h["Memory"] == 268435456
+        && h["MemorySwap"] == 268435456
+        && h["PidsLimit"] == 64
+        && h["NanoCpus"] == 500000000
+        && h["ShmSize"] == 4194304
+        && limits
+        && security
+        && h["CapDrop"]
+            .as_array()
+            .is_some_and(|v| v.len() == 1 && matches!(v[0].as_str(), Some("ALL" | "CAP_ALL")))
+        && h["Tmpfs"] == serde_json::json!({"/tmp":SCRATCH})
+        && mounts
+        && h["LogConfig"]["Type"] == "none"
+        && empty(&h["LogConfig"]["Config"])
+        && h["RestartPolicy"]["Name"] == "no"
+        && h["PublishAllPorts"] == false
+        && h["AutoRemove"] == false
+        && [
+            "CapAdd",
+            "Binds",
+            "Devices",
+            "DeviceRequests",
+            "DeviceCgroupRules",
+            "PortBindings",
+            "Mounts",
+            "VolumesFrom",
+            "ExtraHosts",
+            "Links",
+            "GroupAdd",
+            "Dns",
+            "DnsOptions",
+            "DnsSearch",
+            "Sysctls",
+        ]
+        .iter()
+        .all(|k| empty(&h[*k]))
+        && (h["Init"].is_null() || h["Init"] == false)
+}
+
+impl OfflineFactory {
+    pub fn new(
+        docker: &Path,
+        config: &Path,
+        image: &str,
+        entrypoint: &str,
+        arguments: &[String],
+    ) -> Result<Self, FactoryError> {
+        if !matches!(
+            docker.to_str(),
+            Some("/usr/bin/docker" | "/usr/local/bin/docker")
+        ) || !empty_private_config(config)
+            || !image
+                .strip_prefix("sha256:")
+                .is_some_and(|s| lowercase_hex(s, 64))
+            || !entrypoint.starts_with('/')
+            || entrypoint.len() > 256
+            || entrypoint[1..].split('/').any(|p| {
+                p.is_empty()
+                    || matches!(p, "." | "..")
+                    || !p
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            })
+            || arguments.len() > 16
+            || arguments
+                .iter()
+                .any(|a| a.len() > 512 || !a.bytes().all(|b| b.is_ascii_graphic() || b == b' '))
+            || arguments.iter().map(String::len).sum::<usize>() > 4096
+        {
+            return Err(FactoryError::InvalidConfig);
+        }
+        Ok(Self {
+            docker: docker.into(),
+            config: config.into(),
+            image: image.into(),
+            entrypoint: entrypoint.into(),
+            arguments: arguments.to_vec(),
+        })
+    }
+    fn command(&self) -> Command {
+        host_command(&self.docker, &self.config)
+    }
+    fn inspect(&self, id: &str) -> Result<Value, Failure> {
+        let mut cmd = self.command();
+        cmd.args(["container", "inspect", "--format", INSPECT_FORMAT, id]);
+        serde_json::from_str(&bounded_control_limit(cmd, INSPECT_LIMIT)?)
+            .map_err(|_| Failure::Preflight)
+    }
+    fn preflight(&self) -> Result<(), FactoryError> {
+        if !empty_private_config(&self.config) {
+            return Err(FactoryError::InvalidConfig);
+        }
+        let mut cmd = self.command();
+        cmd.args(["info","--format","{{.OSType}} {{.MemoryLimit}} {{.SwapLimit}} {{.CPUCfsQuota}} {{.PidsLimit}} {{json .SecurityOptions}}"]);
+        let out = bounded_control(cmd).map_err(|_| FactoryError::UnsupportedDaemon)?;
+        let Some(security) = out.trim().strip_prefix("linux true true true true ") else {
+            return Err(FactoryError::UnsupportedDaemon);
+        };
+        let options: Vec<String> =
+            serde_json::from_str(security).map_err(|_| FactoryError::UnsupportedDaemon)?;
+        if !options
+            .iter()
+            .any(|s| s == "name=seccomp,profile=builtin" || s == "name=seccomp,profile=default")
+        {
+            return Err(FactoryError::UnsupportedDaemon);
+        }
+        let mut cmd = self.command();
+        cmd.args(["image", "inspect", "--format", IMAGE_FORMAT, &self.image]);
+        let image: Value = serde_json::from_str(
+            &bounded_control_limit(cmd, INSPECT_LIMIT).map_err(|_| FactoryError::ImageRejected)?,
+        )
+        .map_err(|_| FactoryError::ImageRejected)?;
+        if !image_policy(&image, &self.image) {
+            return Err(FactoryError::ImageRejected);
+        }
+        Ok(())
+    }
+    fn create(&self, name: &str, label: &str) -> Result<String, Failure> {
+        let mut cmd = self.command();
+        cmd.args([
+            "container",
+            "create",
+            "--pull=never",
+            "--name",
+            name,
+            "--label",
+        ])
+        .arg(format!("org.axon.lease={label}"))
+        .args([
+            "--label",
+            "org.axon.factory=offline-v1",
+            "--interactive",
+            "--runtime=runc",
+            "--network=none",
+            "--ipc=private",
+            "--cgroupns=private",
+            "--user=65532:65532",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges=true",
+            "--read-only",
+            "--pids-limit=64",
+            "--memory=256m",
+            "--memory-swap=256m",
+            "--cpus=0.5",
+            "--shm-size=4m",
+            "--ulimit",
+            "nofile=64:64",
+            "--ulimit",
+            "core=0:0",
+            "--tmpfs",
+        ])
+        .arg(format!("/tmp:{SCRATCH}"))
+        .args([
+            "--env",
+            "PATH=/usr/local/bin:/usr/bin:/bin",
+            "--env",
+            "HOME=/tmp",
+            "--env",
+            "LANG=C",
+            "--log-driver=none",
+            "--restart=no",
+            "--no-healthcheck",
+            "--workdir=/tmp",
+            "--entrypoint",
+            &self.entrypoint,
+            &self.image,
+        ])
+        .args(&self.arguments);
+        let out = bounded_control(cmd)?;
+        let id = out.trim();
+        if !lowercase_hex(id, 64) {
+            return Err(Failure::Preflight);
+        }
+        Ok(id.into())
+    }
+
+    fn absence(&self, id: &str) -> bool {
+        let mut cmd = self.command();
+        cmd.args(["container", "ls", "--all", "--no-trunc", "--filter"])
+            .arg(format!("id={id}"))
+            .args(["--format", "{{.ID}}"]);
+        bounded_control(cmd).is_ok_and(|s| s.trim().is_empty())
+    }
+
+    /// Only a validated exact identity can be removed. Never remove by name,
+    /// label filter or prefix; anonymous volumes created by a rejected image
+    /// are owned by this exact object.
+    fn cleanup(&self, id: &str, name: &str, label: &str) -> bool {
+        if self.absence(id) {
+            return true;
+        }
+        if self
+            .inspect(id)
+            .ok()
+            .and_then(|v| owned_id(&v, name, label))
+            .as_deref()
+            != Some(id)
+        {
+            return false;
+        }
+        let mut cmd = self.command();
+        cmd.args(["container", "rm", "--force", "--volumes", id]);
+        let result = bounded_control(cmd);
+        result != Err(Failure::CleanupUnverified) && self.absence(id)
+    }
+
+    /// Blocking trusted owner operation. Never a UI or protocol callback.
+    /// Explicit local image only and no real provider/network/auth. On any
+    /// ambiguous creation/cleanup the label is returned; do not auto retry.
+    pub fn run<T, F>(self, wall: Duration, work: F) -> Result<T, FactoryError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(StdioClient<&'a mut ChildStdout, ChildStdin>) -> Result<T, Failure>
+            + Send
+            + 'static,
+    {
+        if wall.is_zero() || wall > MAX_WALL {
+            return Err(FactoryError::InvalidConfig);
+        }
+        self.preflight()?;
+        let label = fresh_lease()?;
+        let name = format!("axon-offline-{label}");
+        let uncertain = || FactoryError::CleanupUnverified {
+            lease: label.clone(),
+        };
+        let id = match self.create(&name, &label) {
+            Ok(id) => id,
+            Err(_) => {
+                // A timed out daemon create may still commit later. Never
+                // assume absence from a failed command, or retry it.
+                if let Some(id) = self
+                    .inspect(&name)
+                    .ok()
+                    .and_then(|v| owned_id(&v, &name, &label))
+                {
+                    if self.cleanup(&id, &name, &label) {
+                        return Err(FactoryError::PolicyRejected);
+                    }
+                }
+                return Err(uncertain());
+            }
+        };
+        let accepted = self.inspect(&id).is_ok_and(|v| {
+            created_policy(
+                &v,
+                &id,
+                &self.image,
+                &name,
+                &label,
+                &self.entrypoint,
+                &self.arguments,
+            )
+        });
+        if !accepted {
+            return Err(if self.cleanup(&id, &name, &label) {
+                FactoryError::PolicyRejected
+            } else {
+                uncertain()
+            });
+        }
+        let lease = match DockerLease::from_inspected(&self.docker, &self.config, &id, &label) {
+            Ok(lease) => lease,
+            Err(_) => {
+                return Err(if self.cleanup(&id, &name, &label) {
+                    FactoryError::PolicyRejected
+                } else {
+                    uncertain()
+                })
+            }
+        };
+        let outcome = lease.run(wall, work);
+        if matches!(outcome, Err(Failure::CleanupUnverified)) {
+            return Err(uncertain());
+        }
+        // The existing supervisor cleans failed runs and independently
+        // verifies clean exit; the factory also removes successful containers.
+        if !self.cleanup(&id, &name, &label) {
+            return Err(uncertain());
+        }
+        outcome.map_err(FactoryError::Supervision)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,6 +866,103 @@ mod tests {
         );
         assert!(!lowercase_hex("-foo", 4));
         assert!(!lowercase_hex(&"A".repeat(64), 64));
+    }
+
+    #[test]
+    fn factory_image_and_created_policy_are_fail_closed() {
+        let image = format!("sha256:{}", "a".repeat(64));
+        let id = "b".repeat(64);
+        let label = "c".repeat(32);
+        let name = format!("axon-offline-{label}");
+        let args = vec!["acp".to_owned()];
+        let good = serde_json::json!({
+            "id":id,"image":image,"name":format!("/{name}"),"path":"/probe","args":["acp"],
+            "config":{"Labels":{"org.axon.lease":label,"org.axon.factory":"offline-v1"},
+                "Entrypoint":["/probe"],"Cmd":["acp"],"User":"65532:65532","WorkingDir":"/tmp",
+                "OpenStdin":true,"Tty":false,"Env":["PATH=/usr/local/bin:/usr/bin:/bin","HOME=/tmp","LANG=C"],
+                "Volumes":null,"ExposedPorts":null,"Healthcheck":{"Test":["NONE"]}},
+            "host":{"Runtime":"runc","NetworkMode":"none","IpcMode":"private","CgroupnsMode":"private",
+                "PidMode":"","UTSMode":"","UsernsMode":"","ReadonlyRootfs":true,"Privileged":false,
+                "Memory":268435456,"MemorySwap":268435456,"PidsLimit":64,"NanoCpus":500000000,
+                "ShmSize":4194304,"Ulimits":[{"Name":"nofile","Soft":64,"Hard":64},{"Name":"core","Soft":0,"Hard":0}],
+                "SecurityOpt":["no-new-privileges=true"],"CapDrop":["ALL"],"CapAdd":null,
+                "Tmpfs":{"/tmp":SCRATCH},"LogConfig":{"Type":"none","Config":{}},"RestartPolicy":{"Name":"no"},
+                "PublishAllPorts":false,"AutoRemove":false,"Binds":null,"Devices":null,"DeviceRequests":null,
+                "PortBindings":null,"Mounts":null,"VolumesFrom":null,"Init":null,"MaskedPaths":["/proc/kcore","/proc/keys","/sys/firmware"],"ReadonlyPaths":["/proc/sys","/proc/sysrq-trigger"]},
+            "mounts":[],"state":{"Status":"created","Running":false,"Pid":0}
+        });
+        let check = |v: &Value| created_policy(v, &id, &image, &name, &label, "/probe", &args);
+        assert!(check(&good));
+        for (section, key, untrusted) in [
+            ("host", "NetworkMode", serde_json::json!("host")),
+            ("host", "PidMode", serde_json::json!("host")),
+            ("host", "Privileged", serde_json::json!(true)),
+            ("host", "ReadonlyRootfs", serde_json::json!(false)),
+            ("host", "Memory", serde_json::json!(0)),
+            ("host", "PidsLimit", serde_json::json!(-1)),
+            (
+                "host",
+                "SecurityOpt",
+                serde_json::json!(["seccomp=unconfined"]),
+            ),
+            ("host", "CapAdd", serde_json::json!(["SYS_ADMIN"])),
+            ("host", "Binds", serde_json::json!(["/:/host"])),
+            ("host", "Devices", serde_json::json!([{}])),
+            ("host", "LogConfig", serde_json::json!({"Type":"json-file"})),
+            ("host", "Tmpfs", serde_json::json!({"/tmp":"rw"})),
+            ("config", "Env", serde_json::json!(["SECRET=synthetic"])),
+            ("config", "Volumes", serde_json::json!({"/secret":{}})),
+            ("config", "Entrypoint", serde_json::json!(["/bin/sh"])),
+            (
+                "config",
+                "Healthcheck",
+                serde_json::json!({"Test":["CMD","other"]}),
+            ),
+            ("state", "Status", serde_json::json!("running")),
+        ] {
+            let mut bad = good.clone();
+            bad[section][key] = untrusted;
+            assert!(!check(&bad), "{section}/{key}");
+        }
+        let mut bad = good.clone();
+        bad["mounts"] = serde_json::json!([{"Type":"bind","Destination":"/host"}]);
+        assert!(!check(&bad));
+        let mut bad = good.clone();
+        bad["config"]["Labels"]["org.axon.lease"] = serde_json::json!("wrong");
+        assert!(owned_id(&bad, &name, &label).is_none() && !check(&bad));
+        let image_config =
+            serde_json::json!({"id":image,"os":"linux","env":null,"volumes":null,"ports":null});
+        assert!(image_policy(&image_config, &image));
+        let mut bad = image_config.clone();
+        bad["env"] = serde_json::json!(["AXON_FORBIDDEN=synthetic"]);
+        assert!(!image_policy(&bad, &image));
+        let mut bad = image_config.clone();
+        bad["volumes"] = serde_json::json!({"/data":{}});
+        assert!(!image_policy(&bad, &image));
+    }
+
+    #[test]
+    fn factory_config_refuses_tags_shell_paths_and_nonprivate_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "axon-factory-config-test-{}",
+            fresh_lease().unwrap()
+        ));
+        let config = root.join("docker-config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let docker = Path::new("/usr/bin/docker");
+        let image = format!("sha256:{}", "a".repeat(64));
+        assert!(OfflineFactory::new(docker, &config, &image, "/probe", &["acp".into()]).is_ok());
+        assert!(OfflineFactory::new(docker, &config, "latest", "/probe", &[]).is_err());
+        assert!(OfflineFactory::new(docker, &config, &image, "/bin/../sh", &[]).is_err());
+        assert!(OfflineFactory::new(docker, &config, &image, "/bin/sh;cmd", &[]).is_err());
+        assert!(
+            OfflineFactory::new(docker, &config, &image, "/probe", &["bad\narg".into()]).is_err()
+        );
+        std::fs::write(config.join("config.json"), b"synthetic").unwrap();
+        assert!(OfflineFactory::new(docker, &config, &image, "/probe", &[]).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
