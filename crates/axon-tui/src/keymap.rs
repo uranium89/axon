@@ -35,8 +35,12 @@ impl KeyChord {
     }
 
     /// Return `true` for reserved/ambiguous terminal control chords that would
-    /// collide with Enter, Tab, Backspace, or the protected Ctrl+C copy/modal cancel.
+    /// collide with Enter, Tab, Backspace, the protected Ctrl+C copy/modal
+    /// cancel, or the bare F2–F12 feature keys.
     pub fn is_reserved(&self) -> bool {
+        if self.modifiers.is_empty() && matches!(self.code, KeyCode::F(2..=12)) {
+            return true;
+        }
         if self.modifiers == KeyModifiers::CONTROL {
             matches!(self.code, KeyCode::Char('c' | 'h' | 'i' | 'j' | 'm' | '['))
         } else {
@@ -73,7 +77,7 @@ impl KeyChord {
     /// Rejects bare printable characters (including `"f"`/`"F"`), Shift-only
     /// printable bindings (which would hijack uppercase typing), and reserved
     /// terminal control chords (`Ctrl+C`, `Ctrl+H`, `Ctrl+I`, `Ctrl+J`,
-    /// `Ctrl+M`, `Ctrl+[`).
+    /// `Ctrl+M`, `Ctrl+[`) and bare F2–F12 feature keys.
     pub fn parse(spec: &str) -> Option<Self> {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
@@ -109,6 +113,9 @@ impl KeyChord {
             }
         } else if k.chars().count() == 1 {
             let ch = k.chars().next()?;
+            if ch.is_control() {
+                return None;
+            }
             // Require Ctrl or Alt so bare and Shift-only printable keys always type.
             if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
                 return None;
@@ -283,6 +290,28 @@ impl ShortcutConfig {
         }
     }
 
+    /// CLI help from the same command IDs used by dispatch and the palette.
+    pub fn active_help(&self) -> String {
+        use BoundCommand::*;
+        let actions = [
+            (Save, "Save document"),
+            (Quit, "Quit (prompts when dirty)"),
+            (Undo, "Undo"),
+            (Redo, "Redo"),
+            (CopyLocal, "Copy selection (local)"),
+            (CutLocal, "Cut selection (local)"),
+            (PasteLocal, "Paste local clipboard"),
+            (OpenFilePicker, "Open file picker"),
+            (OpenCommandPalette, "Open command palette"),
+            (OpenSearch, "Search"),
+            (OpenReplace, "Replace"),
+        ];
+        actions
+            .iter()
+            .map(|(cmd, title)| format!("  {:<19} {title}\n", self.label_for(*cmd)))
+            .collect()
+    }
+
     /// Status-bar hint string derived directly from the active bindings.
     pub fn status_hint(&self, readonly: bool) -> String {
         if readonly {
@@ -363,7 +392,20 @@ mod tests {
 
         // Reject bare keys (including 'f'/'F'), Shift-only printable keys, and reserved chords.
         for rejected in [
-            "q", "f", "F", "Shift+A", "Shift+F", "Ctrl+C", "Ctrl+H", "Ctrl+I", "Ctrl+J", "Ctrl+M",
+            "q",
+            "f",
+            "F",
+            "Shift+A",
+            "Shift+F",
+            "Ctrl+C",
+            "Ctrl+H",
+            "Ctrl+I",
+            "Ctrl+J",
+            "Ctrl+M",
+            "F2",
+            "F6",
+            "F12",
+            "Alt+\u{1b}",
         ] {
             assert_eq!(KeyChord::parse(rejected), None, "should reject {rejected}");
         }
@@ -375,6 +417,10 @@ mod tests {
             KeyChord::parse("Ctrl+F"),
             Some(KeyChord::new(KeyCode::Char('f'), KeyModifiers::CONTROL))
         );
+        assert!(KeyChord::parse("Ctrl+F6").is_some());
+        assert!(cfg
+            .active_help()
+            .contains("Ctrl+W              Save document"));
         assert_eq!(
             KeyChord::parse("Alt+F"),
             Some(KeyChord::new(KeyCode::Char('f'), KeyModifiers::ALT))
