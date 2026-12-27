@@ -49,3 +49,15 @@ The target-only r-efi license has permissive alternatives but no archive
 license file; two Windows GNU architecture archives likewise lack notices.
 Neither transport testing nor this audit resolves GPUI/brand/public
 distribution gates under #2 and #20.
+
+### 2026-12-27: E03 portable regex graph supplement (#110)
+
+The existing locked registry packages regex 1.13.2, regex-automata 0.4.19,
+regex-syntax 0.8.12 (MIT OR Apache-2.0) and aho-corasick 1.1.5
+(Unlicense OR MIT) now enter the WASM and native server-test graphs through
+the portable core. Exact archive hashes and licenses unchanged; the local
+generator verified them and the full retained notices, including Unicode
+data terms for regex-syntax. No new package/source/version, no OS/runtime
+or process edge in WASM. The explicit reviewed WASM graph allowlist now
+includes these four only. Reachability is not linked binary size; continue
+actual browser build/smoke and release payload verification.
