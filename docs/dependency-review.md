@@ -1,0 +1,36 @@
+# AX-001 · Terminal and browser dependency review
+
+Reviewed 2026-12-27 from f8498f337329d9a822f5b9f78fffb7d903d2c830 with Rust 1.101.0 on Linux x86-64. Keep [#2](https://github.com/uranium89/axon/issues/2) and [#20](https://github.com/uranium89/axon/issues/20) open. No release authorization.
+
+## Evidence and reproduction
+
+[Inventory](dependencies.csv) covers 112 external Cargo.lock entries. Each row gives the exact version, registry, archive SHA-256, declared SPDX expression, target membership, evidence tier and versioned manifest. Axon workspace members use the project's [Apache-2.0 license](../LICENSE). Legacy MIT/Apache-2.0 and Apache-2.0/MIT declarations use OR in the inventory. Preserve AND and WITH conditions. Declarations alone do not settle bundled file rights.
+
+Use Python 3.11+ and the repository toolchain from a clean Linux checkout with the corresponding crates.io sparse index and cached archives. The generator reads only local data. No archive is extracted to disk. Review any new source or missing archive before updating the snapshot.
+
+```sh
+python3 -B scripts/audit_licenses.py --check
+python3 -B -m unittest discover -s scripts -p test_audit_licenses.py -v
+```
+
+Omit --check to regenerate both files. Cargo tree uses normal and build edges, including proc macros, default features and exact targets. A 1 means reachable, including build inputs. It does not prove code is linked. Zero in both columns includes optional, platform-specific and other locked packages.
+
+| Graph | External packages | Evidence |
+|---|---:|---|
+| axon-cli · x86_64-unknown-linux-gnu | 87 | All archives checked |
+| axon-web · wasm32-unknown-unknown | 5 | Ropey, smallvec, str_indices, unicode-segmentation, unicode-width. All five also in Linux |
+| Entire lock | 112 | 102 cached archives match checksums. Ten manifest-only rows |
+
+[Third-party notices](../THIRD_PARTY_NOTICES.txt) groups identical texts by package path after normalizing line endings and trailing whitespace. It includes available license alternatives and nested LICENSE, LICENCE, NOTICE, COPYRIGHT and COPYING files. Review this conservative set before selecting obligations. No automatic permissive-license verdict, vulnerability scan or signed SBOM is implied.
+
+## Manual file review
+
+- ident_case 1.0.1 declares MIT OR Apache-2.0 but its packaged LICENSE contains MIT permission text only. Retain MIT terms. foldhash 0.2.0 carries the Zlib notice from Orson Peters. Preserve the notice and mark modified source. rustix 1.1.7 and linux-raw-sys 0.12.1 explicitly offer MIT separately in COPYRIGHT. The GPLv2 reference in the optional LLVM exception is conditional.
+- unicode-ident 1.0.27 requires Unicode-3.0 **and** the chosen MIT or Apache terms. regex-syntax 0.8.12 has a separate Unicode data agreement. Tree-sitter 0.26.13 includes a composite ICU/Unicode license with additional third-party notices in src/unicode/LICENSE. Retain the entire file. Confirm Unicode table provenance and applicable data terms for width and segmentation before distribution.
+- axon-syntax uses tree-sitter-rust 0.24.2's generated parser and queries/highlights.scm through HIGHLIGHTS_QUERY. Its MIT notice credits Maxim Sokolov. These assets are native only. The tracked project contains no separate bundled fonts, icons, screenshots or grammar files. Terminal fonts are supplied by the user's environment. rust-analyzer is external and opt-in.
+- Ten declarations transcribed from the linked docs.rs Cargo.toml pages are held fixed in MANIFEST_ONLY. The local cache lacks crossterm_winapi, redox_syscall, wasi, three winapi packages and two versions each of windows-link and windows-sys. No license text verification is claimed for these. Windows GNU import libraries in particular need separate provenance checks. Before Windows distribution capture the actual MSVC graph with Cargo tree, verify the corresponding archives and nested notices, then remove reviewed exceptions and regenerate. Repeat the graph review on macOS.
+- Before shipping, inspect file headers and generated/bundled code beyond the filename scan, account for Rust runtime and native libraries, decide required notices and include the reviewed set in each ZIP and web delivery. The #51 pilot bundle currently carries the project LICENSE only. Review advisories and attach a release SBOM. No external code or license choice was changed here.
+
+## Naming risk
+
+Read-only checks on 2026-12-27 found [axon 0.3.0](https://index.crates.io/ax/on/axon) already registered on crates.io and [another developer CLI](https://github.com/harshkedia177/axon) using `axon analyze`. GitHub names are owner-scoped. [Axon Framework](https://github.com/AxonIQ/AxonFramework), [npm axon](https://registry.npmjs.org/axon/latest) and [PyPI axon](https://pypi.org/project/axon/) are further collision signals. A missing local PATH command or missing crate index entry for axon-cli does not reserve a name. Keep publishing disabled and use explicit local paths. Before public distribution, select a distinct brand and executable, check registries and package managers again, and obtain jurisdiction-specific trademark review. No trademark clearance or reservation was performed.
