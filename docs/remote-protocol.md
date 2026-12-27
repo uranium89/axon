@@ -426,3 +426,36 @@ Each runtime launch chooses a fresh kernel-random session identifier and
 embeds only that public decimal binding in the fixed HTML. A stale page from
 an older authority cannot reuse its pending request against a new authority.
 The host document cap is enforced by the authoritative protocol, not just UI.
+
+## Owner-selected file and explicit new-copy export (#92)
+
+Linux trusted local mount namespace only; no remote filesystem API. From a
+private interactive terminal, the owner can explicitly choose one small source:
+
+```sh
+cargo run -p axon-server --locked --bin axon-local-preview -- \
+  target/wasm32-unknown-unknown/release/axon_web.wasm \
+  --file /trusted/local/folder relative/source.txt new-copy.txt
+```
+
+Root is a pinned directory capability; source must be a bounded regular
+singly-linked valid UTF-8 file, no symlink, mount crossing, or escape. No
+source pathname/content in static HTML, URLs, logs, or credential handoff.
+Browser edits change only RAM. Enter in owner terminal issues fresh ticket.
+Type `review` to see confirmed revision, exact byte size and SHA-256 of the
+new copy (not unsent browser draft); type `confirm` deliberately to export
+that one reviewed revision, or `cancel` to discard approval. Any changed
+revision/hash refuses without publishing. Output is a single distinct
+basename in the pinned root, never overwrite source/existing file/symlink.
+Stage exact bytes (including BOM and CRLF) in a private mode-0600 anonymous
+Linux O_TMPFILE inode, sync it, revalidate under authority mutation lock,
+atomically link the exact inode via verified procfs with no-clobber semantics.
+No named temp or unsafe fallback where unsupported. A directory-sync failure
+after link reports already-published uncertainty, not a retry. Source and
+in-memory edits are retained on refusal. Export is a copy, not original
+save, persistent draft recovery, or cross-device auth.
+
+The native server participates in the actual Chrome transport test even though
+the browser has no Cargo dependency on that server. The CI impact selector
+therefore selects the browser gate for server-only changes as well; CLI-only
+and unrelated crates retain their existing scoped paths.
