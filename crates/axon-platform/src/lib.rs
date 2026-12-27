@@ -160,6 +160,10 @@ pub enum RecoveryError {
     InvalidKey(String),
     PermissionDenied(String),
     Corrupt(String),
+    /// V1/V2 records protect payload, not metadata. Explicit inspection only.
+    LegacyUnverified,
+    /// The rename/removal occurred, but directory durability or identity could not be verified.
+    MutationUnverified,
     Io(String),
 }
 
@@ -278,6 +282,20 @@ pub fn validate_recovery_key(doc_key: &str) -> Result<(), RecoveryError> {
             "key must contain only ASCII [A-Za-z0-9._-] without '..'".into(),
         ));
     }
+    // Windows reserves these basenames even with extensions. Reject
+    // consistently on all platforms so a journal key stays portable.
+    let stem = doc_key
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+    {
+        return Err(RecoveryError::InvalidKey("reserved device basename".into()));
+    }
     Ok(())
 }
 
@@ -349,7 +367,20 @@ mod tests {
     #[test]
     fn validate_recovery_key_blocks_traversal() {
         assert!(validate_recovery_key("doc-01.rs_bak").is_ok());
-        for bad in ["", ".", "..", "../secret", "a/b", "a\\b", "a\0b", "a..b"] {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../secret",
+            "a/b",
+            "a\\b",
+            "a\0b",
+            "a..b",
+            "NUL",
+            "con.txt",
+            "Com1",
+            "Lpt9.backup",
+        ] {
             assert!(
                 validate_recovery_key(bad).is_err(),
                 "expected rejection for {bad:?}"
