@@ -40,6 +40,11 @@ the result without discarding any open tabs; the bounded I/O may finish but
 a stale result cannot replace the workspace. The actual smoke uses synthetic
 focused GPUI key events after the first native window frame, verifies
 edit/undo/split, open/cancel, asynchronous exact CRLF/Unicode fixture loading
-and prior dirty tab retention, then exits the disposable window.
+and prior dirty tab retention. Save serializes a shared immutable rope snapshot
+on a background worker, updates the on-disk baseline only to the completed
+revision, and leaves later edits dirty. Close/discard of a saving tab and
+window close while a save is active are refused. The same smoke checks typing
+while saving, a second save, and an external on-disk conflict without
+overwriting the external file, then exits the disposable window.
 No OS IME, graphical accessibility, actual native portal chooser test, syntax rendering,
 hardware GPU, HiDPI or cross-platform acceptance is claimed yet.

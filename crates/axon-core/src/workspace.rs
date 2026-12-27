@@ -1,11 +1,13 @@
 //! Frontend-neutral multi-tab/two-pane session for the desktop adapter.
 //! Storage is explicit and caller-owned. No renderer, native GUI, picker,
 //! background I/O, or permission grant is hidden in the workspace model.
+use crate::persistence::save_bytes_to_fs;
 use crate::{
-    save_to_fs, BaseVersion, Command, DocumentId, Editor, EditorError, HistoryLimits,
-    PersistenceError, Revision, SavedState, ViewId, ViewSnapshot,
+    BaseVersion, Command, DocumentId, Editor, EditorError, HistoryLimits, PersistenceError,
+    Revision, SavedState, TextBuffer, ViewId, ViewSnapshot,
 };
 use axon_platform::{Durability, FileSystem, LoadedFile, SaveOutcome, SymlinkPolicy};
+use std::sync::Arc;
 
 pub const MAX_WORKSPACE_TABS: usize = 16;
 pub const MAX_WORKSPACE_FILE_BYTES: usize = 128 * 1024 * 1024;
@@ -26,6 +28,8 @@ pub enum WorkspaceError {
     SinglePane,
     ReadOnly,
     StaleClose,
+    SaveInProgress,
+    StaleSave,
     ViewportLimit,
 }
 impl From<EditorError> for WorkspaceError {
@@ -69,11 +73,50 @@ struct Tab {
     focused: ViewId,
 }
 
+/// An opaque, one-use save job holding a structurally shared text snapshot.
+/// Run outside the UI thread; always return its completion to the same workspace.
+pub struct PreparedWorkspaceSave {
+    ticket: Arc<()>,
+    document: DocumentId,
+    revision: Revision,
+    text: TextBuffer,
+    saved: SavedState,
+}
+
+/// Result of a prepared save. Only executing the job can produce one.
+pub struct CompletedWorkspaceSave {
+    ticket: Arc<()>,
+    document: DocumentId,
+    saved: SavedState,
+    outcome: Result<SaveOutcome, PersistenceError>,
+}
+
+impl PreparedWorkspaceSave {
+    pub fn execute(self, fs: &mut dyn FileSystem) -> CompletedWorkspaceSave {
+        let mut saved = self.saved;
+        let outcome = save_bytes_to_fs(
+            fs,
+            self.text.to_string().into_bytes(),
+            self.revision,
+            &mut saved,
+            SymlinkPolicy::Reject,
+            Durability::SyncFile,
+        );
+        CompletedWorkspaceSave {
+            ticket: self.ticket,
+            document: self.document,
+            saved,
+            outcome,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct WorkspaceEditor {
     editor: Editor,
     tabs: Vec<Tab>,
     active: Option<DocumentId>,
+    pending_save: Option<(DocumentId, Arc<()>)>,
 }
 
 impl WorkspaceEditor {
@@ -374,28 +417,66 @@ impl WorkspaceEditor {
         }
         Ok(self.editor.view_snapshot(view, start..end)?)
     }
-    /// Save only the requested tab with existing conflict/no-clobber policy.
-    /// Failure preserves memory, selection, scroll and saved baseline.
+    /// At most one save can be in flight; edits remain available while the
+    /// worker serializes/writes the immutable snapshot. Closing its tab is
+    /// blocked until completion so an in-flight write cannot outlive a discard.
+    pub fn prepare_save(
+        &mut self,
+        document: DocumentId,
+    ) -> Result<PreparedWorkspaceSave, WorkspaceError> {
+        if self.pending_save.is_some() {
+            return Err(WorkspaceError::SaveInProgress);
+        }
+        let index = self.index(document)?;
+        let tab = &self.tabs[index];
+        if tab.readonly {
+            return Err(WorkspaceError::ReadOnly);
+        }
+        let doc = self.editor.document(document)?;
+        let ticket = Arc::new(());
+        let job = PreparedWorkspaceSave {
+            ticket: ticket.clone(),
+            document,
+            revision: doc.revision(),
+            text: doc.buffer().clone(),
+            saved: tab.saved.clone(),
+        };
+        self.pending_save = Some((document, ticket));
+        Ok(job)
+    }
+    pub fn saving_document(&self) -> Option<DocumentId> {
+        self.pending_save.as_ref().map(|(id, _)| *id)
+    }
+    /// Success advances the disk baseline to the actual written snapshot,
+    /// never to any newer in-memory revision. Failure leaves the baseline intact.
+    pub fn finish_save(
+        &mut self,
+        completion: CompletedWorkspaceSave,
+    ) -> Result<SaveOutcome, WorkspaceError> {
+        if !self.pending_save.as_ref().is_some_and(|(id, ticket)| {
+            *id == completion.document && Arc::ptr_eq(ticket, &completion.ticket)
+        }) {
+            return Err(WorkspaceError::StaleSave);
+        }
+        self.pending_save = None;
+        let index = self.index(completion.document)?;
+        let outcome = completion.outcome?;
+        self.tabs[index].saved = completion.saved;
+        Ok(outcome)
+    }
+    /// Synchronous callers use the identical snapshot/commit protocol.
     pub fn save(
         &mut self,
         fs: &mut dyn FileSystem,
         document: DocumentId,
     ) -> Result<SaveOutcome, WorkspaceError> {
-        let index = self.index(document)?;
-        let tab = &mut self.tabs[index];
-        if tab.readonly {
-            return Err(WorkspaceError::ReadOnly);
-        }
-        let doc = self.editor.document(document)?;
-        Ok(save_to_fs(
-            fs,
-            doc,
-            &mut tab.saved,
-            SymlinkPolicy::Reject,
-            Durability::SyncFile,
-        )?)
+        let job = self.prepare_save(document)?;
+        self.finish_save(job.execute(fs))
     }
     pub fn request_close(&mut self, document: DocumentId) -> Result<CloseTab, WorkspaceError> {
+        if self.saving_document() == Some(document) {
+            return Err(WorkspaceError::SaveInProgress);
+        }
         let index = self.index(document)?;
         let doc = self.editor.document(document)?;
         if self.tabs[index].saved.is_dirty(doc) {
@@ -413,6 +494,9 @@ impl WorkspaceEditor {
         document: DocumentId,
         revision: Revision,
     ) -> Result<(), WorkspaceError> {
+        if self.saving_document() == Some(document) {
+            return Err(WorkspaceError::SaveInProgress);
+        }
         let index = self.index(document)?;
         let doc = self.editor.document(document)?;
         if doc.revision() != revision || !self.tabs[index].saved.is_dirty(doc) {
@@ -625,5 +709,87 @@ mod tests {
                 .unwrap()
                 .dirty
         );
+    }
+    #[test]
+    fn background_save_advances_only_written_revision_and_blocks_discard() {
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file("a", b"old".to_vec());
+        let mut workspace = WorkspaceEditor::new();
+        let a = workspace.open_path(&fs, "a").unwrap();
+        let view = workspace.active_view().unwrap();
+        workspace
+            .dispatch(view, Command::Move(Movement::DocEnd))
+            .unwrap();
+        workspace
+            .dispatch(view, Command::Insert(" first".into()))
+            .unwrap();
+        let revision = workspace.editor().document(a).unwrap().revision();
+        let save = workspace.prepare_save(a).unwrap();
+        assert!(matches!(
+            workspace.prepare_save(a),
+            Err(WorkspaceError::SaveInProgress)
+        ));
+        assert_eq!(
+            workspace.request_close(a),
+            Err(WorkspaceError::SaveInProgress)
+        );
+        assert_eq!(
+            workspace.confirm_discard(a, revision),
+            Err(WorkspaceError::SaveInProgress)
+        );
+        workspace
+            .dispatch(view, Command::Insert(" second".into()))
+            .unwrap();
+        workspace.finish_save(save.execute(&mut fs)).unwrap();
+        assert_eq!(fs.raw_bytes("a"), Some(b"old first".as_slice()));
+        assert_eq!(
+            workspace.editor().document(a).unwrap().text(),
+            "old first second"
+        );
+        assert!(workspace.tabs()[0].dirty);
+        workspace.save(&mut fs, a).unwrap();
+        assert_eq!(fs.raw_bytes("a"), Some(b"old first second".as_slice()));
+        assert!(!workspace.tabs()[0].dirty);
+    }
+    #[test]
+    fn background_conflict_keeps_baseline_and_releases_ticket() {
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file("a", b"old".to_vec());
+        let mut workspace = WorkspaceEditor::new();
+        let a = workspace.open_path(&fs, "a").unwrap();
+        let view = workspace.active_view().unwrap();
+        workspace
+            .dispatch(view, Command::Insert("x".into()))
+            .unwrap();
+        let save = workspace.prepare_save(a).unwrap();
+        fs.seed_file("a", b"external".to_vec());
+        assert!(workspace.finish_save(save.execute(&mut fs)).is_err());
+        assert!(workspace.saving_document().is_none());
+        assert_eq!(fs.raw_bytes("a"), Some(b"external".as_slice()));
+        assert!(workspace.tabs()[0].dirty);
+        assert!(workspace.save(&mut fs, a).is_err());
+        assert_eq!(workspace.editor().document(a).unwrap().text(), "xold");
+    }
+    #[test]
+    fn foreign_completion_cannot_release_or_change_pending_save() {
+        let mut fs_a = MemoryFileSystem::new();
+        let mut fs_b = MemoryFileSystem::new();
+        fs_a.seed_file("same", b"a".to_vec());
+        fs_b.seed_file("same", b"b".to_vec());
+        let mut a = WorkspaceEditor::new();
+        let mut b = WorkspaceEditor::new();
+        let a_id = a.open_path(&fs_a, "same").unwrap();
+        let b_id = b.open_path(&fs_b, "same").unwrap();
+        assert_eq!(a_id, b_id);
+        let a_job = a.prepare_save(a_id).unwrap();
+        let b_job = b.prepare_save(b_id).unwrap();
+        assert_eq!(
+            a.finish_save(b_job.execute(&mut fs_b)),
+            Err(WorkspaceError::StaleSave)
+        );
+        assert_eq!(a.saving_document(), Some(a_id));
+        a.finish_save(a_job.execute(&mut fs_a)).unwrap();
+        assert_eq!(a.saving_document(), None);
+        assert_eq!(fs_a.raw_bytes("same"), Some(b"a".as_slice()));
     }
 }
