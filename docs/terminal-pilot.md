@@ -1,6 +1,6 @@
 # Axon private terminal pilot
 
-Use a disposable copy of an existing UTF-8 file in a real terminal. These unsigned native builds are for internal evaluation. Do not redistribute them. No admin access, installer or background service is needed. Optional deep-dive links in this guide refer to files in the source checkout at the commit recorded in BUILD.json; they are not separate members of the pilot ZIP.
+Use a disposable copy of an existing UTF-8 file in a real terminal. These unsigned native builds are for internal evaluation. Do not redistribute them. No admin access, installer or background service is needed. The LSP and recovery guides are included in the pilot ZIP. Other optional source links (such as agent-isolation.md) refer to the source checkout at the commit recorded in BUILD.json.
 
 ## Build and verify
 
