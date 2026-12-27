@@ -31,7 +31,7 @@ impl LocalClipboard {
     pub fn is_empty(&self) -> bool {
         self.text.is_none()
     }
-    fn selected(editor: &Editor, view: ViewId) -> Result<String, ClipboardError> {
+    pub(crate) fn selected(editor: &Editor, view: ViewId) -> Result<String, ClipboardError> {
         let view = editor.view(view).map_err(ClipboardError::Editor)?;
         if view.selections.as_slice().len() != 1 {
             return Err(ClipboardError::MultipleSelections);
