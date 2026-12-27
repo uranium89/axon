@@ -5,9 +5,10 @@ const $ = id => document.getElementById(id);
 const status = message => { $("status").textContent = message; };
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", {fatal:true, ignoreBOM:true});
-const maxFrame = 1 << 20, maxDoc = 20 * maxFrame;
+const maxFrame = 1 << 20, maxDoc = 20 * maxFrame, selectionLimit = 128 * 1024;
 let ownerMode = false;
 let wasm, socket = null, started = false, binding = null, offered = "";
+let selectionRaw = null, selectionRevision = null;
 function put(bytes) {
   if (bytes.byteLength > maxFrame) throw Error("Input exceeds frame bound");
   const ptr = wasm.axon_remote_input(bytes.byteLength);
@@ -26,6 +27,8 @@ function updateActions() {
   const open = socket?.readyState === WebSocket.OPEN;
   $("disconnect").disabled = socket === null;
   $("apply").disabled = state !== 3 || dirty || !open;
+  $("confirmed-selection").disabled = selectionRaw === null || $("apply").disabled;
+  $("use-selection").disabled = $("confirmed-selection").disabled;
   $("retry").disabled = state !== 5 || !open;
   $("keep").disabled = state !== 6 || !open;
   $("use-confirmed").disabled = !(open && (state === 6 || (state === 3 && dirty)));
@@ -33,8 +36,30 @@ function updateActions() {
   if ($("use-confirmed").disabled) $("discard-review").hidden = true;
   return {state,dirty};
 }
+const normalizeTextarea = text => text.replace(/\r\n?/g, "\n");
+function refreshSelection(raw, byteLength) {
+  const box = $("confirmed-selection");
+  if (raw === null || byteLength > selectionLimit) {
+    selectionRaw = null; selectionRevision = null;
+    if (box.value !== "") box.value = "";
+    $("selection-help").textContent = raw === null ? "No verified baseline yet."
+      : "Selection limited to 128 KiB; use the explicit byte-range form below.";
+    return;
+  }
+  const revision = wasm.axon_remote_revision();
+  if (selectionRaw !== raw || selectionRevision !== revision) {
+    selectionRaw = raw; selectionRevision = revision;
+    box.value = normalizeTextarea(raw);
+    box.setSelectionRange(0,0);
+  }
+  $("selection-help").textContent = "Select with keyboard or pointer, then use the range. No edit is sent.";
+}
 function view() {
-  try { $("confirmed").textContent = decoder.decode(call(4)); } catch { /* No verified baseline yet. */ }
+  try {
+    const bytes = call(4), raw = decoder.decode(bytes);
+    $("confirmed").textContent = raw;
+    refreshSelection(raw, bytes.byteLength);
+  } catch { refreshSelection(null,0); /* No verified baseline yet. */ }
   $("draft").textContent = decoder.decode(call(5));
   const {state,dirty} = updateActions();
   if (state === 3 && !dirty) status("Memory confirmed · revision " + wasm.axon_remote_revision());
@@ -160,6 +185,21 @@ $("confirm-discard").addEventListener("click", () => {
   $("discard-review").hidden = true;
   view(); $("start").focus();
 });
+$("use-selection").addEventListener("click", () => {
+  if ($("use-selection").disabled || selectionRaw === null) return;
+  const box = $("confirmed-selection");
+  try {
+    if (wasm.axon_remote_revision() !== selectionRevision || box.value !== normalizeTextarea(selectionRaw))
+      throw Error("Stale selection");
+    const range = decoder.decode(call(11, box.selectionStart, box.selectionEnd));
+    const match = /^(0|[1-9][0-9]*):(0|[1-9][0-9]*)$/.exec(range);
+    if (!match) throw Error("Invalid range");
+    $("start").value = match[1];
+    $("end").value = match[2];
+    status("Selected UTF-8 bytes " + range + " · review replacement · nothing sent");
+    $("replacement").focus();
+  } catch { status("Selection stale or not on a scalar boundary · nothing sent"); }
+});
 $("edit").addEventListener("submit", event => {
   event.preventDefault();
   if ($("apply").disabled) return;
@@ -171,7 +211,22 @@ $("edit").addEventListener("submit", event => {
     const rawStart = $("start").value, rawEnd = $("end").value;
     if (![rawStart,rawEnd].every(x => /^(0|[1-9][0-9]*)$/.test(x))) throw Error("Invalid byte range");
     const start = Number(rawStart), end = Number(rawEnd);
-    const replacement = encoder.encode($("replacement").value);
+    const replacementText = $("replacement").value;
+    if (replacementText.length > maxFrame) {
+      status("Replacement exceeds frame limit · nothing sent"); return;
+    }
+    // TextEncoder would silently substitute U+FFFD for an unpaired UTF-16
+    // surrogate. Reject malformed input instead of sending different bytes.
+    for (const ch of replacementText) {
+      const code = ch.charCodeAt(0);
+      if (ch.length === 1 && code >= 0xd800 && code <= 0xdfff) {
+        status("Invalid Unicode replacement · nothing sent"); return;
+      }
+    }
+    const replacement = encoder.encode(replacementText);
+    if (replacement.byteLength > maxFrame) {
+      status("Replacement exceeds frame limit · nothing sent"); return;
+    }
     const confirmedSize = call(4).byteLength;
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || end > confirmedSize)
       throw Error("Invalid byte range");
