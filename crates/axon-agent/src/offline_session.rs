@@ -40,7 +40,7 @@ pub struct ReviewView {
     pub context: Vec<String>,
     pub digest: ContentHash,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SessionView {
     pub phase: SessionPhase,
     pub review: Option<ReviewView>,
