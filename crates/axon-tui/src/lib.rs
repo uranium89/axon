@@ -8,6 +8,7 @@
 
 pub mod guard;
 pub mod keymap;
+pub mod lsp_ui;
 pub mod overlay;
 pub mod palette;
 pub mod picker;
@@ -18,6 +19,9 @@ pub mod viewport;
 
 pub use guard::{TerminalGuard, TerminalSession};
 pub use keymap::{BoundCommand, KeyChord, ShortcutConfig};
+pub use lsp_ui::{
+    doc_byte_to_lf, lf_byte_to_doc, to_lf_shadow, LspConfig, LspController, LspStatus, LspUiEffect,
+};
 pub use overlay::{OverlayController, OverlayKind, OverlayView};
 pub use palette::{
     filter_palette, filter_palette_with_config, PaletteCommand, PaletteEntry, PALETTE_ENTRIES,

@@ -86,6 +86,7 @@ version = "0.0.0"
 dependencies = [
  "axon-buffer",
  "axon-core",
+ "axon-lsp",
  "axon-platform",
  "axon-syntax",
  "crossterm",

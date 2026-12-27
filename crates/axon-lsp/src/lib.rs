@@ -2,8 +2,10 @@
 //! The caller owns trust policy and starts a trusted server with piped stdin/stdout.
 #![cfg(not(target_arch = "wasm32"))]
 mod position;
+pub mod summary;
 mod transport;
 mod wire;
+pub use lsp_types::Uri as LspUri;
 use lsp_types::{
     CompletionResponse, Diagnostic, GotoDefinitionResponse, PublishDiagnosticsParams, Uri,
 };
@@ -14,6 +16,11 @@ use std::{
     process::Child,
     sync::mpsc::RecvTimeoutError,
     time::{Duration, Instant},
+};
+pub use summary::{
+    parse_completions, parse_definition_for_doc, parse_diagnostics_for_doc, path_to_file_uri,
+    sanitize_lsp_text, LspCompletionItem, LspDefinition, LspDiagnostic, LspSeverity,
+    MAX_COMPLETION_ITEMS, MAX_DIAGNOSTIC_ITEMS, MAX_LSP_TEXT_BYTES,
 };
 use transport::Transport;
 use wire::invalid;
@@ -38,10 +45,36 @@ struct Document {
 impl Client {
     /// Takes ownership of the server. Drop kills and reaps the direct child.
     pub fn attach(child: Child, timeout: Duration, trusted_root: Uri) -> io::Result<Self> {
-        Self::initialize(Transport::attach(child)?, timeout, Some(trusted_root))
+        Self::attach_cancellable(child, timeout, trusted_root, || false)
     }
 
+    /// Same as [`Self::attach`], allowing initialization to abort promptly when
+    /// `cancel()` becomes `true` (e.g. user stops/restarts/exits on a hung server).
+    pub fn attach_cancellable(
+        child: Child,
+        timeout: Duration,
+        trusted_root: Uri,
+        cancel: impl FnMut() -> bool,
+    ) -> io::Result<Self> {
+        Self::initialize_cancellable(
+            Transport::attach(child)?,
+            timeout,
+            Some(trusted_root),
+            cancel,
+        )
+    }
+
+    #[cfg(test)]
     fn initialize(io: Transport, timeout: Duration, root: Option<Uri>) -> io::Result<Self> {
+        Self::initialize_cancellable(io, timeout, root, || false)
+    }
+
+    fn initialize_cancellable(
+        io: Transport,
+        timeout: Duration,
+        root: Option<Uri>,
+        cancel: impl FnMut() -> bool,
+    ) -> io::Result<Self> {
         let mut client = Self {
             io,
             timeout,
@@ -57,10 +90,17 @@ impl Client {
                 "processId":null, "rootUri":root,
                 "capabilities":{"general":{"positionEncodings":["utf-8","utf-16","utf-32"]},
                     "textDocument":{"diagnostic":{"relatedDocumentSupport":false},"publishDiagnostics":{"versionSupport":true}}},
-                "initializationOptions":{"cargo":{"buildScripts":{"enable":false},"offline":true},
-                    "procMacro":{"enable":false},"checkOnSave":false,"diagnostics":{"enable":true}}
+                "initializationOptions":{
+                    "cargo":{
+                        "buildScripts":{"enable":false},
+                        "offline":true
+                    },
+                    "procMacro":{"enable":false},
+                    "checkOnSave":false,
+                    "diagnostics":{"enable":true}
+                }
             }),
-            || false,
+            cancel,
         )?;
         let caps = result["capabilities"].take();
         if !caps.is_object() {
@@ -163,6 +203,11 @@ impl Client {
 
     pub fn encoding(&self) -> Encoding {
         self.encoding
+    }
+
+    /// Return the direct child process ID when attached to a live server process.
+    pub fn child_pid(&self) -> Option<u32> {
+        self.io.child.as_ref().map(Child::id)
     }
 
     fn publish(&mut self, params: Value) -> io::Result<()> {
@@ -327,7 +372,16 @@ impl Client {
             .map_err(|_| invalid())
     }
 
-    pub fn shutdown(mut self) -> io::Result<()> {
+    pub fn shutdown(self) -> io::Result<()> {
+        let timeout = self.timeout;
+        self.shutdown_within(timeout)
+    }
+
+    /// Share a single grace period between the shutdown reply and child exit.
+    /// On timeout Transport still kills and waits for this owned child.
+    pub fn shutdown_within(mut self, budget: Duration) -> io::Result<()> {
+        let start = Instant::now();
+        self.timeout = self.timeout.min(budget);
         if let Some(doc) = self.doc.take() {
             self.notify(
                 "textDocument/didClose",
@@ -336,7 +390,7 @@ impl Client {
         }
         self.request("shutdown", Value::Null, || false)?;
         self.notify("exit", Value::Null)?;
-        self.io.wait(self.timeout)
+        self.io.wait(self.timeout.saturating_sub(start.elapsed()))
     }
 }
 #[cfg(test)]
