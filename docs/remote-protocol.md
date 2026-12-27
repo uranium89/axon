@@ -282,3 +282,45 @@ OSV exact-version batch for the three existing packages newly reachable
 in the Linux server graph (rustix 1.1.7, linux-raw-sys 0.12.1, bitflags
 2.13.2) returned no advisories. Cached archive checksums and notices were
 rechecked offline. Windows server and WASM graphs did not change.
+
+## Linux one-use local connection ticket (#84)
+
+A trusted local host can now mint a **one-use opaque 256-bit** connection
+ticket with Linux kernel CSPRNG (`rustix::rand::getrandom`, nonblocking and
+bounded reads; no timestamp or other fallback). This is a scoped local
+capability, not human identity, password storage, token signing, remote
+authorization or TLS. The host must choose the correct authority and deliver
+the secret out of band to the explicitly authorized local client. No mint
+endpoint exists. Ticket life ≤120 seconds, connection grant life ≤600 seconds;
+monotonic time, eight wrong/malformed attempts at most, server stores the
+SHA-256 digest rather than plaintext and compares all digest bytes (not a
+verified timing-side-channel guarantee). Valid admission consumes the ticket.
+Minting a new one or revoking invalidates the prior grant. Grants are opaque,
+non-clone connection-local objects and cannot move between gate instances.
+
+The private loopback **test-only** WebSocket adapter can use this gate:
+require the same exact Origin, Host and `axon.v1` subprotocol before upgrade;
+one pending unauthenticated connection at a time with 3-second deadline;
+first complete application message is the exact 64 ASCII ticket bytes
+(text or binary). No cookie, URL, query string (any query is refused before upgrade), header,
+reflected secret or protocol reply before admission. The portable Authority's binding comes
+only from trusted local state; peer fields cannot assign a grant. Admit once,
+connect the single authorized writer, then check the live grant immediately
+before every Authority operation while holding the auth lock through the
+mutation. Revocation/expiry prevents subsequent operations; data already
+authorized and queued on a socket cannot be recalled. A denied peer receives
+only connection close. Global reassembly remains capped at 1 MiB (including
+the single pre-auth connection), not a dynamic 64-byte transport allocation.
+An idle revoked connection closes on message/idle timeout; no automatic
+refresh/reconnect or unauthenticated routing. Local owner issuance remains
+outside this test listener.
+
+Real native loopback tests exercise invalid origin, unauthenticated protocol
+traffic, one pending auth slot and deadline, ticket replay, expiry and
+rotation with an actual authorized connection, stale edit refusal and fresh
+owner-ticket reconnect to unchanged state. Deterministic gate tests cover
+wire validation, attempts, exact expiry, collision separation across gate
+instances and revocation. No new registry package or lockfile change:
+enable only the `rand` feature of the existing audited Linux rustix 1.1.7,
+not a new dependency. Browser UX and trusted remote identity/TLS/proxy
+remain separate gates; do not expose this test adapter as a service.

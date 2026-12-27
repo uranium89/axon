@@ -1,7 +1,14 @@
 //! This entire module is test-only. It deliberately cannot be launched as an
-//! application or bind a public address. The fixture grant is supplied by the
-//! test, not by request headers, and is NOT an authentication implementation.
+//! application or bind a public address. The original grant is supplied by
+//! the test, not by request headers. Linux tests also exercise a real scoped
+//! local capability gate; it does not establish human identity.
+#[cfg(target_os = "linux")]
+use crate::auth::{Grant as AuthGrant, LocalAuth as AuthState, Ticket, TICKET_BYTES};
 use axon_core::DocumentId;
+#[cfg(not(target_os = "linux"))]
+type AuthGrant = ();
+#[cfg(not(target_os = "linux"))]
+type AuthState = ();
 use axon_protocol::{
     Authority, Binding, Fault, Lease, Replica, ReplicaState, TrustedAdapter, MAX_FRAME, MAX_PAGE,
     MIN_FRAME,
@@ -11,7 +18,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         State,
     },
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::get,
     Router,
@@ -72,6 +79,9 @@ struct Shared {
     host: String,
     idle: Duration,
     closed: Notify,
+    auth: Option<Mutex<AuthState>>,
+    #[cfg(target_os = "linux")]
+    pending: std::sync::atomic::AtomicBool,
 }
 
 fn exact_header(headers: &HeaderMap, name: header::HeaderName, expected: &str) -> bool {
@@ -83,6 +93,7 @@ fn exact_header(headers: &HeaderMap, name: header::HeaderName, expected: &str) -
 async fn upgrade(
     State(shared): State<Arc<Shared>>,
     headers: HeaderMap,
+    uri: Uri,
     ws: WebSocketUpgrade,
 ) -> Response {
     // Only the trusted fixture configuration supplies a grant. Do not
@@ -93,8 +104,22 @@ async fn upgrade(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if !exact_header(&headers, header::SEC_WEBSOCKET_PROTOCOL, SUBPROTOCOL) {
+    if uri.query().is_some() || !exact_header(&headers, header::SEC_WEBSOCKET_PROTOCOL, SUBPROTOCOL)
+    {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    #[cfg(target_os = "linux")]
+    if shared.auth.is_some() {
+        use std::sync::atomic::Ordering;
+        if shared
+            .pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return StatusCode::CONFLICT.into_response();
+        }
+        let pending = PendingAuth(shared.clone());
+        return limited(ws).on_upgrade(move |socket| authenticate(socket, pending));
     }
     let grant = shared.grant.authorized_writer();
     let lease = {
@@ -110,6 +135,10 @@ async fn upgrade(
     // Limits are installed before the WebSocket layer accepts any frames.
     // Negotiated smaller limits are enforced again by Authority before JSON
     // decoding; WebSocket reassembly itself remains globally capped by MAX_FRAME.
+    limited(ws).on_upgrade(move |socket| connection(socket, shared, lease, None))
+}
+
+fn limited(ws: WebSocketUpgrade) -> WebSocketUpgrade {
     ws.protocols([SUBPROTOCOL])
         .read_buffer_size(BUFFER)
         .write_buffer_size(0)
@@ -117,11 +146,69 @@ async fn upgrade(
         .max_frame_size(MAX_FRAME)
         .max_message_size(MAX_FRAME)
         .accept_unmasked_frames(false)
-        .on_upgrade(move |socket| connection(socket, shared, lease))
 }
 
-async fn connection(mut socket: WebSocket, shared: Arc<Shared>, lease: Lease) {
-    let _ = timeout(CONNECTION_DEADLINE, dispatch(&mut socket, &shared, &lease)).await;
+#[cfg(target_os = "linux")]
+struct PendingAuth(Arc<Shared>);
+#[cfg(target_os = "linux")]
+impl Drop for PendingAuth {
+    fn drop(&mut self) {
+        self.0
+            .pending
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn authenticate(mut socket: WebSocket, pending: PendingAuth) {
+    let shared = pending.0.clone();
+    // Browser-compatible: first complete application message only. No ticket
+    // in URL, HTTP header, negotiated subprotocol or reflected response.
+    let authorized = match timeout(IO_DEADLINE, socket.recv()).await {
+        Ok(Some(Ok(message))) => {
+            let bytes = match &message {
+                Message::Binary(bytes) => bytes.as_ref(),
+                Message::Text(text) => text.as_str().as_bytes(),
+                _ => &[],
+            };
+            // Admit malformed attempts too (bounded guess budget). The WS
+            // layer enforces the global frame/reassembly cap before this.
+            let bounded = if bytes.len() == TICKET_BYTES {
+                bytes
+            } else {
+                &[]
+            };
+            shared.auth.as_ref().and_then(|gate| {
+                let mut gate = gate.lock().ok()?;
+                let grant = gate.admit(bounded).ok()?;
+                // Same locking order as dispatch. No wire-provided binding.
+                let lease = shared.authority.lock().ok()?.connect(&shared.grant).ok()?;
+                Some((grant, lease))
+            })
+        }
+        _ => None,
+    };
+    if let Some((grant, lease)) = authorized {
+        drop(pending);
+        connection(socket, shared, lease, Some(grant)).await;
+    } else {
+        // Keep the sole unauthenticated slot until the bounded close finishes.
+        let _ = timeout(IO_DEADLINE, socket.send(Message::Close(None))).await;
+        drop(pending);
+    }
+}
+
+async fn connection(
+    mut socket: WebSocket,
+    shared: Arc<Shared>,
+    lease: Lease,
+    grant: Option<AuthGrant>,
+) {
+    let _ = timeout(
+        CONNECTION_DEADLINE,
+        dispatch(&mut socket, &shared, &lease, grant.as_ref()),
+    )
+    .await;
     // No error payload or secret information is reflected to the peer.
     let _ = timeout(IO_DEADLINE, socket.send(Message::Close(None))).await;
     if let Ok(mut authority) = shared.authority.lock() {
@@ -130,7 +217,39 @@ async fn connection(mut socket: WebSocket, shared: Arc<Shared>, lease: Lease) {
     shared.closed.notify_one();
 }
 
-async fn dispatch(socket: &mut WebSocket, shared: &Shared, lease: &Lease) {
+fn handle_frame(
+    shared: &Shared,
+    lease: &Lease,
+    bytes: &[u8],
+    grant: Option<&AuthGrant>,
+) -> Option<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    let _authorization = match (&shared.auth, grant) {
+        (Some(auth), Some(grant)) => {
+            let auth = auth.lock().ok()?;
+            if !auth.valid(grant) {
+                return None;
+            }
+            Some(auth)
+        }
+        (None, None) => None,
+        _ => return None,
+    };
+    #[cfg(not(target_os = "linux"))]
+    if shared.auth.is_some() || grant.is_some() {
+        return None;
+    }
+    // Hold auth lock through authority mutation; issue/revoke cannot race
+    // a validated operation. Neither lock is held across async network I/O.
+    shared.authority.lock().ok()?.handle(lease, bytes).ok()
+}
+
+async fn dispatch(
+    socket: &mut WebSocket,
+    shared: &Shared,
+    lease: &Lease,
+    grant: Option<&AuthGrant>,
+) {
     // One complete message dispatches at a time. No unbounded application
     // queue and no concurrent authority calls. The test fixture is tiny;
     // production needs an isolated worker for large synchronous snapshots.
@@ -147,14 +266,8 @@ async fn dispatch(socket: &mut WebSocket, shared: &Shared, lease: &Lease) {
         if bytes.len() > MAX_FRAME {
             return;
         }
-        let reply = {
-            let Ok(mut authority) = shared.authority.lock() else {
-                return;
-            };
-            let Ok(reply) = authority.handle(lease, bytes) else {
-                return;
-            };
-            reply
+        let Some(reply) = handle_frame(shared, lease, bytes, grant) else {
+            return;
         };
         if reply.len() > MAX_FRAME
             || !matches!(
@@ -177,6 +290,25 @@ struct Fixture {
 
 impl Fixture {
     async fn start(grant: Option<Binding>, idle: Duration, text: &str) -> Self {
+        Self::start_inner(grant, idle, text, None).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn authenticated(grant_life: Duration) -> (Self, Ticket) {
+        let mut auth = AuthState::default();
+        let ticket = auth.issue(IO_DEADLINE, grant_life).unwrap();
+        (
+            Self::start_inner(Some(OWNER), IO_DEADLINE, TEXT, Some(auth)).await,
+            ticket,
+        )
+    }
+
+    async fn start_inner(
+        grant: Option<Binding>,
+        idle: Duration,
+        text: &str,
+        auth: Option<AuthState>,
+    ) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         assert!(address.ip().is_loopback());
@@ -187,6 +319,9 @@ impl Fixture {
             host: address.to_string(),
             idle,
             closed: Notify::new(),
+            auth: auth.map(Mutex::new),
+            #[cfg(target_os = "linux")]
+            pending: std::sync::atomic::AtomicBool::new(false),
         });
         let app = Router::new()
             .route("/fixture", get(upgrade))
@@ -510,5 +645,165 @@ async fn connection_message_budget_closes_after_bounded_dispatch() {
         assert!(axon_protocol::Reply::decode(&reply, MAX_FRAME).is_ok());
     }
     assert_closed_without_data(&fixture, peer).await;
+    fixture.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+async fn send_ticket(peer: &mut Peer, bytes: &[u8]) {
+    // Browser uses a text frame; exact ASCII ticket has no URI/header/cookie.
+    let text = std::str::from_utf8(bytes).unwrap().to_owned();
+    timeout(TEST_DEADLINE, peer.send(PeerMessage::Text(text.into())))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+async fn auth_closed(mut peer: Peer) {
+    let received = timeout(TEST_DEADLINE, peer.next()).await.unwrap();
+    assert!(!matches!(
+        received,
+        Some(Ok(PeerMessage::Binary(_) | PeerMessage::Text(_)))
+    ));
+    drop(peer);
+}
+
+#[cfg(target_os = "linux")]
+async fn await_auth_slot(fixture: &Fixture) {
+    timeout(TEST_DEADLINE, async {
+        while fixture
+            .shared
+            .pending
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn actual_one_use_ticket_authentication_and_revocation_fence() {
+    let (fixture, ticket) = Fixture::authenticated(Duration::from_secs(10)).await;
+    // Foreign origin denied before upgrade/attempt. Origin alone does not
+    // authenticate: a raw protocol hello as the first message gets no data.
+    let mut foreign = fixture.request();
+    foreign
+        .headers_mut()
+        .insert(header::ORIGIN, "http://other.invalid".parse().unwrap());
+    fixture.denied(foreign, StatusCode::FORBIDDEN).await;
+    let mut via_query = fixture.request();
+    *via_query.uri_mut() = format!("ws://{}/fixture?invalid=1", fixture.address)
+        .parse()
+        .unwrap();
+    fixture.denied(via_query, StatusCode::BAD_REQUEST).await;
+    let mut unauth = fixture.peer().await;
+    let mut wrong_replica = Replica::new(OWNER);
+    unauth
+        .send(PeerMessage::Binary(
+            wrong_replica.hello(OWNER, MIN_FRAME, 4).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    auth_closed(unauth).await;
+    await_auth_slot(&fixture).await;
+
+    let mut peer = fixture.peer().await;
+    send_ticket(&mut peer, ticket.as_bytes()).await;
+    let mut replica = Replica::new(OWNER);
+    read_snapshot(&mut replica, &mut peer, MIN_FRAME, 4).await;
+    assert_eq!(replica.confirmed().unwrap().text(), TEXT);
+
+    // A ticket cannot create another writer; it was consumed on admission.
+    let mut replay = fixture.peer().await;
+    send_ticket(&mut replay, ticket.as_bytes()).await;
+    auth_closed(replay).await;
+    await_auth_slot(&fixture).await;
+
+    // A trusted local replacement ticket revokes the currently held grant.
+    // Mutation after revocation must not reach Authority. Old socket closes.
+    let fresh = fixture
+        .shared
+        .auth
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .issue(IO_DEADLINE, Duration::from_secs(10))
+        .unwrap();
+    replica.set_draft(format!("{TEXT}!")).unwrap();
+    let edit = replica.edit(TEXT.len()..TEXT.len(), "!").unwrap();
+    peer.send(PeerMessage::Binary(edit.into())).await.unwrap();
+    assert_closed_without_data(&fixture, peer).await;
+
+    let mut peer = fixture.peer().await;
+    send_ticket(&mut peer, fresh.as_bytes()).await;
+    let mut replica = Replica::new(OWNER);
+    read_snapshot(&mut replica, &mut peer, MIN_FRAME, 4).await;
+    assert_eq!(replica.confirmed().unwrap().text(), TEXT);
+    assert_eq!(replica.confirmed().unwrap().revision(), 0);
+    replica.set_draft(format!("{TEXT}界")).unwrap();
+    let edit = replica.edit(TEXT.len()..TEXT.len(), "界").unwrap();
+    replica.receive(&exchange(&mut peer, edit).await).unwrap();
+    assert_eq!(replica.confirmed().unwrap().text(), format!("{TEXT}界"));
+    close(&fixture, peer).await;
+    fixture.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn actual_preauth_slot_and_active_expiry() {
+    let (fixture, ticket) = Fixture::authenticated(Duration::from_millis(750)).await;
+    let pending = fixture.peer().await;
+    // Before auth there is only one waiting connection and a bounded
+    // deadline. No protocol lease acquired or document read.
+    fixture
+        .denied(fixture.request(), StatusCode::CONFLICT)
+        .await;
+    auth_closed(pending).await; // actual read deadline, no credential sent
+    await_auth_slot(&fixture).await;
+    // The initial short-lived ticket may also have expired while waiting.
+    // A fresh local owner action is necessary; no automatic refresh.
+    drop(ticket);
+    let ticket = fixture
+        .shared
+        .auth
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .issue(IO_DEADLINE, Duration::from_millis(750))
+        .unwrap();
+    let mut peer = fixture.peer().await;
+    send_ticket(&mut peer, ticket.as_bytes()).await;
+    let mut replica = Replica::new(OWNER);
+    read_snapshot(&mut replica, &mut peer, MIN_FRAME, 4).await;
+    tokio::time::sleep(Duration::from_millis(850)).await;
+    replica.set_draft(format!("{TEXT}!")).unwrap();
+    peer.send(PeerMessage::Binary(
+        replica.edit(TEXT.len()..TEXT.len(), "!").unwrap().into(),
+    ))
+    .await
+    .unwrap();
+    assert_closed_without_data(&fixture, peer).await;
+
+    let ticket = fixture
+        .shared
+        .auth
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .issue(IO_DEADLINE, Duration::from_secs(10))
+        .unwrap();
+    let mut peer = fixture.peer().await;
+    send_ticket(&mut peer, ticket.as_bytes()).await;
+    let mut replica = Replica::new(OWNER);
+    read_snapshot(&mut replica, &mut peer, MIN_FRAME, 4).await;
+    assert_eq!(replica.confirmed().unwrap().text(), TEXT);
+    assert_eq!(replica.confirmed().unwrap().revision(), 0);
+    close(&fixture, peer).await;
     fixture.shutdown().await;
 }
