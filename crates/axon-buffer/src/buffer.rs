@@ -167,6 +167,14 @@ impl TextBuffer {
 
     /// Validate a half-open UTF-8 byte range against scalar and CRLF boundaries.
     pub fn validate_range(&self, range: &Range<usize>) -> Result<(), RangeError> {
+        self.validate_range_impl(range, true)
+    }
+
+    fn validate_range_impl(
+        &self,
+        range: &Range<usize>,
+        require_crlf_boundary: bool,
+    ) -> Result<(), RangeError> {
         if range.start > range.end {
             return Err(RangeError::Reversed);
         }
@@ -177,7 +185,7 @@ impl TextBuffer {
             if !self.is_char_boundary(offset) {
                 return Err(RangeError::InsideScalar);
             }
-            if self.is_inside_crlf(offset) {
+            if require_crlf_boundary && self.is_inside_crlf(offset) {
                 return Err(RangeError::InsideCrlf);
             }
         }
@@ -197,10 +205,51 @@ impl TextBuffer {
     /// buffer unchanged.
     pub fn replace(&mut self, range: &Range<usize>, insert: &str) -> Result<(), RangeError> {
         self.validate_range(range)?;
+        self.replace_validated(range, insert);
+        Ok(())
+    }
+
+    /// Apply an ordered, non-overlapping batch in original UTF-8 byte
+    /// coordinates. Validate every endpoint against the original buffer first;
+    /// equal-position insertions keep input order. No public operation may
+    /// target an existing CRLF interior.
+    ///
+    /// Right-to-left mutation may create a transient CRLF at another already
+    /// validated endpoint. Only inside this atomic batch, allow such a scalar
+    /// boundary on a structurally shared staged rope. The ordinary single-edit
+    /// API retains strict CRLF validation.
+    pub fn replace_batch(&mut self, edits: &[(Range<usize>, &str)]) -> Result<(), RangeError> {
+        match edits {
+            [] => return Ok(()),
+            [(range, text)] => return self.replace(range, text),
+            _ => {}
+        }
+        let mut previous_end = 0;
+        for (range, _) in edits {
+            self.validate_range(range)?;
+            if range.start < previous_end {
+                return Err(RangeError::OverlappingRanges);
+            }
+            previous_end = range.end;
+        }
+
+        // O(1) structural sharing: never clone the full document text.
+        let mut staged = self.clone();
+        for (range, text) in edits.iter().rev() {
+            // Recheck bounds and scalar alignment even though sorted original
+            // coordinates guarantee them. Intermediate CRLF pairs are private.
+            staged.validate_range_impl(range, false)?;
+            staged.replace_validated(range, text);
+        }
+        *self = staged;
+        Ok(())
+    }
+
+    fn replace_validated(&mut self, range: &Range<usize>, insert: &str) {
         let old_len = self.rope.len_bytes();
-        // Expand by 1 byte only when the neighbor can pair with a CRLF boundary.
-        // Because `validate_range` forbids `InsideCrlf`, no CRLF pair can
-        // straddle the outer edges of `win_start..win_end`.
+        // Include neighboring CR/LF bytes that may pair across a boundary.
+        // This also includes both halves of a transient CRLF if an internally
+        // prevalidated batch splits one. Counts remain correct at every step.
         let prefix_len = usize::from(range.start > 0 && self.rope.byte(range.start - 1) == b'\r');
         let suffix_len = usize::from(range.end < old_len && self.rope.byte(range.end) == b'\n');
         let win_start = range.start - prefix_len;
@@ -220,7 +269,6 @@ impl TextBuffer {
         self.lf_count = self.lf_count - old_lf + new_lf;
         self.crlf_count = self.crlf_count - old_crlf + new_crlf;
         self.has_bom = rope_has_bom(&self.rope);
-        Ok(())
     }
 
     /// Return the half-open byte range of `line`, including its trailing EOL if any.

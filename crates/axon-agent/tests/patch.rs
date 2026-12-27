@@ -360,7 +360,7 @@ fn patch_digest_and_resource_bounds() {
 }
 
 #[test]
-fn failed_core_change_on_adjacent_crlf_leaves_authority_untouched() {
+fn adjacent_crlf_patch_now_commits_exact_preview_and_undoes() {
     let (mut editor, id) = fixture("a\rX");
     let view = editor.open_view(id).unwrap();
     editor
@@ -377,22 +377,16 @@ fn failed_core_change_on_adjacent_crlf_leaves_authority_untouched() {
     )
     .unwrap();
     assert_eq!(plan.after(), "z\n");
-    // Current core can reject this batch when an intermediate right-to-left
-    // replacement creates CRLF. The agent commit must never partially publish.
-    let outcome = approve(plan).apply(&mut editor, &target(), PROMPT, PATH);
-    match outcome {
-        Err(PatchError::Core(_)) => {
-            assert_eq!(editor.document(id).unwrap().text(), "a\rX");
-            assert_eq!(editor.document(id).unwrap().revision().get(), 0);
-            assert_eq!(editor.document(id).unwrap().history_stats(), stats);
-            assert_eq!(editor.view(view).unwrap(), &before_view);
-        }
-        Ok(_) => {
-            // A future fix may make this original-coordinate batch valid.
-            assert_eq!(editor.document(id).unwrap().text(), "z\n");
-            editor.dispatch(view, Command::Undo).unwrap();
-            assert_eq!(editor.document(id).unwrap().text(), "a\rX");
-        }
-        other => panic!("unexpected result: {other:?}"),
-    }
+    let change = approve(plan)
+        .apply(&mut editor, &target(), PROMPT, PATH)
+        .unwrap();
+    assert_eq!(change.origin, Origin::Agent);
+    assert_eq!(editor.document(id).unwrap().text(), "z\n");
+    assert_eq!(
+        editor.document(id).unwrap().history_stats().undo_groups,
+        stats.undo_groups + 1
+    );
+    assert_ne!(editor.view(view).unwrap(), &before_view);
+    editor.dispatch(view, Command::Undo).unwrap();
+    assert_eq!(editor.document(id).unwrap().text(), "a\rX");
 }
