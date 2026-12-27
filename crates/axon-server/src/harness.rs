@@ -1160,6 +1160,8 @@ async fn browser_case(reconnect: bool, performance: bool, draft: bool) {
     } else if draft {
         assert!(output
             .starts_with("PASS: Chrome local draft, cancel review, explicit send and exact CRLF"));
+        assert!(output.lines().any(|line| line ==
+            "PASS: hidden inserted and removed Unicode review is reversible; exact raw edits confirmed"));
     } else {
         assert!(output.starts_with(
             "PASS: Chrome WebSocket auth/replay denial, WASM snapshot and keyboard edit"
@@ -1191,12 +1193,18 @@ async fn browser_case(reconnect: bool, performance: bool, draft: bool) {
         if reconnect && draft {
             "fixture\r\n界🦀 local more later"
         } else if draft {
-            "fixture\r\n界🦀 local more"
+            "fixture\r\n界🦀 local more;safe"
         } else {
             "fixture\r\n中🦀"
         }
     );
-    let expected_revision = if reconnect && draft { 2 } else { 1 };
+    let expected_revision = if reconnect && draft {
+        2
+    } else if draft {
+        3
+    } else {
+        1
+    };
     assert_eq!(replica.confirmed().unwrap().revision(), expected_revision);
     println!("PASS: independent authority re-read verified exact Unicode/CRLF at revision {expected_revision}");
     close(&fixture, peer).await;

@@ -287,10 +287,14 @@ $("reset-unsynced").addEventListener("click", () => {
   status("Unsynced text reset to last valid local draft · nothing sent");
   $("draft-editor").focus();
 });
-// JSON-style escaping makes line endings, tabs and invisible controls
-// reviewable without changing the raw bytes retained by the WASM bridge.
-const escapedReview = text => JSON.stringify(text).replace(/[\u00a0\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g,
-  ch=>"\\u"+ch.charCodeAt(0).toString(16).padStart(4,"0"));
+// Start with JSON escaping (including literal backslashes and C0 controls).
+// Make all Unicode default-ignorable, control/format and non-ASCII whitespace
+// scalars explicit too: the review must not hide direction changes or content.
+// Encode astral scalars as a JSON-compatible pair of UTF-16 escapes, so
+// JSON.parse(display) always recovers the exact raw text. ASCII space and
+// visible normal Unicode remain readable; nothing changes the WASM bytes.
+const escapedReview = text => JSON.stringify(text).replace(/[\p{Default_Ignorable_Code_Point}\p{Cc}\p{Cf}\p{White_Space}]/gu,
+  ch=>ch === " " ? ch : ch.split("").map(unit=>"\\u"+unit.charCodeAt(0).toString(16).padStart(4,"0")).join(""));
 $("review-draft").addEventListener("click", () => {
   if ($("review-draft").disabled) return;
   try {

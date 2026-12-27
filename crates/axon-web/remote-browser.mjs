@@ -284,6 +284,45 @@ try {
       await until('document.getElementById("status").textContent === "Memory confirmed · revision 1"');
       if (!await evaluate(`document.getElementById("confirmed").textContent === ${literal(revised)} &&
         document.getElementById("draft").textContent === ${literal(revised)}`)) throw Error("Exact reviewed draft missing");
+
+      stage = "hidden text insertion review";
+      // Synthetic invisible/control scalars and normal glyphs. Roundtrip
+      // the displayed JSON, and require each invisible scalar to be escaped.
+      const hidden = " 界🦀\u061c\u00ad\u0085\u202e\u{e0100}\u00a0\\\"";
+      const codes = ["\\u061c","\\u00ad","\\u0085","\\u202e","\\udb40\\udd00","\\u00a0"];
+      const withHidden = revised + hidden;
+      await appendText(hidden);
+      await until('document.getElementById("draft").textContent === '+literal(withHidden));
+      await press("review-draft");
+      async function checkEscaped(id) {
+        const shown = await evaluate('document.getElementById('+literal(id)+').textContent');
+        return JSON.parse(shown) === hidden && codes.every(code=>shown.includes(code)) &&
+          shown.includes("界🦀") &&
+          !/[\p{Default_Ignorable_Code_Point}\p{Cc}\p{Cf}\p{White_Space}]/u.test(shown.replaceAll(" ",""));
+      }
+      if (!await checkEscaped("review-inserted"))
+        throw Error("Hidden inserted text not displayed reversibly");
+      await press("send-draft-review");
+      await until('document.getElementById("status").textContent === "Memory confirmed · revision 2"');
+      if (!await evaluate('document.getElementById("confirmed").textContent === '+literal(withHidden)))
+        throw Error("Escaped review changed inserted raw bytes");
+      stage = "hidden text removal review";
+      const safe = revised + ";safe";
+      const selection = '(() => {const box=document.getElementById("draft-editor");'+
+        'box.focus(); box.setSelectionRange('+revised.replaceAll("\r\n","\n").length+',box.value.length);'+
+        'return document.activeElement === box && !box.disabled;})()';
+      if (!await evaluate(selection)) throw Error("Hidden suffix selection unavailable");
+      await devtools("Input.insertText", {text:";safe"}, sessionId);
+      await until('document.getElementById("draft").textContent === '+literal(safe));
+      await press("review-draft");
+      if (!await checkEscaped("review-removed") ||
+          !await evaluate('document.getElementById("review-inserted").textContent === '+literal(JSON.stringify(";safe"))))
+        throw Error("Hidden removed text not displayed reversibly");
+      await press("send-draft-review");
+      await until('document.getElementById("status").textContent === "Memory confirmed · revision 3"');
+      if (!await evaluate('document.getElementById("confirmed").textContent === '+literal(safe)+
+        ' && document.getElementById("draft").textContent === '+literal(safe)))
+        throw Error("Exact hidden replacement missing");
     }
   } else {
   stage = "keyboard focus";
@@ -408,6 +447,7 @@ try {
     : reconnect ? "PASS: Chrome lost ACK, fresh ticket, retained draft and explicit keyboard retry"
     : draftMode ? "PASS: Chrome local draft, cancel review, explicit send and exact CRLF"
     : owner ? "PASS: Chrome owner-auth form and keyboard edit on runtime preview" : performanceMode ? "PASS: Chrome throttled authenticated snapshot and keyboard edit" : "PASS: Chrome WebSocket auth/replay denial, WASM snapshot and keyboard edit");
+  if (draftMode && !draftReconnect) console.log("PASS: hidden inserted and removed Unicode review is reversible; exact raw edits confirmed");
   if (selectionCase) console.log("PASS: actual keyboard UTF-16 selection mapped to exact UTF-8/CRLF range and text entry");
   // Only numeric, validated measurements; no URLs, tickets or content.
   if (performanceMode) {

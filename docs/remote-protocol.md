@@ -566,3 +566,13 @@ review/send is required for the later text. The fixture compares the
 original and retried frame byte-for-byte and independently re-reads the
 authority at revision 2 with exact CRLF/Unicode. These remain synthetic
 loopback tests, not a claim of saved edits across browser reload or WAN.
+
+Draft review text is reversible JSON-style display. Beyond ordinary JSON
+escaping, Unicode default-ignorable, control and format code points and
+non-ASCII whitespace appear as explicit UTF-16 escapes, including surrogate
+pairs for astral controls/variation selectors. Normal visible glyphs and
+ASCII spaces remain readable. Chrome's standalone draft scenario inserts
+then removes synthetic bidi/invisible/C1 characters, astral variation
+selector, quotes and backslashes, requires the preview to parse back to the
+exact raw text in both directions, and confirms independent final revision
+3 without altering the underlying UTF-8.
