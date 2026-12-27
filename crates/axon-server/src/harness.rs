@@ -939,18 +939,25 @@ async fn actual_lost_ack_reconnect_keeps_draft_and_replays_identical_bytes() {
 #[tokio::test]
 #[ignore = "requires explicitly built WASM and installed sandboxed Chrome"]
 async fn actual_browser_authenticated_wasm_replica() {
-    browser_case(false).await;
+    browser_case(false, false).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires explicitly built WASM and installed sandboxed Chrome"]
 async fn actual_browser_reconnect_lost_ack() {
-    browser_case(true).await;
+    browser_case(true, false).await;
 }
 
 #[cfg(target_os = "linux")]
-async fn browser_case(reconnect: bool) {
+#[tokio::test]
+#[ignore = "requires explicitly built WASM and installed sandboxed Chrome"]
+async fn actual_browser_throttled_payload() {
+    browser_case(false, true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn browser_case(reconnect: bool, performance: bool) {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         path::Path,
@@ -962,6 +969,9 @@ async fn browser_case(reconnect: bool) {
     let metadata = std::fs::metadata(&artifact).expect("build pinned WASM first");
     assert!(metadata.is_file() && metadata.len() <= 16 << 20);
     let wasm = std::fs::read(artifact).unwrap();
+    let expected_decoded = wasm.len()
+        + include_str!("../../axon-web/remote-preview.html").len()
+        + include_str!("../../axon-web/remote-preview.mjs").len();
     let mut auth = AuthState::default();
     let ticket = auth
         .issue(Duration::from_secs(90), Duration::from_secs(90))
@@ -987,7 +997,13 @@ async fn browser_case(reconnect: bool) {
         let mut child = Command::new("node")
             .arg("crates/axon-web/remote-browser.mjs")
             .arg(format!("http://{address}"))
-            .arg(if reconnect { "reconnect" } else { "normal" })
+            .arg(if reconnect {
+                "reconnect"
+            } else if performance {
+                "performance"
+            } else {
+                "normal"
+            })
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1093,6 +1109,33 @@ async fn browser_case(reconnect: bool) {
             .observed_exact_retry
             .load(std::sync::atomic::Ordering::Acquire));
         println!("PASS: actual Authority received byte-identical retained edit frame");
+    } else if performance {
+        assert!(
+            output.starts_with("PASS: Chrome throttled authenticated snapshot and keyboard edit")
+        );
+        let values: Vec<_> = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("AXON_PERF "))
+            .collect();
+        assert_eq!(values.len(), 1);
+        let fields: Vec<_> = values[0].split_ascii_whitespace().collect();
+        assert_eq!(fields.len(), 10);
+        let integer = |index: usize| fields[index].parse::<u64>().expect("integer metric");
+        let duration = |index: usize| {
+            let n = fields[index].parse::<f64>().expect("duration metric");
+            assert!(n.is_finite() && n > 0.0 && n < 30_000.0);
+            n
+        };
+        assert_eq!(integer(0), 60);
+        assert_eq!(integer(1), 1_250_000);
+        assert_eq!(integer(2), 625_000);
+        assert_eq!(integer(3), 3);
+        assert_eq!(integer(4), 3);
+        assert_eq!(integer(6), expected_decoded as u64);
+        assert!((1..=10 * 1024 * 1024).contains(&integer(5)));
+        assert!(integer(7) >= integer(5));
+        println!("PERF: Chrome loopback CDP 60ms/1250000/625000 Bps, resources=3, applied_rule=3, route_encoded_bytes={}, route_decoded_bytes={}, transfer_bytes={}, ready_ms={:.2}, key_ack_ms={:.2}",
+            integer(5), integer(6), integer(7), duration(8), duration(9));
     } else {
         assert!(output.starts_with(
             "PASS: Chrome WebSocket auth/replay denial, WASM snapshot and keyboard edit"

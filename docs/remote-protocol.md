@@ -459,3 +459,34 @@ The native server participates in the actual Chrome transport test even though
 the browser has no Cargo dependency on that server. The CI impact selector
 therefore selects the browser gate for server-only changes as well; CLI-only
 and unrelated crates retain their existing scoped paths.
+
+## Browser payload and configured network profile (M4.4)
+
+The separate actual Chrome performance case uses the existing authenticated
+loopback fixture and isolated private DevTools pipe. CDP disables HTTP
+cache and configures one global network rule with 60 ms latency,
+1,250,000 B/s download and 625,000 B/s upload. The test checks that
+DevTools reports that exact rule applied to each required same-origin
+HTTP asset (document, original JS module, built WASM). Resource Timing
+must report positive encoded, decoded and transfer sizes for all three;
+the decoded sum is independently checked against the static bytes served
+by the native fixture, and the encoded sum must be at most 10 MiB.
+
+The elapsed navigation-to-verified-initial-snapshot time includes the
+synthetic trusted ticket handoff and observed status polling (40 ms);
+the keyboard edit-to-ACK time includes input dispatch and observation.
+The performance case omits the separate intentionally denied entry
+probe, which remains in the normal/reconnect/owner tests, and still checks
+consumed-ticket denial and independent native authority re-read. Only
+fixed numeric metrics and PASS stages are printed; request IDs, URLs,
+credentials, document content and raw DevTools frames are not logged.
+Reference: [CDP network conditions](https://chromedevtools.github.io/devtools-protocol/tot/Network/).
+
+This test supplies an actual controlled **browser** profile on loopback,
+not physical remote RTT/TLS, nor p95 or a fixed-machine release budget.
+The three HTTP encoded/transfer measurements do not count WebSocket
+frames or external assets; no HTTP compression is assumed. There are
+no public listeners, external model calls or installed tools added.
+The existing selected WASM CI job runs the ignored actual browser test.
+Firefox/Safari, actual IME/accessibility, GPUI and secure remote identity
+remain separate gates.

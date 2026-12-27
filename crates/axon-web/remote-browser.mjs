@@ -10,7 +10,8 @@ const origin = process.argv[2];
 if (!/^http:\/\/127\.0\.0\.1:[0-9]+$/.test(origin)) throw Error("Loopback required");
 const reconnect = process.argv[3] === "reconnect";
 const owner = process.argv[3] === "owner";
-if (!reconnect && !owner && process.argv[3] !== "normal") throw Error("Unknown fixture case");
+const performanceMode = process.argv[3] === "performance";
+if (!reconnect && !owner && !performanceMode && process.argv[3] !== "normal") throw Error("Unknown fixture case");
 const input = createInterface({input:process.stdin, terminal:false, crlfDelay:Infinity});
 const lines = input[Symbol.asyncIterator]();
 async function readTicket() {
@@ -30,6 +31,9 @@ const browser = spawn(process.env.CHROME_BIN || "google-chrome", [
   "--remote-debugging-pipe", "--user-data-dir=" + profile, "about:blank"
 ], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
 let pending = new Map(), seq = 0, buffer = Buffer.alloc(0), disconnected = false;
+let profileRuleId = null;
+const profileRequests = new Map(), profileApplied = new Set();
+const profilePaths = new Set(["/", "/remote-preview.mjs", "/remote.wasm"]);
 function rejectAll() {
   disconnected = true;
   for (const {reject,timer} of pending.values()) { clearTimeout(timer); reject(Error("Browser unavailable")); }
@@ -48,6 +52,21 @@ browser.stdio[4].on("data", chunk => {
     let response;
     try { response = JSON.parse(buffer.subarray(0, end).toString("utf8")); } catch { rejectAll(); return; }
     buffer = buffer.subarray(end + 1);
+    // Keep only bounded request IDs and recognized same-origin asset paths.
+    // No headers, URLs, WebSocket frames or ticket strings are logged.
+    if (performanceMode && profileRuleId) {
+      if (response.method === "Network.requestWillBeSent" && profileRequests.size < 32) {
+        try {
+          const u = new URL(response.params.request.url);
+          if (u.origin === origin && profilePaths.has(u.pathname) && u.search === "")
+            profileRequests.set(response.params.requestId, u.pathname);
+        } catch { /* Not a required asset. */ }
+      }
+      if (response.method === "Network.requestWillBeSentExtraInfo" &&
+          response.params.appliedNetworkConditionsId === profileRuleId && profileApplied.size < 32) {
+        profileApplied.add(response.params.requestId);
+      }
+    }
     const waiter = pending.get(response.id);
     if (waiter) {
       pending.delete(response.id); clearTimeout(waiter.timer);
@@ -66,7 +85,7 @@ function devtools(method, params = {}, sessionId) {
   });
 }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-let stage = "launch", keyboardDiagnostics;
+let stage = "launch", keyboardDiagnostics, metrics;
 try {
   const {targetId} = await devtools("Target.createTarget", {url:"about:blank"});
   const {sessionId} = await devtools("Target.attachToTarget", {targetId, flatten:true});
@@ -84,6 +103,19 @@ try {
     }
     throw Error("Browser condition timed out");
   };
+  if (performanceMode) {
+    stage = "configure network profile";
+    // Synthetic loopback-only profile, no network proxy or external assets.
+    // https://chromedevtools.github.io/devtools-protocol/tot/Network/
+    await devtools("Network.enable", {}, sessionId);
+    await devtools("Network.setCacheDisabled", {cacheDisabled:true}, sessionId);
+    const result = await devtools("Network.emulateNetworkConditionsByRule", {
+      offline:false,
+      matchedNetworkConditions:[{urlPattern:"",latency:60,downloadThroughput:1250000,uploadThroughput:625000}]
+    }, sessionId);
+    if (!Array.isArray(result.ruleIds) || result.ruleIds.length !== 1 || typeof result.ruleIds[0] !== "string") throw Error("Network rule unavailable");
+    profileRuleId = result.ruleIds[0];
+  }
   stage = "page";
   await devtools("Page.navigate", {url:origin + "/"}, sessionId);
   await until('typeof window.axonConnect === "function"');
@@ -99,7 +131,9 @@ try {
     ws.onclose = () => { clearTimeout(timer); resolve(!leaked); };
   })`);
   stage = "unauthenticated";
-  if (!await denied("not-a-ticket")) throw Error("Unauthorized browser received data");
+  // Independent performance case measures an ordinary authorized entry,
+  // without adding the normal case's deliberately denied connection time.
+  if (!performanceMode && !await denied("not-a-ticket")) throw Error("Unauthorized browser received data");
   stage = "authenticated snapshot";
   if (owner) {
     await devtools("Page.bringToFront", {}, sessionId);
@@ -110,6 +144,42 @@ try {
   } else await evaluate(`window.axonConnect(${JSON.stringify(ticket)}, {session:"11",client:"3",doc:"7"})`);
   await until('document.getElementById("status").textContent === "Memory confirmed · revision 0"');
   if (!await evaluate('document.getElementById("confirmed").textContent === "fixture\\r\\n界🦀"')) throw Error("Wrong initial bytes");
+  if (performanceMode) {
+    stage = "initial route measurement";
+    metrics = await evaluate(`(() => {
+      const nav = performance.getEntriesByType("navigation");
+      const expected = ["/remote-preview.mjs", "/remote.wasm"];
+      const entries = performance.getEntriesByType("resource");
+      const selected = [];
+      if (nav.length !== 1 || new URL(nav[0].name).origin !== location.origin || new URL(nav[0].name).pathname !== "/") throw Error("Missing navigation timing");
+      selected.push(nav[0]);
+      for (const path of expected) {
+        const matches = entries.filter(entry => {
+          const url = new URL(entry.name);
+          return url.origin === location.origin && url.pathname === path && url.search === "";
+        });
+        if (matches.length !== 1) throw Error("Missing required resource timing");
+        selected.push(matches[0]);
+      }
+      const totals = {encoded_bytes:0,decoded_bytes:0,transfer_bytes:0};
+      for (const e of selected) {
+        if (![e.encodedBodySize,e.decodedBodySize,e.transferSize].every(x=>Number.isSafeInteger(x)&&x>0)) throw Error("Incomplete uncached resource timing");
+        totals.encoded_bytes += e.encodedBodySize;
+        totals.decoded_bytes += e.decodedBodySize;
+        totals.transfer_bytes += e.transferSize;
+      }
+      return {latency_ms:60,download_bytes_per_sec:1250000,upload_bytes_per_sec:625000,
+        resource_count:selected.length,ready_ms:performance.now(),...totals};
+    })()`);
+    // DevTools may deliver extra-info events before or after the base
+    // request event. Match by request ID, requiring all three assets.
+    if (!metrics || !Number.isFinite(metrics.ready_ms) || metrics.ready_ms <= 0) throw Error("Initial route timing");
+    const appliedPaths = () => new Set([...profileRequests].filter(([id]) => profileApplied.has(id)).map(([,path])=>path));
+    const metadataDeadline = Date.now() + 2000;
+    while (appliedPaths().size !== profilePaths.size && Date.now() < metadataDeadline) await sleep(20);
+    metrics.rule_applied_resources = appliedPaths().size;
+    if (metrics.rule_applied_resources !== profilePaths.size || metrics.encoded_bytes > 10 * (1 << 20)) throw Error("Initial route measurement/profile/budget");
+  }
   stage = "keyboard focus";
   await devtools("Page.bringToFront", {}, sessionId);
   const focused = await evaluate(`document.getElementById("start").value="9";
@@ -140,6 +210,7 @@ try {
   })()`);
   if (!focused) throw Error("Apply did not receive browser focus");
   stage = "keyboard activation";
+  const editStarted = performanceMode ? performance.now() : 0;
   // CDP Enter: supply the actual key text, as a real physical Enter does.
   await devtools("Input.dispatchKeyEvent", {type:"keyDown",key:"Enter",code:"Enter",
     text:"\r",unmodifiedText:"\r",windowsVirtualKeyCode:13,nativeVirtualKeyCode:13}, sessionId);
@@ -192,6 +263,7 @@ try {
   }
   stage = "keyboard acknowledgment";
   await until('document.getElementById("status").textContent === "Memory confirmed · revision 1"');
+  if (performanceMode) metrics.edit_ack_ms = performance.now() - editStarted;
   stage = "keyboard document";
   if (!await evaluate('document.getElementById("confirmed").textContent === "fixture\\r\\n中🦀" && document.getElementById("draft").textContent === "fixture\\r\\n中🦀"')) throw Error("Exact edited bytes missing");
   stage = "replay denial";
@@ -205,7 +277,15 @@ try {
   ticket = "";
   console.log(reconnect
     ? "PASS: Chrome lost ACK, fresh ticket, retained draft and explicit keyboard retry"
-    : owner ? "PASS: Chrome owner-auth form and keyboard edit on runtime preview" : "PASS: Chrome WebSocket auth/replay denial, WASM snapshot and keyboard edit");
+    : owner ? "PASS: Chrome owner-auth form and keyboard edit on runtime preview" : performanceMode ? "PASS: Chrome throttled authenticated snapshot and keyboard edit" : "PASS: Chrome WebSocket auth/replay denial, WASM snapshot and keyboard edit");
+  // Only numeric, validated measurements; no URLs, tickets or content.
+  if (performanceMode) {
+    const keys = ["latency_ms","download_bytes_per_sec","upload_bytes_per_sec","resource_count",
+                  "rule_applied_resources","encoded_bytes","decoded_bytes","transfer_bytes","ready_ms","edit_ack_ms"];
+    const values = keys.map(key=>metrics[key]);
+    if (!values.every(v=>Number.isFinite(v)&&v>0)) throw Error("Non-numeric performance result");
+    console.log("AXON_PERF " + values.join(" "));
+  }
 } catch {
   console.error("Remote browser failed: " + stage);
   if (keyboardDiagnostics) {
