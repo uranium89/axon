@@ -413,7 +413,9 @@ def select_ci(
 
     affected_sorted = sorted(affected)
     check_wasm_core = "axon-core" in affected or "axon-protocol" in affected
-    run_wasm = "axon-web" in affected or "axon-core" in affected
+    # The actual browser gate exercises the native server as well as the
+    # WASM frontend. This test dependency is not a Cargo reverse dependency.
+    run_wasm = bool({"axon-web", "axon-core", "axon-server"} & affected)
 
     effective_root = repo_root or metadata.get("workspace_root")
     needs_all_os, os_reason = detect_os_sensitivity(
