@@ -189,12 +189,14 @@ pub fn map_crossterm_event_with_keymap(
                     BoundCommand::Quit => return EditorAction::Quit,
                     BoundCommand::Undo => return EditorAction::Undo,
                     BoundCommand::Redo => return EditorAction::Redo,
+                    BoundCommand::CopyLocal => return EditorAction::CopyLocal,
+                    BoundCommand::CutLocal => return EditorAction::CutLocal,
+                    BoundCommand::PasteLocal => return EditorAction::PasteLocal,
                     _ => {}
                 }
             }
 
             match key.code {
-                KeyCode::Char('c') if ctrl && !alt => EditorAction::Quit,
                 KeyCode::Char('q') if readonly && key.modifiers.is_empty() => EditorAction::Quit,
                 KeyCode::Char(ch) if !ctrl && !alt => EditorAction::Insert(ch.to_string()),
                 KeyCode::Enter => EditorAction::Newline,
@@ -485,9 +487,7 @@ fn handle_overlay_event(
         }
         Event::Key(key) if key.kind != KeyEventKind::Release => {
             if key.code == KeyCode::Esc
-                || (overlays.kind == OverlayKind::AgentContextPreview
-                    && key.code == KeyCode::Char('c')
-                    && key.modifiers == KeyModifiers::CONTROL)
+                || (key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL)
             {
                 if overlays.kind == OverlayKind::AgentContextPreview {
                     session.status_message = Some("Context preview closed — nothing sent".into());
@@ -1070,6 +1070,23 @@ mod tests {
             EditorAction::Insert("q".to_string())
         );
 
+        // Conventional copy/cut/paste are local editor actions; Ctrl+C
+        // cannot implicitly exit the editor now.
+        for (ch, expected) in [
+            ('c', EditorAction::CopyLocal),
+            ('x', EditorAction::CutLocal),
+            ('v', EditorAction::PasteLocal),
+        ] {
+            assert_eq!(
+                map_crossterm_event(
+                    Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)),
+                    UiMode::Normal,
+                    false,
+                    10
+                ),
+                expected
+            );
+        }
         // Ctrl+S / Ctrl+Z / Ctrl+Y / Ctrl+Q / Paste.
         assert_eq!(
             map_crossterm_event(

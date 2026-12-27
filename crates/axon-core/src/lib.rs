@@ -3,6 +3,7 @@
 //! No OS, process, network, UI, or native runtime dependencies; compiles to
 //! `wasm32-unknown-unknown`.
 
+mod clipboard;
 mod document;
 mod editor;
 mod persistence;
@@ -13,6 +14,7 @@ mod selection;
 pub use axon_buffer::{
     LineCol, LineEnding, PositionEncoding, PositionError, RangeError, TextBuffer,
 };
+pub use clipboard::{ClipboardError, LocalClipboard, MAX_LOCAL_CLIPBOARD_BYTES};
 pub use document::{
     Change, ChangeSet, Document, DocumentId, Edit, EditError, HistoryLimits, HistoryStats, Origin,
     Revision, Transaction, UndoGroupId, ViewId,

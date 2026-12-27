@@ -72,3 +72,9 @@ Search (Ctrl+F) and Replace (Ctrl+R) support literal and bounded regex
 modes (F3). Regex capture replacement always previews before a distinct
 Y confirmation; Ctrl+Z undoes the whole operation. See
 [regex behavior and limits](docs/ux-guidelines.md#regex-search-and-replacement-e03).
+
+Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste exact text in Axon's private
+session-local clipboard (1 MiB, one selection). It stays within the running
+editor across file switches and is discarded on exit; no OS clipboard access
+or automatic transmission. Ctrl+Q quits. Terminal-emulator bracketed paste
+remains a separate input path.

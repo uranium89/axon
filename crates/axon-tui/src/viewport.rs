@@ -14,8 +14,9 @@
 
 use axon_buffer::LineEnding;
 use axon_core::{
-    save_to_fs, BaseVersion, Command, DocumentId, Editor, EditorError, HistoryLimits, Movement,
-    PersistenceError, SavedState, Selection, ViewId, ViewSnapshot, DEFAULT_TAB_WIDTH,
+    save_to_fs, BaseVersion, ClipboardError, Command, DocumentId, Editor, EditorError,
+    HistoryLimits, LocalClipboard, Movement, PersistenceError, SavedState, Selection, ViewId,
+    ViewSnapshot, DEFAULT_TAB_WIDTH,
 };
 use axon_platform::{Durability, FileSystem, SaveError, SymlinkPolicy};
 use std::ops::Range;
@@ -74,6 +75,9 @@ pub enum InputEvent {
 pub enum EditorAction {
     Insert(String),
     Paste(String),
+    CopyLocal,
+    CutLocal,
+    PasteLocal,
     Newline,
     Backspace,
     Delete,
@@ -243,6 +247,7 @@ pub struct DocumentSession {
     pub status_message: Option<String>,
     pub(crate) requested_readonly: bool,
     pub(crate) workspace_start: bool,
+    pub(crate) local_clipboard: LocalClipboard,
 }
 
 impl DocumentSession {
@@ -288,6 +293,7 @@ impl DocumentSession {
             status_message: None,
             requested_readonly,
             workspace_start: false,
+            local_clipboard: LocalClipboard::new(),
         })
     }
 
@@ -353,6 +359,7 @@ impl DocumentSession {
             status_message: None,
             requested_readonly: false,
             workspace_start: false,
+            local_clipboard: LocalClipboard::new(),
         })
     }
 
@@ -483,6 +490,9 @@ impl DocumentSession {
             EditorAction::Insert(text) | EditorAction::Paste(text) => {
                 self.dispatch_mutating(Command::Insert(text));
             }
+            EditorAction::CopyLocal => self.clipboard_edit(false, false),
+            EditorAction::CutLocal => self.clipboard_edit(true, false),
+            EditorAction::PasteLocal => self.clipboard_edit(false, true),
             EditorAction::Newline => {
                 let eol = self
                     .editor
@@ -564,6 +574,48 @@ impl DocumentSession {
             self.ui_mode = UiMode::Normal;
             self.viewport.should_quit = true;
         }
+    }
+
+    fn clipboard_edit(&mut self, cut: bool, paste: bool) {
+        if self.workspace_start {
+            self.status_message = Some("No document open; select a workspace file".into());
+            return;
+        }
+        if (cut || paste) && self.viewport.readonly {
+            self.status_message = Some("Read-only: cut and paste disabled".into());
+            return;
+        }
+        let result = if cut {
+            self.local_clipboard.cut(&mut self.editor, self.view)
+        } else if paste {
+            self.local_clipboard.paste(&mut self.editor, self.view)
+        } else {
+            self.local_clipboard.copy(&self.editor, self.view)
+        };
+        let verb = if cut {
+            "Cut"
+        } else if paste {
+            "Pasted"
+        } else {
+            "Copied"
+        };
+        self.status_message = Some(match result {
+            Ok(n) => {
+                if cut || paste {
+                    self.sync_caret_viewport();
+                }
+                format!("{verb} {n} bytes (local clipboard)")
+            }
+            Err(ClipboardError::EmptySelection) => "No selection; local clipboard unchanged".into(),
+            Err(ClipboardError::MultipleSelections) => {
+                "Clipboard requires one selection/caret".into()
+            }
+            Err(ClipboardError::Limit) => "Selection exceeds 1 MiB; clipboard unchanged".into(),
+            Err(ClipboardError::EmptyClipboard) => {
+                "Local clipboard empty; copy or cut first".into()
+            }
+            Err(ClipboardError::Editor(_)) => "Clipboard edit refused; unchanged".into(),
+        });
     }
 
     fn dispatch_mutating(&mut self, command: Command) {

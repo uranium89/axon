@@ -12,6 +12,9 @@ pub enum PaletteCommand {
     Save,
     Undo,
     Redo,
+    CopyLocal,
+    CutLocal,
+    PasteLocal,
     Quit,
 }
 
@@ -26,6 +29,9 @@ impl PaletteCommand {
             Self::Save => Some(BoundCommand::Save),
             Self::Undo => Some(BoundCommand::Undo),
             Self::Redo => Some(BoundCommand::Redo),
+            Self::CopyLocal => Some(BoundCommand::CopyLocal),
+            Self::CutLocal => Some(BoundCommand::CutLocal),
+            Self::PasteLocal => Some(BoundCommand::PasteLocal),
             Self::Quit => Some(BoundCommand::Quit),
         }
     }
@@ -76,6 +82,18 @@ pub const PALETTE_ENTRIES: &[PaletteEntry] = &[
     PaletteEntry {
         command: PaletteCommand::Redo,
         label: "Redo",
+    },
+    PaletteEntry {
+        command: PaletteCommand::CopyLocal,
+        label: "Copy selection (local)",
+    },
+    PaletteEntry {
+        command: PaletteCommand::CutLocal,
+        label: "Cut selection (local)",
+    },
+    PaletteEntry {
+        command: PaletteCommand::PasteLocal,
+        label: "Paste local clipboard",
     },
     PaletteEntry {
         command: PaletteCommand::Quit,
