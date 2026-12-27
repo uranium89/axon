@@ -964,6 +964,13 @@ async fn actual_browser_local_draft_review() {
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires explicitly built WASM and installed sandboxed Chrome"]
+async fn actual_browser_draft_reconnect_later_typing() {
+    browser_case(true, false, true).await;
+}
+
+#[cfg(target_os = "linux")]
 async fn browser_case(reconnect: bool, performance: bool, draft: bool) {
     use std::{
         io::{BufRead, BufReader, Read, Write},
@@ -1004,7 +1011,9 @@ async fn browser_case(reconnect: bool, performance: bool, draft: bool) {
         let mut child = Command::new("node")
             .arg("crates/axon-web/remote-browser.mjs")
             .arg(format!("http://{address}"))
-            .arg(if reconnect {
+            .arg(if reconnect && draft {
+                "draft-reconnect"
+            } else if reconnect {
                 "reconnect"
             } else if performance {
                 "performance"
@@ -1110,9 +1119,12 @@ async fn browser_case(reconnect: bool, performance: bool, draft: bool) {
         String::from_utf8_lossy(&result.stderr)
     );
     if reconnect {
-        assert!(output.contains(
+        let expected = if draft {
+            "PASS: Chrome draft lost ACK, later typing, exact retry and separate reviewed send"
+        } else {
             "PASS: Chrome lost ACK, fresh ticket, retained draft and explicit keyboard retry"
-        ));
+        };
+        assert!(output.lines().any(|line| line == expected));
         assert!(fixture
             .shared
             .observed_exact_retry
@@ -1176,14 +1188,17 @@ async fn browser_case(reconnect: bool, performance: bool, draft: bool) {
     read_snapshot(&mut replica, &mut peer, MIN_FRAME, 4).await;
     assert_eq!(
         replica.confirmed().unwrap().text(),
-        if draft {
+        if reconnect && draft {
+            "fixture\r\n界🦀 local more later"
+        } else if draft {
             "fixture\r\n界🦀 local more"
         } else {
             "fixture\r\n中🦀"
         }
     );
-    assert_eq!(replica.confirmed().unwrap().revision(), 1);
-    println!("PASS: independent authority re-read verified exact Unicode/CRLF at revision 1");
+    let expected_revision = if reconnect && draft { 2 } else { 1 };
+    assert_eq!(replica.confirmed().unwrap().revision(), expected_revision);
+    println!("PASS: independent authority re-read verified exact Unicode/CRLF at revision {expected_revision}");
     close(&fixture, peer).await;
     fixture.shutdown().await;
 }

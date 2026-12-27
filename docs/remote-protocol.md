@@ -555,3 +555,14 @@ to demonstrate typing without sending, exact raw diff inspection,
 cancellation with retained draft, explicit reviewed send, and independent
 native authority verification. This is still a bounded loopback fallback,
 not a full graphical editor, secure WAN transport or desktop renderer.
+
+The combined draft-reconnect Chrome scenario deliberately loses the first
+reviewed edit's ACK **after** authority commit, continues local typing
+while disconnected, and supplies a new scoped ticket only after the
+connection closes. It checks that reconnect reconciles the verified
+snapshot without auto-retrying; explicit retry must send the identical
+retained original bytes without promoting later typing. A second separate
+review/send is required for the later text. The fixture compares the
+original and retried frame byte-for-byte and independently re-reads the
+authority at revision 2 with exact CRLF/Unicode. These remain synthetic
+loopback tests, not a claim of saved edits across browser reload or WAN.
