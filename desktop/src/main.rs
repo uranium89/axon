@@ -657,6 +657,7 @@ struct Desktop {
     notice: String,
     pending_close: Option<(DocumentId, Revision)>,
     smoke: bool,
+    synthetic_os_probe: bool,
     benchmark: Option<NativeBenchmark>,
     first_frame: bool,
 }
@@ -756,6 +757,8 @@ impl Desktop {
             notice,
             pending_close: None,
             smoke,
+            synthetic_os_probe: std::env::var("AXON_SYNTHETIC_OS_PROBE").ok().as_deref()
+                == Some("1"),
             benchmark,
             first_frame: true,
         }
@@ -830,6 +833,9 @@ impl Desktop {
             self.input_epoch = self.input_epoch.saturating_add(1);
             self.composition_epoch = self.composition_epoch.saturating_add(1);
             self.notice = "Composition canceled · original text retained".into();
+            if self.synthetic_os_probe {
+                println!("AXON_OS_INPUT_CANCEL");
+            }
             true
         } else {
             false
@@ -879,6 +885,9 @@ impl Desktop {
         };
         if let Some(c) = next {
             self.composition = Some((target, c));
+            if self.synthetic_os_probe {
+                println!("AXON_OS_INPUT_MARK");
+            }
             self.composition_epoch = self.composition_epoch.saturating_add(1);
             self.notice = "Composing · Enter via input method commits, Esc cancels".into();
             self.follow_caret();
@@ -932,6 +941,7 @@ impl Desktop {
             };
             (raw, text.to_owned())
         };
+        let had_mark = self.active_composition().is_some();
         match self.model.replace_input_range(
             target.view,
             target.revision,
@@ -940,6 +950,9 @@ impl Desktop {
             replacement,
         ) {
             Ok(()) => {
+                if self.synthetic_os_probe {
+                    println!("AXON_OS_INPUT_COMMIT marked={had_mark}");
+                }
                 self.composition = None;
                 self.composition_epoch = self.composition_epoch.saturating_add(1);
                 self.notice = String::new();
@@ -2373,6 +2386,9 @@ impl Desktop {
                     _ => {
                         if let Some(text) = &k.key_char {
                             if !text.chars().any(char::is_control) {
+                                if self.synthetic_os_probe && !text.is_ascii() {
+                                    println!("AXON_OS_UNICODE_KEY");
+                                }
                                 self.command(Command::Insert(text.clone()));
                                 true
                             } else {
@@ -4306,6 +4322,7 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
+                window.set_window_title("Axon");
                 let entity = cx.new(|cx| Desktop::new(&paths, smoke, benchmark, cx));
                 let close_entity = entity.clone();
                 window.on_window_should_close(cx, move |_, app| {
