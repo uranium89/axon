@@ -592,3 +592,24 @@ prints 495 normal application ACK samples (p50/p95/p99) and five recovery
 samples (min/max), and workload elapsed time, without logging text/tickets.
 It is an unshaped local loopback functional stress test, **not** a WAN,
 TLS, 1% IP packet-loss, or fixed reference-machine latency benchmark.
+
+## Repeated configured cold-browser benchmark
+
+A separate opt-in workflow runs 30 new sandboxed Chrome processes with
+fresh user-data directories, HTTP cache disabled and an exact CDP rule
+(40 ms configured latency, 6,250,000 B/s in both directions, equivalent
+to 50 Mbps). Each sample verifies the rule was applied to all three
+required HTTP assets, measures encoded/decoded/transfer bytes and time
+from navigation to verified initial snapshot, makes an actual keyboard
+edit and independently re-reads authority revision 1. Raw numbered
+measurements and p50/p95/p99, maximum route payload, tool/host metadata,
+commit and WASM hash appear in the job log. The measured configured
+loopback gates are ready p95 ≤3 s and encoded route ≤10 MiB.
+
+Run the "Repeated browser performance" workflow manually; it is also
+run when the workflow definition changes in a PR, not for unrelated
+code changes. The standard scoped CI retains one 60 ms/10 Mbps sample
+and the functional Chrome tests. Fresh browser/cache does not imply
+cold SSD, fixed hardware, real WAN/TLS RTT, WebSocket packet-loss
+shaping, compressed HTTP delivery or GPU rendering. No artifact is
+published.
