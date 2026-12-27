@@ -11,7 +11,9 @@ python3 -B scripts/package_terminal.py
 ```
 
 The script builds the host release target, verifies every ZIP entry against its source, then launches the extracted executable. Find the ZIP and its .sha256 file under target/pilot. BUILD.json records the source commit, Rust version, target, canonical committed lockfile digest, checkout lockfile digest (which can differ
-with Windows line endings), and member hashes, including Apache-2.0 LICENSE and the complete workspace THIRD_PARTY_NOTICES.txt. The packaging step is stable for identical inputs. Different linkers, host libraries or compiler environments can change binary hashes.
+with Windows line endings), and member hashes, including Apache-2.0 LICENSE and the complete workspace THIRD_PARTY_NOTICES.txt and the matching reviewed
+SPDX 2.3 source/build dependency graph (SBOM.spdx.json). The SBOM describes
+Cargo reachability, not all code actually linked or native runtime libraries. The packaging step is stable for identical inputs. Different linkers, host libraries or compiler environments can change binary hashes.
 
 For a transferred ZIP, confirm the exact commit and compare its SHA-256 with the trusted builder's record before extraction. A sidecar alone cannot authenticate a download. Stop on any mismatch. Use a new private folder containing only one ZIP and its sidecar.
 

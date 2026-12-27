@@ -47,8 +47,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Check locked license inventory and archive reader
-        run: python3 -B -m unittest discover -s scripts -p test_audit_licenses.py -v
+      - name: Check locked license inventory, SPDX snapshot and archive reader
+        run: |
+          python3 -B -m unittest discover -s scripts -p test_audit_licenses.py -v
+          python3 -B -m unittest discover -s scripts -p test_sbom.py -v
+          python3 -B -m unittest discover -s scripts -p test_osv.py -v
+          python3 -B scripts/sbom.py --check-lock
       - name: Run selector unit tests
         run: python3 .github/scripts/test_select_ci.py -v
       - name: Test PTY benchmark frame detection and statistics
@@ -178,6 +182,14 @@ jobs:
           cargo test "${TARGET_ARGS[@]}" --locked
           cargo clippy "${TARGET_ARGS[@]}" --all-targets --locked -- -D warnings
 
+      - name: Verify reviewed native CLI SPDX graph
+        if: needs.changes.outputs.mode == 'full' || contains(fromJSON(needs.changes.outputs.affected_crates_json), 'axon-cli')
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOST="$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')"
+          python -B scripts/sbom.py --check --package axon-cli --target "$HOST"
+
       - name: Actual terminal lifecycle, recovery, workspace, regex, clipboard and LSP PTY
         if: matrix.os == 'ubuntu-latest' && (needs.changes.outputs.mode == 'full' || contains(fromJSON(needs.changes.outputs.affected_crates_json), 'axon-cli'))
         run: |
@@ -203,6 +215,8 @@ jobs:
         run: cargo check -p axon-core -p axon-protocol --target wasm32-unknown-unknown --locked
       - if: needs.changes.outputs.run_wasm == 'true'
         run: cargo build -p axon-web --release --target wasm32-unknown-unknown --locked
+      - if: needs.changes.outputs.run_wasm == 'true'
+        run: python3 -B scripts/sbom.py --check --package axon-web --target wasm32-unknown-unknown
       - if: needs.changes.outputs.run_wasm == 'true'
         run: node crates/axon-web/smoke.mjs
       - if: needs.changes.outputs.run_wasm == 'true'

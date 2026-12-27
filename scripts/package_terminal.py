@@ -9,6 +9,8 @@ import tempfile
 import tomllib
 import zipfile
 
+import sbom
+
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "target" / "pilot"
 EXE = "axon.exe" if os.name == "nt" else "axon"
@@ -39,7 +41,7 @@ def archive(path, files):
 def verify_manifest(files):
     """Check the embedded member manifest independently of ZIP sidecar."""
     require("BUILD.json" in files, "missing BUILD.json")
-    require({EXE, "LICENSE", "THIRD_PARTY_NOTICES.txt"}.issubset(files), "missing required members")
+    require({EXE, "LICENSE", "THIRD_PARTY_NOTICES.txt", "SBOM.spdx.json"}.issubset(files), "missing required members")
     meta = json.loads(files["BUILD.json"])
     require(isinstance(meta, dict), "invalid BUILD.json")
     expected = {name: digest(data) for name, data in files.items() if name != "BUILD.json"}
@@ -50,6 +52,12 @@ def verify_manifest(files):
         require(isinstance(value, str) and len(value) == length
                 and all(ch in "0123456789abcdef" for ch in value), f"invalid {key}")
     require(isinstance(meta.get("target"), str) and meta["target"], "missing target")
+    doc = json.loads(files["SBOM.spdx.json"])
+    require(isinstance(doc, dict) and doc.get("spdxVersion") == "SPDX-2.3", "invalid packaged SBOM")
+    namespace = doc.get("documentNamespace")
+    require(isinstance(namespace, str) and meta.get("sbom_namespace") == namespace
+            and f"/{meta['target']}/" in namespace
+            and meta["lock_sha256"] in doc.get("comment", ""), "SBOM target/lock identity mismatch")
     return meta
 
 
@@ -115,12 +123,14 @@ def main():
     binary = (target / host / "release" / ("axon-cli.exe" if os.name == "nt" else "axon-cli")).read_bytes()
     files = {EXE: binary, "LICENSE": (ROOT / "LICENSE").read_bytes(),
              "THIRD_PARTY_NOTICES.txt": (ROOT / "THIRD_PARTY_NOTICES.txt").read_bytes(),
+             "SBOM.spdx.json": sbom.emit("axon-cli", host, expected_lock_hash=digest(lock_git)),
              "PILOT.md": (ROOT / "docs/terminal-pilot.md").read_bytes(),
              "lsp-client.md": (ROOT / "docs/lsp-client.md").read_bytes(),
              "recovery-journal.md": (ROOT / "docs/recovery-journal.md").read_bytes()}
     metadata = dict(commit=source, target=host, rustc=rust, profile="release",
                     lock_sha256=digest(lock_git),
                     checkout_lock_sha256=digest(lock_checkout),
+                    sbom_namespace=json.loads(files["SBOM.spdx.json"])["documentNamespace"],
                     sha256={name: digest(data) for name, data in files.items()})
     files["BUILD.json"] = (json.dumps(metadata, sort_keys=True, indent=2) + "\n").encode()
     OUT.mkdir(parents=True, exist_ok=True)

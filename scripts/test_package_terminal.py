@@ -26,9 +26,12 @@ class PackageTests(unittest.TestCase):
                 verify(path, checksum, files)
 
     def test_manifest_checks_member_hashes_and_provenance(self):
-        files = {EXE: b"program", "LICENSE": b"terms", "THIRD_PARTY_NOTICES.txt": b"notices"}
+        namespace = "https://example.invalid/spdx/fixture/digest"
+        graph = json.dumps({"spdxVersion":"SPDX-2.3","documentNamespace":namespace,"comment":"lock "+"b"*64}).encode()
+        files = {EXE: b"program", "LICENSE": b"terms", "THIRD_PARTY_NOTICES.txt": b"notices", "SBOM.spdx.json": graph}
         meta = {"commit": "a"*40, "target": "fixture", "lock_sha256": "b"*64,
-                "checkout_lock_sha256": "c"*64, "profile": "release", "sha256": {name: digest(data) for name,data in files.items()}}
+                "checkout_lock_sha256": "c"*64, "profile": "release", "sbom_namespace":namespace,
+                "sha256": {name: digest(data) for name,data in files.items()}}
         files["BUILD.json"] = json.dumps(meta).encode()
         self.assertEqual(verify_manifest(files), meta)
         with self.assertRaisesRegex(ValueError, "member hash"):
@@ -37,5 +40,7 @@ class PackageTests(unittest.TestCase):
             verify_manifest({name:data for name,data in files.items() if name != "LICENSE"})
         with self.assertRaisesRegex(ValueError, "invalid checkout_lock_sha256"):
             verify_manifest({**files, "BUILD.json": json.dumps({**meta, "checkout_lock_sha256": "bad"}).encode()})
+        with self.assertRaisesRegex(ValueError, "SBOM target/lock"):
+            verify_manifest({**files, "BUILD.json": json.dumps({**meta, "target": "wrong"}).encode()})
         with self.assertRaisesRegex(ValueError, "invalid commit"):
             verify_manifest({**files, "BUILD.json": json.dumps({**meta, "commit": "bad"}).encode()})
