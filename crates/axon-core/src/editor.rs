@@ -30,6 +30,7 @@ pub enum Command {
 pub enum EditorError {
     UnknownDocument,
     UnknownView,
+    DocumentInUse,
     Edit(EditError),
 }
 
@@ -136,6 +137,29 @@ impl Editor {
             },
         );
         Ok(id)
+    }
+
+    /// Close a single view, keeping the shared document and undo history.
+    pub fn close_view(&mut self, view: ViewId) -> Result<(), EditorError> {
+        self.views
+            .remove(&view)
+            .map(|_| ())
+            .ok_or(EditorError::UnknownView)
+    }
+
+    /// Release a document and its history after every attached view is closed.
+    /// The caller must separately resolve any unsaved-file confirmation.
+    pub fn close_document(&mut self, document: DocumentId) -> Result<(), EditorError> {
+        if !self.documents.contains_key(&document) {
+            return Err(EditorError::UnknownDocument);
+        }
+        if self.views.values().any(|view| view.document == document) {
+            return Err(EditorError::DocumentInUse);
+        }
+        self.documents.remove(&document);
+        self.undo_selections.remove(&document);
+        self.redo_selections.remove(&document);
+        Ok(())
     }
 
     /// Borrow a document by ID.
