@@ -108,16 +108,23 @@ def ime_gate(binary, root):
         if shutil.which("xprop"):
             servers=wait_for(lambda: (v if "@server=ibus" in (v:=command(["xprop","-root","XIM_SERVERS"],check=False)) else None),15,"IBus XIM registered on X11")
             print("Actual X11 IM server:",servers,flush=True)
-        engine()
-        reference = root/"reference.txt"; reference.write_bytes(b"")
-        mousepad = start(["mousepad",str(reference)],root/"mousepad.log",{"GTK_IM_MODULE":"xim","GDK_BACKEND":"x11"}); apps.append(mousepad)
-        focus_window("reference.txt",mousepad); engine()
-        key(*TELEX_KEYS); saved_bytes(reference,EXPECTED,reference=True)
-        # Cancel a single pending preedit via BackSpace and type a committed
-        # sentinel. Prevent a false pass from a save that never ran.
-        key("a","BackSpace","x","space"); saved_bytes(reference,EXPECTED+b"x ",reference=True)
-        print("PASS OS IBus Unikey Telex reference Mousepad phrase/final space and preedit cancellation",flush=True)
-        stop(mousepad);apps.remove(mousepad)
+        reference_error=None
+        mousepad=None
+        try:
+            engine()
+            reference = root/"reference.txt"; reference.write_bytes(b"")
+            mousepad = start(["mousepad",str(reference)],root/"mousepad.log",{"GTK_IM_MODULE":"xim","GDK_BACKEND":"x11"}); apps.append(mousepad)
+            focus_window("reference.txt",mousepad); engine()
+            key(*TELEX_KEYS); saved_bytes(reference,EXPECTED,reference=True)
+            # Cancel a pending preedit and commit sentinel; no unsaved false pass.
+            key("a","BackSpace","x","space"); saved_bytes(reference,EXPECTED+b"x ",reference=True)
+            print("PASS OS IBus Unikey Telex reference Mousepad phrase/final space and preedit cancellation",flush=True)
+        except (RuntimeError, AssertionError, subprocess.TimeoutExpired, OSError) as exc:
+            reference_error=exc
+            print(f"FAIL OS IBus reference: {exc}; continue independent Axon diagnostic",flush=True)
+        finally:
+            if mousepad is not None:
+                stop(mousepad);apps.remove(mousepad)
         target=root/"axon-unikey.txt";target.write_bytes(b"")
         axon=start([binary,str(target)],root/"axon.log", {"AXON_SYNTHETIC_OS_PROBE":"1"});apps.append(axon)
         focus_window("^Axon$",axon);engine()
@@ -133,6 +140,8 @@ def ime_gate(binary, root):
         print("Actual XIM adapter observations: marks=%d commits=%d cancel=%d unicode-key=%d" % (log.count("AXON_OS_INPUT_MARK"),log.count("AXON_OS_INPUT_COMMIT"),log.count("AXON_OS_INPUT_CANCEL"),log.count("AXON_OS_UNICODE_KEY")),flush=True)
         assert "AXON_OS_INPUT_COMMIT" in log or "AXON_OS_UNICODE_KEY" in log, "no observed real native Unicode input callback"
         print("PASS OS X11 IBus Unikey Telex Axon phrase/final space undo redo and preedit cancellation",flush=True)
+        if reference_error is not None:
+            raise RuntimeError("Reference failed; Axon diagnostic cannot establish comparative acceptance") from reference_error
     except BaseException:
         for name in ("ibus.log","mousepad.log","axon.log"):
             path=root/name
