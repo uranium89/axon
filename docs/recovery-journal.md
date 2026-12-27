@@ -1,8 +1,8 @@
 # Local recovery journal integrity (M6)
 
-Recovery is explicitly opt-in. The native journal adapter is not currently
-wired to automatic terminal checkpoints, restore dialogs, or deployment.
-It never opens or writes a recorded source path.
+Recovery is explicitly opt-in. The native journal adapter itself never
+opens or writes a recorded source path. Linux has the separately confirmed
+terminal preview described below; other interfaces have no automatic recovery.
 
 ## Record format and limits
 
@@ -37,8 +37,9 @@ and directory sync. A partial temporary file is not a valid checkpoint.
 An error before rename retains the previous checkpoint; after rename or
 removal, a failed durability/identity check is explicitly
 `MutationUnverified` (re-read; do not blindly retry or restore).
-No cross-process same-owner writer lock is provided yet; use a single owner
-writer and trusted parent directories. This is not protection against a
+The Linux terminal preview acquires a cooperative process-lifetime exclusive
+directory lease; the general journal port does not force that policy on all
+callers. Use trusted parent directories. This does not protect against a
 malicious same-user process.
 
 Windows uses owner-selected trusted private ACL directories, reparse-point
@@ -57,3 +58,26 @@ checksums, legacy salvage, key mismatch, temporary partial records,
 replacement refusal, Unix link/FIFO/directory replacement and permissions,
 and real native core restore after reopen with external source conflict.
 No real user data or automatic source write is used.
+
+## Linux terminal preview (#104)
+
+`axon --recovery-dir /trusted/private/state /absolute/project/file.txt`
+explicitly opts in for one existing writable regular file (no final symlink).
+The state directory must be separate from the source, have a trusted existing
+parent, and be owner-only; the running editor holds an exclusive cooperative
+directory lease. Existing checkpoint prompts before terminal mode: path,
+exact byte count/digest, original base and current disk identities; type
+`RESTORE` to open a recovered **unsaved RAM** buffer, or Enter to leave both
+source and checkpoint unchanged. If disk changed, ordinary save retains its
+conflict check against the original base. No automatic source save or
+unverified legacy migration. File switching is disabled in this preview.
+Offline agent/read-only modes and non-Linux are not combined with this mode.
+
+After edits settle for 300 ms a worker receives a cheap rope snapshot and
+serializes, checksums and atomically checkpoints off the frame thread.
+One outstanding job; status shows pending/writing/last acknowledged revision
+or error. Edits since the latest verified checkpoint, or during a crash
+mid-write, may not be recoverable. Clean successful save or explicitly
+confirmed discard clears only after ordered worker completion; I/O error or
+crash retains the last valid snapshot. Failure pauses checkpointing rather
+than pretending success. No automatic network or provider operation.
