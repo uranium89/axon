@@ -35,14 +35,14 @@ axon/
     axon-agent/        # ACP client, policy, isolated change staging
     axon-server/       # session/auth/transport/bounded queues
     axon-tui/          # Ratatui + Crossterm
-    axon-gpui/         # shared graphical widgets and input
     axon-web/          # WASM entry, browser adapters, transport
     axon-cli/          # binary axon, target-gated CLI entrypoints
+  desktop/           # axon-gpui standalone native workspace and lock
   tests/fixtures/
   benches/
   docs/adr/
 ```
-Start with buffer/core/platform/TUI/CLI only; introduce adjacent crates when milestone requires them. Dependency direction: CLI -> frontends/host -> core -> buffer/platform contracts, never reverse. Protocol uses core DTOs or neutral primitive types, no framework-specific types. Core has no OS/process/socket/GPU/UI dependencies, no Tokio requirement, no provider credentials. Native and wasm dependencies are target-gated; avoid all-features across mutually exclusive platform features.
+Start with buffer/core/platform/TUI/CLI only; introduce adjacent crates when milestone requires them. Dependency direction: CLI -> frontends/host -> core -> buffer/platform contracts, never reverse. Protocol uses core DTOs or neutral primitive types, no framework-specific types. Core has no OS/process/socket/GPU/UI dependencies, no Tokio requirement, no provider credentials. Native and wasm dependencies are target-gated; avoid all-features across mutually exclusive platform features. The owner-prioritized native GPUI preview uses its own desktop workspace and dependency inventory so CLI-only builds never resolve GPUI; affected shared core/platform changes select a separate fail-closed Linux desktop runner.
 
 ## 3. Document and editing model
 - DocumentId, ViewId, WorkspaceId are opaque IDs. Revision is monotonic u64 serialized as decimal string where JS interoperability matters. A saved revision and saved content hash are tracked independently.
