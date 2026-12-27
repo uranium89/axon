@@ -255,6 +255,9 @@ class SelectCiTests(unittest.TestCase):
         core = run_select("M\tcrates/axon-core/src/lib.rs\n")
         self.assertTrue(core.run_desktop)
         self.assertTrue(core.run_native)
+        syntax = run_select("M\tcrates/axon-syntax/src/lib.rs\n")
+        self.assertTrue(syntax.run_desktop)
+        self.assertTrue(syntax.run_native)
 
     def test_desktop_summary_is_fail_closed(self):
         base = dict(changes_result="success", run_native=False, native_result="skipped",

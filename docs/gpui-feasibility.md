@@ -5,7 +5,7 @@ Owner prioritized desktop and approved GPUI 0.3.0/native build dependencies
 on 2026-12-27. [PR #161](https://github.com/uranium89/axon/pull/161)
 uses the official published 0.3.0 release, upstream tag
 [531fd5df2f7fb9c6f8406f885c5254dfa5755ba9](https://github.com/zed-industries/gpui/tree/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9),
-in a separate desktop workspace with its own lock and 443 reviewed
+in a separate desktop workspace with its own lock and initially 443 reviewed
 Linux normal/build packages. [CI run 52104869978](https://github.com/uranium89/axon/actions/runs/52104869978)
 passed actual native build and Xvfb/software Vulkan post-frame focused
 synthetic keyboard edit/undo/split; exact binary SHA-256
@@ -70,3 +70,11 @@ Use only the configured loopback endpoint 127.0.0.1:8080. Select Hello world, in
 ## Evidence required before adoption
 
 For each native host and Chromium, Firefox and Safari, record revision, lock hash, compiler, flags, OS, browser, device, driver, actual renderer, errors and raw timings. All entries pending. Verify keyboard-only focus order, visible focus and restoration, accessible roles/names/selection in the platform tree and a real screen reader. Test Vietnamese and CJK IME preedit, candidate positioning, cancellation, commit exactly once and undo. Check combining marks, emoji, wide glyphs, zoom, resize, clipboard denial and focus loss without lost edits. Capture sanitized results and unresolved defects. Block release on critical accessibility or data loss failures. Follow the original DOM fallback gate in ARCHITECTURE.md if necessary. Existing WASM edit smoke is independent of GPUI.
+
+The Rust syntax adapter reuses the root's previously reviewed exact
+Tree-sitter 0.26.13, Tree-sitter Rust 0.24.2, tree-sitter-language 0.1.9 and
+streaming-iterator 0.1.9. Desktop selected normal/build graph expands to 448
+packages (four matching registry records and local axon-syntax only); all
+other selected records remain byte-identical. The revised desktop lock
+SHA-256 is `e695b3e6fbcf01cb8ae52b996c7cf3ab45871d6ba78835916e81605a8841a784`.
+Native Rust spans are not a claim of all language grammars or device support.

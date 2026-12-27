@@ -456,7 +456,7 @@ def select_ci(
         run_fmt=True,
         run_native=True,
         run_wasm=run_wasm,
-        run_desktop=desktop_seen or bool({"axon-core", "axon-buffer", "axon-platform"} & affected),
+        run_desktop=desktop_seen or bool({"axon-core", "axon-buffer", "axon-platform", "axon-syntax"} & affected),
         check_wasm_core=check_wasm_core,
         include_macos=include_macos if needs_all_os else False,
         native_packages=affected_sorted,

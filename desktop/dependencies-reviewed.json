@@ -1,5 +1,5 @@
 {
-  "lock_sha256": "6eb16e634fcb44d21725f281e657f71ab085a30009b347202158e459ca5e85a8",
+  "lock_sha256": "e695b3e6fbcf01cb8ae52b996c7cf3ab45871d6ba78835916e81605a8841a784",
   "notice": "Reviewed private native build; not distribution or GPU/device acceptance.",
   "packages": [
     {
@@ -261,6 +261,12 @@
     {
       "license": "Apache-2.0",
       "name": "axon-platform",
+      "source": "workspace",
+      "version": "0.0.0"
+    },
+    {
+      "license": "Apache-2.0",
+      "name": "axon-syntax",
       "source": "workspace",
       "version": "0.0.0"
     },
@@ -2332,6 +2338,13 @@
       "version": "0.4.4"
     },
     {
+      "checksum": "2b2231b7c3057d5e4ad0156fb3dc807d900806020c5ffa3ee6ff2c8c76fb8520",
+      "license": "MIT OR Apache-2.0",
+      "name": "streaming-iterator",
+      "source": "crates.io",
+      "version": "0.1.9"
+    },
+    {
       "checksum": "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731",
       "license": "MIT",
       "name": "strict-num",
@@ -2533,6 +2546,27 @@
       "name": "tracing-core",
       "source": "crates.io",
       "version": "0.1.37"
+    },
+    {
+      "checksum": "17ebdd3a5a7e28a1890b876fdbd0c3c0fe0a6336cffaa104f11b9f720c9daa29",
+      "license": "MIT",
+      "name": "tree-sitter",
+      "source": "crates.io",
+      "version": "0.26.13"
+    },
+    {
+      "checksum": "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a",
+      "license": "MIT",
+      "name": "tree-sitter-language",
+      "source": "crates.io",
+      "version": "0.1.9"
+    },
+    {
+      "checksum": "439e577dbe07423ec2582ac62c7531120dbfccfa6e5f92406f93dd271a120e45",
+      "license": "MIT",
+      "name": "tree-sitter-rust",
+      "source": "crates.io",
+      "version": "0.24.2"
     },
     {
       "checksum": "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31",

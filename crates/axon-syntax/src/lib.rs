@@ -209,8 +209,14 @@ impl Worker {
     }
 
     pub fn poll(&mut self, id: u64, revision: u64, buffer: &TextBuffer) -> &[Span] {
+        self.poll_ready(id, revision, buffer).unwrap_or(&[])
+    }
+
+    /// Distinguish pending work from a completed empty highlight set; never
+    /// return spans for another rope instance, document or revision.
+    pub fn poll_ready(&mut self, id: u64, revision: u64, buffer: &TextBuffer) -> Option<&[Span]> {
         if buffer.len_bytes() > MAX_BYTES {
-            return &[];
+            return Some(&[]);
         }
         if let Ok(result) = self.results.try_recv() {
             if result.0.matches(id, revision, buffer) {
@@ -235,7 +241,7 @@ impl Worker {
         self.current
             .as_ref()
             .filter(|(j, _)| j.matches(id, revision, buffer))
-            .map_or(&[], |(_, v)| v)
+            .map(|(_, v)| v.as_slice())
     }
 }
 
@@ -312,5 +318,26 @@ mod tests {
             .unwrap();
         assert_eq!(worker.poll(2, 1, &reopened), spans);
         assert!(worker.poll(2, 2, &reopened).is_empty());
+    }
+    #[test]
+    fn ready_empty_is_distinct_from_pending_and_stale() {
+        let (submit, requests) = mpsc::sync_channel(1);
+        let (send, results) = mpsc::sync_channel(1);
+        let mut worker = Worker {
+            submit,
+            results,
+            requested: None,
+            current: None,
+        };
+        let buffer = TextBuffer::new(String::new());
+        assert_eq!(worker.poll_ready(1, 0, &buffer), None);
+        let requested = requests.try_recv().unwrap();
+        send.try_send((requested, Vec::new())).unwrap();
+        assert_eq!(worker.poll_ready(1, 0, &buffer), Some([].as_slice()));
+        assert_eq!(worker.poll_ready(1, 1, &buffer), None);
+        let requested = requests.try_recv().unwrap();
+        send.try_send((requested, Vec::new())).unwrap();
+        let replacement = TextBuffer::new("x".into());
+        assert_eq!(worker.poll_ready(1, 1, &replacement), None);
     }
 }

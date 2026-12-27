@@ -12,7 +12,7 @@ Linux; macOS CI remains disabled by owner choice.
   531fd5df2f7fb9c6f8406f885c5254dfa5755ba9. Current Axon Rust 1.101.0.
 - Separate lock and selected Linux native dependency inventory.
   The registry lock includes inactive target/optional records. The actual
-  normal/build Linux tree is 443 packages (local Axon and registry);
+  normal/build Linux tree is 448 packages (local Axon and registry);
   screen-capture libraries are not selected by the actual tree. No
   screen-capture API, provider, remote service or arbitrary exec in app.
 - Not a public release license signoff: self_cell uses Apache-2.0
@@ -21,7 +21,7 @@ Linux; macOS CI remains disabled by owner choice.
   obligations before any public distribution.
 
 The native Linux job is required by the aggregate CI when desktop files,
-shared editor/core buffer or platform code, or full configuration change.
+shared editor/core buffer, syntax or platform code, or full configuration change.
 CLI-only changes skip the desktop job. Native system libraries and Xvfb /
 Mesa software Vulkan are installed on the dedicated disposable runner
 under the approved scope, not the user's Mac.
@@ -70,3 +70,11 @@ Shift-click extends the existing anchor. The native smoke verifies CJK/emoji
 and CRLF selection without changing raw text. Drag auto-scroll, mixed-direction
 selection geometry, horizontal navigation, IME and hardware/HiDPI validation
 remain follow-up work.
+
+Rust (.rs) highlighting reuses the already-approved `axon-syntax` worker and
+exact Tree-sitter Rust pins from the root lock. The desktop audit changes by
+only axon-syntax and the four existing reviewed registry records; no other
+versions/checksums change. Highlights are background, revision-bound, bounded
+to 512 KiB, rendered in the same shaped line as selection; other file types,
+large files or unavailable results remain plain. No TS/JSON/YAML grammars
+or other dependencies were added.
