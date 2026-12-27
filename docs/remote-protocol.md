@@ -490,3 +490,33 @@ no public listeners, external model calls or installed tools added.
 The existing selected WASM CI job runs the ignored actual browser test.
 Firefox/Safari, actual IME/accessibility, GPUI and secure remote identity
 remain separate gates.
+
+## Keyboard-selected exact range (M4.3 DOM fallback)
+
+When a verified confirmed document is at most 128 KiB, a read-only
+selection textarea permits ordinary browser keyboard/pointer selection.
+HTML textarea values normalize CRLF and lone CR to LF; selection
+positions are UTF-16 offsets. The portable WASM bridge maps those
+positions against the raw confirmed UTF-8 bytes (including BOM,
+CRLF and surrogate boundaries), refuses scalar interiors, oversized
+documents, stale view, dirty/conflict/disconnected state, and maps a
+zero-width selection to an insertion boundary. A selection action
+fills visible byte start/end and focuses the replacement field.
+It sends **nothing**; the existing distinct Apply action is still
+required. A changed verified revision resets the selection. Larger
+documents retain the explicit byte-range form. No new asset, permission,
+OS clipboard hook, automatic input transmission or reconnect is added.
+
+The ordinary actual Chrome scenario focuses confirmed text, uses physical
+CDP ArrowRight and Shift+ArrowRight events to select the CJK character
+following CRLF, activates Use selected range with Enter, and enters a
+replacement through CDP text insertion before activating Apply. It
+checks mapped bytes 9..12, explicit nothing-sent status, resulting
+Unicode/CRLF and revision against independent authority re-read. The
+WASM bridge smoke and native tests cover CRLF, lone CR, BOM, surrogate
+interior refusals and bounds. CDP text insertion is not evidence of
+native OS IME preedit/candidate handling. This is a bounded, deliberate
+selection-and-replacement UX, not a full graphical code editor or
+browser accessibility/clipboard permission certification.
+
+Unpaired UTF-16 replacement input is refused rather than silently encoded as U+FFFD.

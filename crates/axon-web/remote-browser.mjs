@@ -182,9 +182,31 @@ try {
   }
   stage = "keyboard focus";
   await devtools("Page.bringToFront", {}, sessionId);
-  const focused = await evaluate(`document.getElementById("start").value="9";
-    document.getElementById("end").value="12";
-    document.getElementById("replacement").value="中";
+  const selectionCase = !reconnect && !owner && !performanceMode;
+  if (selectionCase) {
+    stage = "keyboard selection";
+    const selectedFocus = await evaluate(`(() => {
+      const box=document.getElementById("confirmed-selection");
+      box.focus(); box.setSelectionRange(0,0);
+      return document.activeElement === box && !box.disabled && box.value === "fixture\\n界🦀";
+    })()`);
+    if (!selectedFocus) throw Error("Confirmed selection control unavailable");
+    for (let i=0;i<8;i++) {
+      await devtools("Input.dispatchKeyEvent", {type:"keyDown",key:"ArrowRight",code:"ArrowRight",windowsVirtualKeyCode:39,nativeVirtualKeyCode:39}, sessionId);
+      await devtools("Input.dispatchKeyEvent", {type:"keyUp",key:"ArrowRight",code:"ArrowRight",windowsVirtualKeyCode:39,nativeVirtualKeyCode:39}, sessionId);
+    }
+    await devtools("Input.dispatchKeyEvent", {type:"keyDown",key:"ArrowRight",code:"ArrowRight",modifiers:8,windowsVirtualKeyCode:39,nativeVirtualKeyCode:39}, sessionId);
+    await devtools("Input.dispatchKeyEvent", {type:"keyUp",key:"ArrowRight",code:"ArrowRight",modifiers:8,windowsVirtualKeyCode:39,nativeVirtualKeyCode:39}, sessionId);
+    await until('document.getElementById("confirmed-selection").selectionStart === 8 && document.getElementById("confirmed-selection").selectionEnd === 9');
+    if (!await evaluate('document.getElementById("use-selection").focus(); document.activeElement === document.getElementById("use-selection") && !document.getElementById("use-selection").disabled')) throw Error("Range action focus");
+    await devtools("Input.dispatchKeyEvent", {type:"keyDown",key:"Enter",code:"Enter",text:"\r",unmodifiedText:"\r",windowsVirtualKeyCode:13,nativeVirtualKeyCode:13}, sessionId);
+    await devtools("Input.dispatchKeyEvent", {type:"keyUp",key:"Enter",code:"Enter",windowsVirtualKeyCode:13,nativeVirtualKeyCode:13}, sessionId);
+    await until('document.getElementById("start").value === "9" && document.getElementById("end").value === "12" && document.activeElement === document.getElementById("replacement")');
+    await devtools("Input.insertText", {text:"中"}, sessionId);
+    await until('document.getElementById("replacement").value === "中" && document.getElementById("status").textContent.includes("nothing sent")');
+  }
+  const setup = selectionCase ? "" : 'document.getElementById("start").value="9"; document.getElementById("end").value="12"; document.getElementById("replacement").value="中";';
+  const focused = await evaluate(`${setup}
     const button = document.getElementById("apply");
     window.axonTestKeyboard = {keydown:0, click:0, submit:0};
     button.addEventListener("keydown", e => {
@@ -278,6 +300,7 @@ try {
   console.log(reconnect
     ? "PASS: Chrome lost ACK, fresh ticket, retained draft and explicit keyboard retry"
     : owner ? "PASS: Chrome owner-auth form and keyboard edit on runtime preview" : performanceMode ? "PASS: Chrome throttled authenticated snapshot and keyboard edit" : "PASS: Chrome WebSocket auth/replay denial, WASM snapshot and keyboard edit");
+  if (selectionCase) console.log("PASS: actual keyboard UTF-16 selection mapped to exact UTF-8/CRLF range and text entry");
   // Only numeric, validated measurements; no URLs, tickets or content.
   if (performanceMode) {
     const keys = ["latency_ms","download_bytes_per_sec","upload_bytes_per_sec","resource_count",

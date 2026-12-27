@@ -21,6 +21,10 @@ textarea{display:block;width:min(95%,36rem)} #status{font-weight:bold;color:#9be
 <button id="authorize">Connect / offer fresh ticket</button>
 </fieldset></form>
 <h2>Confirmed document</h2><pre id="confirmed" aria-label="Confirmed document"></pre>
+<label for="confirmed-selection">Select a range in confirmed text (128 KiB or smaller)</label>
+<textarea id="confirmed-selection" aria-describedby="selection-help" rows="5" readonly disabled spellcheck="false"></textarea>
+<p id="selection-help">Connect and verify the document to select text.</p>
+<button type="button" id="use-selection" disabled>Use selected range (review only)</button>
 <h2>Local draft</h2><pre id="draft" aria-label="Local draft"></pre>
 <section aria-label="Recovery actions">
 <button type="button" id="disconnect" disabled>Disconnect (keep draft)</button>
