@@ -57,3 +57,4 @@ jobs:
           xvfb-run -a -s '-screen 0 1280x800x24' timeout 60s desktop/target/debug/axon-gpui --smoke | tee "$OUT"
           grep 'PASS: GPUI native frame and focused synthetic keyboard edit/undo/split' "$OUT" >> "$GITHUB_STEP_SUMMARY"
           grep 'PASS: GPUI Open File keyboard cancel and async exact UTF-8/CRLF open; prior dirty tab retained' "$OUT" >> "$GITHUB_STEP_SUMMARY"
+          grep 'PASS: GPUI async save preserves newer edits, blocks in-flight close, and refuses external conflict' "$OUT" >> "$GITHUB_STEP_SUMMARY"
