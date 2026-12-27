@@ -178,11 +178,12 @@ jobs:
           cargo test "${TARGET_ARGS[@]}" --locked
           cargo clippy "${TARGET_ARGS[@]}" --all-targets --locked -- -D warnings
 
-      - name: Actual terminal crash recovery PTY
+      - name: Actual terminal crash recovery and workspace PTY
         if: matrix.os == 'ubuntu-latest' && (needs.changes.outputs.mode == 'full' || contains(fromJSON(needs.changes.outputs.affected_crates_json), 'axon-cli'))
         run: |
           cargo build -p axon-cli --locked
           python3 -B scripts/recovery_pty.py target/debug/axon-cli
+          python3 -B scripts/workspace_pty.py target/debug/axon-cli
 
   wasm:
     needs: changes
