@@ -5,10 +5,10 @@ use crate::{
     save_to_fs, BaseVersion, Command, DocumentId, Editor, EditorError, HistoryLimits,
     PersistenceError, Revision, SavedState, ViewId, ViewSnapshot,
 };
-use axon_platform::{Durability, FileSystem, SaveOutcome, SymlinkPolicy};
+use axon_platform::{Durability, FileSystem, LoadedFile, SaveOutcome, SymlinkPolicy};
 
 pub const MAX_WORKSPACE_TABS: usize = 16;
-const MAX_DOCUMENT_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_WORKSPACE_FILE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_OPEN_BYTES: usize = 256 * 1024 * 1024;
 const MAX_VISIBLE_LINES: usize = 256;
 const MAX_VISIBLE_BYTES: usize = 1 << 20;
@@ -18,6 +18,7 @@ pub enum WorkspaceError {
     Editor(EditorError),
     Persistence(PersistenceError),
     InvalidPath,
+    InvalidLoaded,
     Limit,
     UnknownTab,
     InactiveView,
@@ -99,7 +100,7 @@ impl WorkspaceEditor {
             .position(|t| t.document == id)
             .ok_or(WorkspaceError::UnknownTab)
     }
-    fn existing(&mut self, path: &str) -> Option<DocumentId> {
+    pub fn activate_open_path(&mut self, path: &str) -> Option<DocumentId> {
         let id = self
             .tabs
             .iter()
@@ -129,7 +130,7 @@ impl WorkspaceEditor {
         readonly: bool,
     ) -> Result<DocumentId, WorkspaceError> {
         if self.tabs.len() >= MAX_WORKSPACE_TABS
-            || text.len() > MAX_DOCUMENT_BYTES
+            || text.len() > MAX_WORKSPACE_FILE_BYTES
             || !self.budget(text.len())
         {
             return Err(WorkspaceError::Limit);
@@ -157,17 +158,28 @@ impl WorkspaceEditor {
         fs: &dyn FileSystem,
         path: &str,
     ) -> Result<DocumentId, WorkspaceError> {
-        if let Some(id) = self.existing(path) {
+        if let Some(id) = self.activate_open_path(path) {
             return Ok(id);
         }
         if self.tabs.len() >= MAX_WORKSPACE_TABS {
             return Err(WorkspaceError::Limit);
         }
         let loaded = fs
-            .load(path, Some(MAX_DOCUMENT_BYTES as u64))
+            .load(path, Some(MAX_WORKSPACE_FILE_BYTES as u64))
             .map_err(PersistenceError::Load)?;
-        if let Some(id) = self.existing(&loaded.path) {
+        self.accept_loaded(loaded)
+    }
+
+    /// Accept a completed trusted FileSystem load (for example on a
+    /// desktop background worker). The frontend must fence stale/cancelled
+    /// requests before calling. An already-open path is activated, never
+    /// replaced, even if the loaded result predates a local edit.
+    pub fn accept_loaded(&mut self, loaded: LoadedFile) -> Result<DocumentId, WorkspaceError> {
+        if let Some(id) = self.activate_open_path(&loaded.path) {
             return Ok(id);
+        }
+        if loaded.version.len != loaded.decoded.text.len() as u64 {
+            return Err(WorkspaceError::InvalidLoaded);
         }
         let saved = SavedState {
             path: loaded.path,
@@ -182,7 +194,7 @@ impl WorkspaceEditor {
         if path.is_empty() || path.contains('\0') {
             return Err(WorkspaceError::InvalidPath);
         }
-        if let Some(id) = self.existing(path) {
+        if let Some(id) = self.activate_open_path(path) {
             return Ok(id);
         }
         self.add_tab(
@@ -303,7 +315,7 @@ impl WorkspaceEditor {
                 .buffer()
                 .len_bytes()
                 .checked_add(additional)
-                .is_none_or(|n| n > MAX_DOCUMENT_BYTES)
+                .is_none_or(|n| n > MAX_WORKSPACE_FILE_BYTES)
                 || !self.budget(additional)
             {
                 return Err(WorkspaceError::Limit);
@@ -584,6 +596,34 @@ mod tests {
                 .buffer()
                 .len_bytes(),
             MAX_VISIBLE_BYTES + 1
+        );
+    }
+    #[test]
+    fn completed_background_load_never_replaces_dirty_open_tab() {
+        let mut fs = MemoryFileSystem::new();
+        fs.seed_file("a", b"original".to_vec());
+        let mut workspace = WorkspaceEditor::new();
+        let a = workspace.open_path(&fs, "a").unwrap();
+        let loaded = fs.load("a", Some(MAX_WORKSPACE_FILE_BYTES as u64)).unwrap();
+        let view = workspace.active_view().unwrap();
+        workspace
+            .dispatch(view, Command::Insert("dirty: ".into()))
+            .unwrap();
+        fs.seed_file("b", b"other".to_vec());
+        workspace.open_path(&fs, "b").unwrap();
+        assert_eq!(workspace.accept_loaded(loaded).unwrap(), a);
+        assert_eq!(
+            workspace.editor().document(a).unwrap().text(),
+            "dirty: original"
+        );
+        assert_eq!(workspace.active_view(), Some(view));
+        assert!(
+            workspace
+                .tabs()
+                .iter()
+                .find(|tab| tab.document == a)
+                .unwrap()
+                .dirty
         );
     }
 }
