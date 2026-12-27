@@ -131,9 +131,11 @@ sends only initialize and session/new for the empty workspace; no
 authenticate, prompt, provider configuration or model call. It reports
 v1 initialization, session ID readiness or an explicit auth-required
 limit; unexpected responses fail. Raw messages and stderr are not
-printed. The Ctrl-free pipe is owned/closed after the handshake; the
-outer supervisor enforces 90s and kills the exact container if needed,
-checks stopped state and removes only owned test resources. No image
+printed. The probe closes its owned stdin after the handshake, keeps the
+borrowed stdout pipe live for a bounded 1 MiB discard-only drain, and
+checks the Docker attachment exit. The outer supervisor enforces 90s,
+kills the exact container if needed, checks stopped state and explicit
+container exit code, and removes only owned test resources. No image
 push, artifact upload, host installation, credential sharing or real
 workspace is involved. Production session/auth, permission UX, safe
 provider egress, actual approved prompt, process supervision on another
