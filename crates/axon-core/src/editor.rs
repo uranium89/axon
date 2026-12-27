@@ -6,7 +6,7 @@ use crate::document::{
 };
 use crate::selection::{move_offset, Movement, Selection, SelectionSet};
 use axon_buffer::LineEnding;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 /// Default tab stop width used when computing visual columns.
@@ -31,6 +31,28 @@ pub enum EditorError {
     UnknownDocument,
     UnknownView,
     Edit(EditError),
+}
+
+/// Limit simultaneous cloned document histories in one in-memory agent batch.
+pub const MAX_AGENT_BATCH_DOCUMENTS: usize = 8;
+
+/// One already reviewed document's original-coordinate edits. This DTO
+/// does not grant write permission; only trusted callers may create a batch.
+pub struct AgentEditBatch {
+    pub document: DocumentId,
+    pub expected_revision: Revision,
+    pub edits: Vec<Edit>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentBatchError {
+    Empty,
+    Limit,
+    DuplicateDocument(DocumentId),
+    Document {
+        document: DocumentId,
+        error: EditorError,
+    },
 }
 
 impl From<EditError> for EditorError {
@@ -162,6 +184,61 @@ impl Editor {
         self.sync_selection_history_after_apply(document, previous, stats, None);
         self.map_views_for_steps(document, std::slice::from_ref(&change.changes), None);
         Ok(change)
+    }
+
+    /// Publish an approved in-memory multi-document agent batch only after
+    /// every target has an independently staged, retained and verified inverse.
+    /// All current revisions are checked under this exclusive editor borrow.
+    /// Histories remain per-document; this is not workspace-wide undo or disk
+    /// persistence. Approval is a trusted caller responsibility.
+    pub fn apply_agent_batch_undoable(
+        &mut self,
+        batches: Vec<AgentEditBatch>,
+    ) -> Result<Vec<ChangeSet>, AgentBatchError> {
+        if batches.is_empty() {
+            return Err(AgentBatchError::Empty);
+        }
+        if batches.len() > MAX_AGENT_BATCH_DOCUMENTS {
+            return Err(AgentBatchError::Limit);
+        }
+        let mut ids = BTreeSet::new();
+        for batch in &batches {
+            if !ids.insert(batch.document) {
+                return Err(AgentBatchError::DuplicateDocument(batch.document));
+            }
+        }
+
+        // No document, history or view is mutated while staging any target.
+        let mut prepared = Vec::with_capacity(batches.len());
+        for batch in batches {
+            let id = batch.document;
+            let doc = self
+                .document(id)
+                .map_err(|error| AgentBatchError::Document {
+                    document: id,
+                    error,
+                })?;
+            let previous = doc.history_stats();
+            let (staged, change) = doc
+                .stage_agent_edits(batch.expected_revision, batch.edits)
+                .map_err(|error| AgentBatchError::Document {
+                    document: id,
+                    error: error.into(),
+                })?;
+            prepared.push((id, previous, staged, change));
+        }
+
+        // All fallible validation completed. Swap prepared documents into the
+        // authoritative editor, then update their selection history and views.
+        let mut changes = Vec::with_capacity(prepared.len());
+        for (id, previous, staged, change) in prepared {
+            let stats = staged.history_stats();
+            self.documents.insert(id, staged);
+            self.sync_selection_history_after_apply(id, previous, stats, None);
+            self.map_views_for_steps(id, std::slice::from_ref(&change.changes), None);
+            changes.push(change);
+        }
+        Ok(changes)
     }
 
     /// Dispatch a high-level command targeting `view`.
