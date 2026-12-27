@@ -1078,39 +1078,96 @@ async fn actual_authenticated_500_edits_with_five_lost_acks() {
 #[tokio::test]
 #[ignore = "requires explicitly built WASM and installed sandboxed Chrome"]
 async fn actual_browser_authenticated_wasm_replica() {
-    browser_case(false, false, false).await;
+    let _ = browser_case(false, false, false, false).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires explicitly built WASM and installed sandboxed Chrome"]
 async fn actual_browser_reconnect_lost_ack() {
-    browser_case(true, false, false).await;
+    let _ = browser_case(true, false, false, false).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires explicitly built WASM and installed sandboxed Chrome"]
 async fn actual_browser_throttled_payload() {
-    browser_case(false, true, false).await;
+    let _ = browser_case(false, true, false, false).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires explicitly built WASM and installed sandboxed Chrome"]
 async fn actual_browser_local_draft_review() {
-    browser_case(false, false, true).await;
+    let _ = browser_case(false, false, true, false).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires explicitly built WASM and installed sandboxed Chrome"]
 async fn actual_browser_draft_reconnect_later_typing() {
-    browser_case(true, false, true).await;
+    let _ = browser_case(true, false, true, false).await;
 }
 
 #[cfg(target_os = "linux")]
-async fn browser_case(reconnect: bool, performance: bool, draft: bool) {
+struct BrowserMetrics {
+    encoded_bytes: u64,
+    transfer_bytes: u64,
+    ready_ms: f64,
+    ack_ms: f64,
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "opt-in benchmark: 30 fresh sandboxed Chrome profiles"]
+async fn browser_reference_profile_30_fresh() {
+    const SAMPLES: usize = 30;
+    let mut ready = Vec::with_capacity(SAMPLES);
+    let mut ack = Vec::with_capacity(SAMPLES);
+    let mut encoded = Vec::with_capacity(SAMPLES);
+    let mut transfer = Vec::with_capacity(SAMPLES);
+    for index in 0..SAMPLES {
+        let metrics = browser_case(false, true, false, true)
+            .await
+            .expect("verified profile metrics");
+        println!(
+            "REFERENCE_SAMPLE {} ready_ms={:.2} ack_ms={:.2} encoded_bytes={} transfer_bytes={}",
+            index + 1,
+            metrics.ready_ms,
+            metrics.ack_ms,
+            metrics.encoded_bytes,
+            metrics.transfer_bytes
+        );
+        ready.push(metrics.ready_ms);
+        ack.push(metrics.ack_ms);
+        encoded.push(metrics.encoded_bytes);
+        transfer.push(metrics.transfer_bytes);
+    }
+    ready.sort_by(f64::total_cmp);
+    ack.sort_by(f64::total_cmp);
+    encoded.sort_unstable();
+    transfer.sort_unstable();
+    let at = |pct: usize| (SAMPLES * pct).div_ceil(100) - 1;
+    println!("REFERENCE_SUMMARY n={SAMPLES} configured_latency_ms=40 configured_download_Bps=6250000 configured_upload_Bps=6250000 ready_p50_ms={:.2} ready_p95_ms={:.2} ready_p99_ms={:.2} ack_p50_ms={:.2} ack_p95_ms={:.2} ack_p99_ms={:.2} encoded_max_bytes={} transfer_max_bytes={}",
+        ready[at(50)], ready[at(95)], ready[at(99)], ack[at(50)], ack[at(95)], ack[at(99)],
+        encoded[SAMPLES - 1], transfer[SAMPLES - 1]);
+    assert!(
+        ready[at(95)] <= 3000.0,
+        "configured cold-browser ready p95 exceeded three seconds"
+    );
+    assert!(
+        encoded[SAMPLES - 1] <= 10 * 1024 * 1024,
+        "encoded route exceeds ten MiB"
+    );
+}
+
+#[cfg(target_os = "linux")]
+async fn browser_case(
+    reconnect: bool,
+    performance: bool,
+    draft: bool,
+    reference: bool,
+) -> Option<BrowserMetrics> {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         path::Path,
@@ -1154,6 +1211,8 @@ async fn browser_case(reconnect: bool, performance: bool, draft: bool) {
                 "draft-reconnect"
             } else if reconnect {
                 "reconnect"
+            } else if reference {
+                "performance-reference"
             } else if performance {
                 "performance"
             } else if draft {
@@ -1257,6 +1316,7 @@ async fn browser_case(reconnect: bool, performance: bool, draft: bool) {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+    let mut measured = None;
     if reconnect {
         let expected = if draft {
             "PASS: Chrome draft lost ACK, later typing, exact retry and separate reviewed send"
@@ -1286,16 +1346,28 @@ async fn browser_case(reconnect: bool, performance: bool, draft: bool) {
             assert!(n.is_finite() && n > 0.0 && n < 30_000.0);
             n
         };
-        assert_eq!(integer(0), 60);
-        assert_eq!(integer(1), 1_250_000);
-        assert_eq!(integer(2), 625_000);
+        let (latency, download, upload) = if reference {
+            (40, 6_250_000, 6_250_000)
+        } else {
+            (60, 1_250_000, 625_000)
+        };
+        assert_eq!(integer(0), latency);
+        assert_eq!(integer(1), download);
+        assert_eq!(integer(2), upload);
         assert_eq!(integer(3), 3);
         assert_eq!(integer(4), 3);
         assert_eq!(integer(6), expected_decoded as u64);
         assert!((1..=10 * 1024 * 1024).contains(&integer(5)));
         assert!(integer(7) >= integer(5));
-        println!("PERF: Chrome loopback CDP 60ms/1250000/625000 Bps, resources=3, applied_rule=3, route_encoded_bytes={}, route_decoded_bytes={}, transfer_bytes={}, ready_ms={:.2}, key_ack_ms={:.2}",
-            integer(5), integer(6), integer(7), duration(8), duration(9));
+        let metrics = BrowserMetrics {
+            encoded_bytes: integer(5),
+            transfer_bytes: integer(7),
+            ready_ms: duration(8),
+            ack_ms: duration(9),
+        };
+        println!("PERF: Chrome loopback CDP {latency}ms/{download}/{upload} Bps, resources=3, applied_rule=3, route_encoded_bytes={}, route_decoded_bytes={}, transfer_bytes={}, ready_ms={:.2}, key_ack_ms={:.2}",
+            metrics.encoded_bytes, integer(6), metrics.transfer_bytes, metrics.ready_ms, metrics.ack_ms);
+        measured = Some(metrics);
     } else if draft {
         assert!(output
             .starts_with("PASS: Chrome local draft, cancel review, explicit send and exact CRLF"));
@@ -1348,4 +1420,5 @@ async fn browser_case(reconnect: bool, performance: bool, draft: bool) {
     println!("PASS: independent authority re-read verified exact Unicode/CRLF at revision {expected_revision}");
     close(&fixture, peer).await;
     fixture.shutdown().await;
+    measured
 }
