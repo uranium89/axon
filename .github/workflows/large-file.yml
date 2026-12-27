@@ -1,0 +1,43 @@
+name: Terminal large-file smoke
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/axon-buffer/**"
+      - "crates/axon-core/src/document.rs"
+      - "crates/axon-core/src/editor.rs"
+      - "crates/axon-cli/src/main.rs"
+      - "crates/axon-platform/src/native.rs"
+      - "crates/axon-tui/src/viewport.rs"
+      - "crates/axon-tui/src/ratatui_view.rs"
+      - "crates/axon-tui/src/overlay.rs"
+      - "crates/axon-tui/src/syntax.rs"
+      - "scripts/large_file_pty.py"
+      - "scripts/recovery_pty.py"
+      - "scripts/isolation/tui_pty.py"
+      - ".github/workflows/large-file.yml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  large-file-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build locked release CLI
+        run: cargo build --release --locked -p axon-cli
+      - name: Actual 100 MiB terminal smoke and measurements
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -srm
+          rustc --version
+          python3 -B scripts/large_file_pty.py target/release/axon-cli
