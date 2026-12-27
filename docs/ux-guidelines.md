@@ -39,3 +39,46 @@ Every UI/UX PR description or review comment must include:
 2. **Avoided / tradeoffs** — anti-patterns intentionally skipped.
 3. **Observable check** — concrete keyboard, error, or edge-case test evidence.
 4. **Untested limitations** — unverified terminals, renderers, platforms, or blocked dependencies.
+
+### Local agent context preview (M5.2/M5.4, #78)
+
+Select a single nonempty range with the editor's selection keys, open
+the configured command palette (default F1), search **Preview agent
+context**, then Enter. There is no new reserved shortcut, no implicit
+whole-file selection, and no connected provider. The local-only panel
+shows the lexical workspace-relative label, exact byte interval/length,
+revision, SHA-256 and a wrapped, byte-offset escaped projection from
+the authoritative in-memory document. Literal backslash, line endings,
+tabs, terminal controls, bidi and zero-width characters are explicitly
+escaped so the preview doesn't inject terminal controls or hide changes.
+The workspace label is not a filesystem authorization; no disk is read.
+
+Up/Down, Page Up/Down, Home/End and Left/Right scroll; Escape or Ctrl+C
+closes only the preview and restores editor focus. Tiny terminals show
+resize/close feedback without any send action. Context snapshot is
+bounded to 64 KiB and uses the same Entry capture/range/path validation
+as the eventual context review. Empty/multiple ranges, invalid/outside
+labels or oversize selections receive explicit local feedback. If the
+document revision or selection changes, close the stale preview.
+No editing, saving, prompt, provider identity, approve/send/grant or
+filesystem/terminal action is exposed by this panel; it does not claim
+an agent is connected just because the offline handshake works.
+Dirty buffer, selection direction, undo history and scroll are not
+replaced by preview state.
+
+**TasteKit output contract:** accessibility-focus topmost keyboard
+surface, linear-design preserved editor state, async-feedback explicit
+local/no-send and refusal status; no hidden whole-document sharing or
+fake provider. Observable keyboard events and Ratatui TestBackend
+render/focus/resize tests use actual Unicode/CRLF/controls and a dirty
+buffer; small terminal and stale snapshot checked independently. Actual
+provider authorization, permission/diff review interaction, GPU/web
+renderers and macOS remain untested here. The workspace-local axon-agent
+edge adds no registry dependency or version; audited target graphs and
+notices remain unchanged.
+
+Linux PTY smoke on pinned Rust 1.101.0: launched the built axon-cli on
+a synthetic CRLF file, sent five Shift+Right events, F1, "preview agent",
+Enter, Escape and Ctrl+Q. Observed the local-only panel and exact
+`00000000: hello` row, unchanged file bytes, exit 0 and alternate-screen
+restoration. No provider or real workspace was involved.
