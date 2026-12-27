@@ -96,3 +96,13 @@ Changing preferences preserves the current document and selection; manually
 scrolled panes retain their position unless a previously visible caret would
 be clipped. Palette text/selected/syntax colors are contrast-tested numerically;
 physical HiDPI, OS accessibility and preference persistence are not claimed.
+
+Keyboard focus: F6 cycles editor, toolbar, file tabs and back (Shift+F6
+reverses); in chrome, Left/Right or Tab/Shift+Tab traverse items,
+Enter/Space activates, Esc returns to the editor. Ctrl+Tab/Ctrl+Shift+Tab
+cycle open files; ordinary Tab in editor still inserts indentation. Toolbar
+and tab controls use actual GPUI focus handles, focus-visible outlines and
+AccessKit roles, labels, shortcut annotations, selected tab state. The
+active editor exposes labeled visible rows only when OS accessibility is
+active; native screen-reader and full text navigation acceptance still
+requires an actual assistive-technology session.

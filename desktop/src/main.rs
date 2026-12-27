@@ -346,19 +346,21 @@ struct NativeInputBridge {
 impl NativeInputBridge {
     fn with<T>(
         &self,
+        window: &mut Window,
         cx: &mut App,
-        f: impl FnOnce(&mut Desktop, &mut Context<Desktop>) -> T,
+        f: impl FnOnce(&mut Desktop, &mut Window, &mut Context<Desktop>) -> T,
     ) -> Option<T> {
         self.owner
             .update(cx, |desktop, cx| {
-                if desktop.input_epoch == self.epoch
+                if desktop.focus.is_focused(window)
+                    && desktop.input_epoch == self.epoch
                     && desktop.input_target == Some((self.view, self.document))
                     && desktop.model.active_view() == Some(self.view)
                     && desktop.model.active_document() == Some(self.document)
                     && desktop.open_gate.phase == OpenPhase::Idle
                     && desktop.pending_close.is_none()
                 {
-                    Some(f(desktop, cx))
+                    Some(f(desktop, window, cx))
                 } else {
                     None
                 }
@@ -371,10 +373,10 @@ impl gpui::InputHandler for NativeInputBridge {
     fn selected_text_range(
         &mut self,
         ignore_disabled: bool,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> Option<gpui::UTF16Selection> {
-        self.with(cx, |d, _| {
+        self.with(window, cx, |d, _, _| {
             if !ignore_disabled && !d.input_editable() {
                 return None;
             }
@@ -393,20 +395,22 @@ impl gpui::InputHandler for NativeInputBridge {
         })
         .flatten()
     }
-    fn marked_text_range(&mut self, _: &mut Window, cx: &mut App) -> Option<Range<usize>> {
-        self.with(cx, |d, _| d.active_composition().map(|c| c.marked.clone()))
-            .flatten()
+    fn marked_text_range(&mut self, window: &mut Window, cx: &mut App) -> Option<Range<usize>> {
+        self.with(window, cx, |d, _, _| {
+            d.active_composition().map(|c| c.marked.clone())
+        })
+        .flatten()
     }
     fn text_for_range(
         &mut self,
         range: Range<usize>,
         adjusted: &mut Option<Range<usize>>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> Option<String> {
         *adjusted = None;
         let text = self
-            .with(cx, |d, _| {
+            .with(window, cx, |d, _, _| {
                 if !d.input_range_allowed(&range) {
                     return None;
                 }
@@ -423,7 +427,7 @@ impl gpui::InputHandler for NativeInputBridge {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.with(cx, |d, cx| {
+        self.with(window, cx, |d, window, cx| {
             d.native_commit(range, text);
             window.notify_text_input_changed(&d.focus);
             cx.notify();
@@ -437,14 +441,14 @@ impl gpui::InputHandler for NativeInputBridge {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.with(cx, |d, cx| {
+        self.with(window, cx, |d, window, cx| {
             d.native_mark(range, text, selection);
             window.notify_text_input_changed(&d.focus);
             cx.notify();
         });
     }
     fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
-        self.with(cx, |d, cx| {
+        self.with(window, cx, |d, window, cx| {
             if let Some(text) = d.active_composition().map(|c| c.text.clone()) {
                 d.native_commit(None, &text);
             }
@@ -453,7 +457,7 @@ impl gpui::InputHandler for NativeInputBridge {
         });
     }
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut App) {
-        self.with(cx, |d, cx| {
+        self.with(window, cx, |d, window, cx| {
             match plain_clipboard(item) {
                 Ok(text) => d.native_commit(None, &text),
                 Err(m) => d.notice = m.into(),
@@ -465,42 +469,68 @@ impl gpui::InputHandler for NativeInputBridge {
     fn bounds_for_range(
         &mut self,
         range: Range<usize>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> Option<Bounds<gpui::Pixels>> {
-        self.with(cx, |d, _| d.input_bounds(range)).flatten()
+        self.with(window, cx, |d, _, _| d.input_bounds(range))
+            .flatten()
     }
     fn character_index_for_point(
         &mut self,
         point: gpui::Point<gpui::Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> Option<usize> {
-        self.with(cx, |d, _| d.input_index_for_point(point))
+        self.with(window, cx, |d, _, _| d.input_index_for_point(point))
             .flatten()
     }
     fn set_selected_text_range(&mut self, range: Range<usize>, window: &mut Window, cx: &mut App) {
-        self.with(cx, |d, cx| {
+        self.with(window, cx, |d, window, cx| {
             d.native_selection(range);
             window.notify_text_selection_changed(&d.focus);
             cx.notify();
         });
     }
-    fn text_length_utf16(&mut self, _: &mut Window, cx: &mut App) -> Option<usize> {
-        self.with(cx, |d, _| d.input_buffer().map(|b| b.rope().len_utf16_cu()))
+    fn text_length_utf16(&mut self, window: &mut Window, cx: &mut App) -> Option<usize> {
+        self.with(window, cx, |d, _, _| {
+            d.input_buffer().map(|b| b.rope().len_utf16_cu())
+        })
+        .flatten()
+    }
+    fn accepts_text_input(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        self.with(window, cx, |d, _, _| d.input_editable())
+            .unwrap_or(false)
+    }
+    fn prefers_ime_for_printable_keys(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        self.with(window, cx, |d, _, _| d.input_editable())
+            .unwrap_or(false)
+    }
+    fn text_input_editable_range(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Range<usize>> {
+        self.with(window, cx, |d, _, _| d.native_editable_context())
             .flatten()
-    }
-    fn accepts_text_input(&mut self, _: &mut Window, cx: &mut App) -> bool {
-        self.with(cx, |d, _| d.input_editable()).unwrap_or(false)
-    }
-    fn prefers_ime_for_printable_keys(&mut self, _: &mut Window, cx: &mut App) -> bool {
-        self.with(cx, |d, _| d.input_editable()).unwrap_or(false)
-    }
-    fn text_input_editable_range(&mut self, _: &mut Window, cx: &mut App) -> Option<Range<usize>> {
-        self.with(cx, |d, _| d.native_editable_context()).flatten()
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ChromeControl {
+    Open,
+    FontDown,
+    FontUp,
+    Theme,
+    ClosePane,
+    Tab(DocumentId),
+}
+const TOOLBAR: [ChromeControl; 5] = [
+    ChromeControl::Open,
+    ChromeControl::FontDown,
+    ChromeControl::FontUp,
+    ChromeControl::Theme,
+    ChromeControl::ClosePane,
+];
 struct Desktop {
     model: WorkspaceEditor,
     demo_documents: BTreeSet<DocumentId>,
@@ -528,6 +558,7 @@ struct Desktop {
     smoke_previous: Option<DocumentId>,
     smoke_stage: u8,
     focus: FocusHandle,
+    chrome_focus: BTreeMap<ChromeControl, FocusHandle>,
     notice: String,
     pending_close: Option<(DocumentId, Revision)>,
     smoke: bool,
@@ -607,6 +638,7 @@ impl Desktop {
             smoke_previous: None,
             smoke_stage: 0,
             focus: cx.focus_handle(),
+            chrome_focus: BTreeMap::new(),
             notice,
             pending_close: None,
             smoke,
@@ -1112,7 +1144,7 @@ impl Desktop {
         self.start_save(document, cx);
     }
 
-    fn next_tab(&mut self) {
+    fn next_tab_direction(&mut self, reverse: bool) {
         let tabs = self.model.tabs();
         if tabs.is_empty() {
             return;
@@ -1121,7 +1153,14 @@ impl Desktop {
             .iter()
             .position(|tab| Some(tab.document) == self.model.active_document())
             .unwrap_or(0);
-        let _ = self.model.activate(tabs[(at + 1) % tabs.len()].document);
+        let _ = self.model.activate(
+            tabs[if reverse {
+                (at + tabs.len() - 1) % tabs.len()
+            } else {
+                (at + 1) % tabs.len()
+            }]
+            .document,
+        );
     }
 
     fn caret_visible(&self, rows: usize) -> bool {
@@ -1389,6 +1428,171 @@ impl Desktop {
         };
     }
 
+    fn toolbar_controls(&self) -> Vec<ChromeControl> {
+        let split = self
+            .model
+            .tabs()
+            .iter()
+            .any(|t| Some(t.document) == self.model.active_document() && t.panes.len() == 2);
+        TOOLBAR
+            .into_iter()
+            .filter(|c| *c != ChromeControl::ClosePane || split)
+            .collect()
+    }
+    fn tab_controls(&self) -> Vec<ChromeControl> {
+        self.model
+            .tabs()
+            .iter()
+            .map(|t| ChromeControl::Tab(t.document))
+            .collect()
+    }
+    fn refresh_chrome_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let controls = self
+            .toolbar_controls()
+            .into_iter()
+            .chain(self.tab_controls())
+            .collect::<BTreeSet<_>>();
+        if self
+            .chrome_focus
+            .iter()
+            .any(|(control, focus)| !controls.contains(control) && focus.is_focused(window))
+        {
+            self.focus.focus(window, cx);
+        }
+        self.chrome_focus
+            .retain(|control, _| controls.contains(control));
+        for control in controls {
+            self.chrome_focus
+                .entry(control)
+                .or_insert_with(|| cx.focus_handle());
+        }
+    }
+    fn focused_control(&self, window: &Window) -> Option<ChromeControl> {
+        self.chrome_focus
+            .iter()
+            .find_map(|(control, handle)| handle.is_focused(window).then_some(*control))
+    }
+    fn focus_control(
+        &mut self,
+        control: ChromeControl,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input_epoch = self.input_epoch.saturating_add(1);
+        if let Some(handle) = self.chrome_focus.get(&control) {
+            handle.focus(window, cx);
+        }
+    }
+    fn focus_chrome_cycle(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs = self.tab_controls();
+        let toolbar = self.toolbar_controls();
+        let active = self
+            .model
+            .active_document()
+            .map(ChromeControl::Tab)
+            .or_else(|| tabs.first().copied());
+        let target = match (self.focused_control(window), reverse) {
+            (None, false) => toolbar.first().copied(),
+            (None, true) => active.or_else(|| toolbar.last().copied()),
+            (Some(ChromeControl::Tab(_)), false) => None,
+            (Some(ChromeControl::Tab(_)), true) => toolbar.first().copied(),
+            (Some(_), false) => active,
+            (Some(_), true) => None,
+        };
+        if let Some(control) = target {
+            self.focus_control(control, window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+    fn activate_control(
+        &mut self,
+        control: ChromeControl,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match control {
+            ChromeControl::Open => {
+                self.begin_open();
+                self.focus.focus(window, cx);
+            }
+            ChromeControl::FontDown => self.set_font(self.font_size.saturating_sub(1)),
+            ChromeControl::FontUp => self.set_font(self.font_size.saturating_add(1)),
+            ChromeControl::Theme => self.toggle_theme(),
+            ChromeControl::ClosePane => {
+                self.close_focused_split();
+                self.focus.focus(window, cx);
+            }
+            ChromeControl::Tab(id) => {
+                self.cancel_paste();
+                self.pointer_drag = None;
+                let _ = self.model.activate(id);
+            }
+        }
+    }
+    fn route_chrome_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.open_gate.phase != OpenPhase::Idle
+            || self.pending_close.is_some()
+            || self.composition.is_some()
+        {
+            return false;
+        }
+        let k = &event.keystroke;
+        let m = k.modifiers;
+        if k.key == "f6" && !m.alt && !m.control && !m.platform {
+            self.focus_chrome_cycle(m.shift, window, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
+        let Some(control) = self.focused_control(window) else {
+            return false;
+        };
+        let mut handled = true;
+        match k.key.as_str() {
+            "escape" => self.focus.focus(window, cx),
+            "enter" | "space" if !m.control && !m.alt && !m.platform => {
+                self.activate_control(control, window, cx)
+            }
+            "tab" if m.control && !m.alt && !m.platform => {
+                self.next_tab_direction(m.shift);
+                if let Some(id) = self.model.active_document() {
+                    self.focus_control(ChromeControl::Tab(id), window, cx);
+                }
+            }
+            "left" | "right" | "tab" if !m.control && !m.alt && !m.platform => {
+                let group = if matches!(control, ChromeControl::Tab(_)) {
+                    self.tab_controls()
+                } else {
+                    self.toolbar_controls()
+                };
+                if let Some(i) = group.iter().position(|c| *c == control) {
+                    let back = k.key == "left" || (k.key == "tab" && m.shift);
+                    let next = if back {
+                        (i + group.len() - 1) % group.len()
+                    } else {
+                        (i + 1) % group.len()
+                    };
+                    self.focus_control(group[next], window, cx);
+                }
+            }
+            _ => {
+                handled = false;
+            }
+        }
+        // Do not route ordinary characters to the editor when a chrome control
+        // holds actual keyboard focus. Unhandled system shortcuts can propagate.
+        if handled {
+            cx.stop_propagation();
+            cx.notify();
+        }
+        true
+    }
     fn set_font(&mut self, font: u8) {
         if self.composition.is_some()
             || self.open_gate.phase != OpenPhase::Idle
@@ -1442,6 +1646,12 @@ impl Desktop {
         // navigation away and back before a slow platform reply.
         self.pointer_drag = None;
         let cancelled = self.cancel_paste();
+        if self.route_chrome_key(event, window, cx) {
+            if cancelled {
+                cx.notify();
+            }
+            return;
+        }
         if m.alt
             && !m.control
             && !m.platform
@@ -1554,7 +1764,7 @@ impl Desktop {
                     true
                 }
                 "tab" => {
-                    self.next_tab();
+                    self.next_tab_direction(m.shift);
                     true
                 }
                 "w" => {
@@ -1875,7 +2085,13 @@ impl Desktop {
         .detach();
     }
 
-    fn line_row(&self, view: ViewId, index: usize, line: &str) -> gpui::Div {
+    fn line_row(
+        &self,
+        view: ViewId,
+        index: usize,
+        line: &str,
+        a11y_active: bool,
+    ) -> impl IntoElement {
         let state = self.model.editor().view(view).expect("rendered view");
         let doc = self
             .model
@@ -1914,6 +2130,7 @@ impl Desktop {
         let mark_raw = composition.and_then(|c| ime::raw_range(&c.projection, c.marked.clone()));
         let projection_epoch = composition.map(|_| self.composition_epoch);
         let visual = VisualLine::new(line);
+        let accessible_line = a11y_active.then(|| format!("Line {}: {}", index + 1, visual.text));
         let selection = visual
             .display_for_raw(selected_start)
             .zip(visual.display_for_raw(selected_end))
@@ -2023,6 +2240,10 @@ impl Desktop {
         .h(px(row))
         .min_w(px(0.));
         div()
+            .id(format!("editor-line-{}-{}", view.0, index))
+            .when_some(accessible_line, |row, label| {
+                row.role(gpui::Role::Label).aria_label(label)
+            })
             .flex()
             .h(px(row))
             .flex_shrink_0()
@@ -2306,11 +2527,108 @@ fn smoke_font_theme(window: &mut Window, app: &mut App, entity: gpui::Entity<Des
         let hits=desktop.row_hits.borrow();assert!(!hits.is_empty());assert!(hits.values().all(|hit|hit.painted_theme&&hit.layout.font_size==px(f32::from(DEFAULT_FONT+4))));drop(hits);
         window.dispatch_event(smoke_key("0",None,true),app);
         window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent{keystroke:Keystroke{modifiers:Modifiers{alt:true,..Default::default()},key:"t".into(),key_char:None},is_held:false,prefer_character_input:false}),app);
-        window.on_next_frame(move |_,app|{
+        window.on_next_frame(move |window,app|{
             let desktop=entity.read(app);assert_eq!(desktop.font_size,DEFAULT_FONT);assert!(!desktop.theme.light);assert_eq!(desktop.rows,old_rows);assert_eq!(PasteTarget::capture(&desktop.model),Some(target));
             assert!(desktop.row_hits.borrow().values().all(|hit|!hit.painted_theme&&hit.layout.font_size==px(f32::from(DEFAULT_FONT))));
-            println!("PASS: GPUI font size and theme shortcuts repaint actual shaped rows without changing document or selection");app.quit();
+            println!("PASS: GPUI font size and theme shortcuts repaint actual shaped rows without changing document or selection");smoke_focus(window,app,entity);
         });
+    });
+}
+
+fn smoke_focus(window: &mut Window, app: &mut App, entity: gpui::Entity<Desktop>) {
+    let desktop = entity.read(app);
+    let target = PasteTarget::capture(&desktop.model).unwrap();
+    let text = desktop
+        .model
+        .editor()
+        .document(target.document)
+        .unwrap()
+        .text();
+    assert!(desktop.focus.is_focused(window));
+    let mut stale_bridge = NativeInputBridge {
+        owner: entity.downgrade(),
+        view: target.view,
+        document: target.document,
+        epoch: desktop.input_epoch,
+    };
+    window.dispatch_event(smoke_key("f6", None, false), app);
+    assert_eq!(
+        entity.read(app).focused_control(window),
+        Some(ChromeControl::Open)
+    );
+    gpui::InputHandler::replace_text_in_range(&mut stale_bridge, None, "stale", window, app);
+    window.dispatch_event(smoke_key("q", Some("q"), false), app);
+    assert_eq!(PasteTarget::capture(&entity.read(app).model), Some(target));
+    window.dispatch_event(smoke_key("right", None, false), app);
+    assert_eq!(
+        entity.read(app).focused_control(window),
+        Some(ChromeControl::FontDown)
+    );
+    window.dispatch_event(smoke_key("enter", None, false), app);
+    assert_eq!(entity.read(app).font_size, DEFAULT_FONT - 1);
+    assert_eq!(
+        entity.read(app).focused_control(window),
+        Some(ChromeControl::FontDown)
+    );
+    window.dispatch_event(smoke_key("f6", None, false), app);
+    assert_eq!(
+        entity.read(app).focused_control(window),
+        Some(ChromeControl::Tab(target.document))
+    );
+    window.dispatch_event(smoke_key("left", None, false), app);
+    let Some(ChromeControl::Tab(other)) = entity.read(app).focused_control(window) else {
+        panic!("tab traversal")
+    };
+    assert_ne!(other, target.document);
+    assert_eq!(
+        entity.read(app).model.active_document(),
+        Some(target.document)
+    );
+    window.dispatch_event(smoke_key("enter", None, false), app);
+    assert_eq!(entity.read(app).model.active_document(), Some(other));
+    window.dispatch_event(smoke_key("tab", None, true), app);
+    assert_eq!(
+        entity.read(app).model.active_document(),
+        Some(target.document)
+    );
+    assert_eq!(
+        entity.read(app).focused_control(window),
+        Some(ChromeControl::Tab(target.document))
+    );
+    window.dispatch_event(smoke_key("f6", None, false), app);
+    assert!(entity.read(app).focus.is_focused(window));
+    window.dispatch_event(smoke_key("0", None, true), app);
+    assert_eq!(PasteTarget::capture(&entity.read(app).model), Some(target));
+    window.dispatch_event(smoke_key("tab", None, false), app);
+    assert_ne!(
+        entity
+            .read(app)
+            .model
+            .editor()
+            .document(target.document)
+            .unwrap()
+            .text(),
+        text
+    );
+    window.dispatch_event(smoke_key("z", None, true), app);
+    assert_eq!(
+        entity
+            .read(app)
+            .model
+            .editor()
+            .document(target.document)
+            .unwrap()
+            .text(),
+        text
+    );
+    window.on_next_frame(move |window,app|{
+        if window.is_a11y_active(){
+            let tree=window.debug_a11y_tree_json().expect("active accessibility tree");
+            assert!(tree.contains("Axon editor")&&tree.contains("Editor controls")&&tree.contains("Open files"));
+            println!("PASS: GPUI active accessibility tree contains synthetic editor/control labels");
+        }else{println!("INFO: OS assistive technology inactive; native screen-reader acceptance not claimed");}
+        assert!(entity.read(app).focus.is_focused(window));
+        println!("PASS: GPUI real keyboard focus toolbar and tabs, editor text protected and indentation restored");app.quit();
     });
 }
 
@@ -2319,6 +2637,7 @@ impl Render for Desktop {
         let theme = self.theme;
         self.row_hits.borrow_mut().clear();
         self.refresh_input_target();
+        self.refresh_chrome_focus(window, cx);
         self.resize_rows(f32::from(window.viewport_size().height));
         self.refresh_syntax(cx);
         if self.first_frame && (!self.smoke || self.syntax_cache.is_some()) {
@@ -2599,6 +2918,9 @@ impl Render for Desktop {
         let active = self.model.active_document();
         let focused = self.model.active_view();
         let mut tab_bar = div()
+            .id("axon-tabs")
+            .role(gpui::Role::TabList)
+            .aria_label("Open files")
             .flex()
             .h(px(38.))
             .flex_shrink_0()
@@ -2616,6 +2938,17 @@ impl Render for Desktop {
             tab_bar = tab_bar.child(
                 div()
                     .id(format!("tab-{}", id.0))
+                    .role(gpui::Role::Tab)
+                    .aria_selected(Some(id) == active)
+                    .aria_label(label.clone())
+                    .track_focus(
+                        self.chrome_focus
+                            .get(&ChromeControl::Tab(id))
+                            .expect("tab focus"),
+                    )
+                    .border_1()
+                    .border_color(rgb(theme.panel))
+                    .focus_visible(move |style| style.border_color(rgb(theme.accent)))
                     .px_3()
                     .py_2()
                     .rounded_sm()
@@ -2653,6 +2986,23 @@ impl Render for Desktop {
                 let view = pane.view;
                 let mut panel = div()
                     .id(format!("pane-{}", view.0))
+                    .role(gpui::Role::Pane)
+                    .aria_label(format!(
+                        "Editor pane {}: {}",
+                        view.0,
+                        tab.path.rsplit(['/', '\\']).next().unwrap_or(&tab.path)
+                    ))
+                    .aria_description(if tab.readonly {
+                        "Read-only editor. Visible lines only."
+                    } else {
+                        "Editable source. Visible lines only."
+                    })
+                    .when(
+                        Some(view) == focused
+                            && self.open_gate.phase == OpenPhase::Idle
+                            && self.pending_close.is_none(),
+                        |p| p.aria_active_descendant(),
+                    )
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -2737,6 +3087,7 @@ impl Render for Desktop {
                                 view,
                                 snapshot.line_range.start + i,
                                 line,
+                                window.is_a11y_active(),
                             ));
                         }
                     }
@@ -2809,6 +3160,10 @@ impl Render for Desktop {
             "No document".into()
         };
         let mut root = div()
+            .id("axon-root")
+            .role(gpui::Role::Application)
+            .aria_label("Axon editor")
+            .aria_description("F6 switches keyboard focus between editor, toolbar and tabs")
             .size_full()
             .flex()
             .flex_col()
@@ -2818,6 +3173,9 @@ impl Render for Desktop {
             .on_key_down(cx.listener(Self::on_key))
             .child(
                 div()
+                    .id("axon-toolbar")
+                    .role(gpui::Role::Toolbar)
+                    .aria_label("Editor controls")
                     .flex()
                     .items_center()
                     .h(px(42.))
@@ -2829,6 +3187,17 @@ impl Render for Desktop {
                     .child(
                         div()
                             .id("open-file")
+                            .role(gpui::Role::Button)
+                            .aria_label("Open file")
+                            .aria_keyshortcuts("Control+O")
+                            .track_focus(
+                                self.chrome_focus
+                                    .get(&ChromeControl::Open)
+                                    .expect("toolbar focus"),
+                            )
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .focus_visible(move |style| style.border_color(rgb(theme.accent)))
                             .px_3()
                             .py_2()
                             .bg(rgb(theme.border))
@@ -2843,6 +3212,17 @@ impl Render for Desktop {
                     .child(
                         div()
                             .id("font-down")
+                            .role(gpui::Role::Button)
+                            .aria_label("Decrease editor font size")
+                            .aria_keyshortcuts("Control+-")
+                            .track_focus(
+                                self.chrome_focus
+                                    .get(&ChromeControl::FontDown)
+                                    .expect("toolbar focus"),
+                            )
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .focus_visible(move |style| style.border_color(rgb(theme.accent)))
                             .px_2()
                             .py_1()
                             .bg(rgb(theme.border))
@@ -2857,6 +3237,17 @@ impl Render for Desktop {
                     .child(
                         div()
                             .id("font-up")
+                            .role(gpui::Role::Button)
+                            .aria_label("Increase editor font size")
+                            .aria_keyshortcuts("Control+=")
+                            .track_focus(
+                                self.chrome_focus
+                                    .get(&ChromeControl::FontUp)
+                                    .expect("toolbar focus"),
+                            )
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .focus_visible(move |style| style.border_color(rgb(theme.accent)))
                             .px_2()
                             .py_1()
                             .bg(rgb(theme.border))
@@ -2871,6 +3262,17 @@ impl Render for Desktop {
                     .child(
                         div()
                             .id("theme-toggle")
+                            .role(gpui::Role::Button)
+                            .aria_label("Toggle light or dark theme")
+                            .aria_keyshortcuts("Alt+T")
+                            .track_focus(
+                                self.chrome_focus
+                                    .get(&ChromeControl::Theme)
+                                    .expect("toolbar focus"),
+                            )
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .focus_visible(move |style| style.border_color(rgb(theme.accent)))
                             .px_2()
                             .py_1()
                             .bg(rgb(theme.border))
@@ -2893,6 +3295,19 @@ impl Render for Desktop {
                             bar.child(
                                 div()
                                     .id("close-pane")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Close focused editor pane")
+                                    .aria_keyshortcuts("Control+Shift+\\")
+                                    .track_focus(
+                                        self.chrome_focus
+                                            .get(&ChromeControl::ClosePane)
+                                            .expect("toolbar focus"),
+                                    )
+                                    .border_1()
+                                    .border_color(rgb(theme.border))
+                                    .focus_visible(move |style| {
+                                        style.border_color(rgb(theme.accent))
+                                    })
                                     .px_3()
                                     .py_2()
                                     .bg(rgb(theme.border))
@@ -2911,6 +3326,9 @@ impl Render for Desktop {
             .child(panes);
         if self.open_gate.phase != OpenPhase::Idle {
             let mut overlay = div()
+                .id("open-dialog")
+                .role(gpui::Role::Dialog)
+                .aria_label("Open UTF-8 file")
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -2919,6 +3337,13 @@ impl Render for Desktop {
                 .child("Open UTF-8 file · explicit path")
                 .child(
                     div()
+                        .id("open-path-entry")
+                        .role(gpui::Role::TextInput)
+                        .aria_label("File path")
+                        .aria_value(self.open_text.clone())
+                        .when(self.open_gate.phase == OpenPhase::Entry, |el| {
+                            el.aria_active_descendant()
+                        })
                         .border_1()
                         .border_color(rgb(theme.accent))
                         .p_2()
@@ -2934,6 +3359,8 @@ impl Render for Desktop {
                     .child(
                         div()
                             .id("open-enter")
+                            .role(gpui::Role::Button)
+                            .aria_label("Open entered path")
                             .px_3()
                             .py_2()
                             .bg(rgb(theme.border))
@@ -2947,6 +3374,8 @@ impl Render for Desktop {
                     .child(
                         div()
                             .id("open-browse")
+                            .role(gpui::Role::Button)
+                            .aria_label("Browse files")
                             .px_3()
                             .py_2()
                             .bg(rgb(theme.border))
@@ -2967,6 +3396,8 @@ impl Render for Desktop {
             actions = actions.child(
                 div()
                     .id("open-cancel")
+                    .role(gpui::Role::Button)
+                    .aria_label("Cancel open")
                     .px_3()
                     .py_2()
                     .bg(rgb(theme.border))
@@ -2984,6 +3415,10 @@ impl Render for Desktop {
         if self.pending_close.is_some() {
             root = root.child(
                 div()
+                    .id("dirty-dialog")
+                    .role(gpui::Role::Dialog)
+                    .aria_label("Unsaved edits")
+                    .aria_active_descendant()
                     .flex()
                     .gap_3()
                     .items_center()
@@ -2993,6 +3428,8 @@ impl Render for Desktop {
                     .child(
                         div()
                             .id("keep")
+                            .role(gpui::Role::Button)
+                            .aria_label("Keep editing")
                             .px_3()
                             .py_2()
                             .bg(rgb(theme.border))
@@ -3007,6 +3444,8 @@ impl Render for Desktop {
                     .child(
                         div()
                             .id("save-close")
+                            .role(gpui::Role::Button)
+                            .aria_label("Save and close")
                             .px_3()
                             .py_2()
                             .bg(rgb(theme.border))
@@ -3020,6 +3459,8 @@ impl Render for Desktop {
                     .child(
                         div()
                             .id("discard")
+                            .role(gpui::Role::Button)
+                            .aria_label("Discard reviewed edits")
                             .px_3()
                             .py_2()
                             .bg(rgb(theme.danger))
@@ -3032,8 +3473,8 @@ impl Render for Desktop {
                     ),
             );
         }
-        root.child(div().flex().flex_col().h(px(64.)).flex_shrink_0().bg(rgb(theme.panel)).px_3().py_2().text_color(rgb(theme.muted))
-            .child(format!("{status}   Ctrl+O open · Ctrl+S save · Ctrl+C/X/V clipboard · Ctrl+Z undo · Ctrl+Tab tab · Ctrl+\\ split · Ctrl+W close"))
+        root.child(div().id("axon-status").role(gpui::Role::Status).aria_label(format!("{status} {}",self.notice)).flex().flex_col().h(px(64.)).flex_shrink_0().bg(rgb(theme.panel)).px_3().py_2().text_color(rgb(theme.muted))
+            .child(format!("{status}   F6 focus · Ctrl+O open · Ctrl+S save · Ctrl+C/X/V clipboard · Ctrl+Z undo · Ctrl+Tab tab · Ctrl+\\ split · Ctrl+W close"))
             .child(self.notice.clone()))
     }
 }
