@@ -145,7 +145,7 @@ def wait_until(predicate, description, seconds=10):
     raise RuntimeError(description)
 
 
-def probe(directory, supervisor):
+def probe(directory, supervisor, factory):
     docker = LocalDocker(directory)
     require(docker.run("info", "--format", "{{.OSType}}") == "linux",
             "local Linux daemon unavailable")
@@ -170,6 +170,8 @@ def probe(directory, supervisor):
     archive = directory / "fixture.tar"
     fixture_archive(binary, archive)
     image = None
+    rejected_image = None
+    factory_baseline = None
     containers = []
     leases = {}
     namespaces = [os.readlink(f"/proc/self/ns/{kind}") for kind in ("pid", "net", "mnt")]
@@ -296,15 +298,136 @@ def probe(directory, supervisor):
                     proc.kill()
                     proc.wait(timeout=5)
 
+            # Actual factory owns a fresh exact ID/label and never receives a
+            # host workspace mount. Independent runner inspects actual result.
+            def factory_args(img, mode):
+                config = directory / ("axon-isolation-" + uuid.uuid4().hex) / "docker-config"
+                config.mkdir(parents=True, mode=0o700)
+                return [str(factory), docker.binary, str(config), img, mode, *namespaces, str(port)]
+
+            def factory_ids():
+                rows = docker.run("container", "ls", "--all", "--no-trunc",
+                                  "--filter", "label=org.axon.factory=offline-v1",
+                                  "--format", "{{.ID}}").splitlines()
+                require(all(CONTAINER_ID.fullmatch(cid) for cid in rows), "invalid factory fixture ID")
+                return set(rows)
+
+            baseline = factory_ids()
+            factory_baseline = baseline
+            # Fixed diagnostic for the original synthetic image only; omit
+            # all environment values and raw metadata from CI output.
+            meta = json.loads(docker.run("image", "inspect", image))[0]
+            config = meta.get("Config")
+            print("Factory synthetic image shape:", {
+                "exact_id": meta.get("Id") == image,
+                "linux": meta.get("Os") == "linux",
+                "config_object": isinstance(config, dict),
+                "env_field": isinstance(config, dict) and "Env" in config,
+                "volumes_field": isinstance(config, dict) and "Volumes" in config,
+                "ports_field": isinstance(config, dict) and "ExposedPorts" in config,
+            }, flush=True)
+            result = subprocess.run(factory_args(image, "normal"), env=env,
+                                    capture_output=True, timeout=45, check=False)
+            require(result.returncode == 0 and result.stdout.startswith(
+                b"PASS: factory created verified offline sandbox; ACP handshake; clean removal"),
+                "factory clean outcome: " + result.stderr.decode("utf-8", "replace")[-500:])
+            require(factory_ids() == baseline, "factory left a container after clean success")
+            print(result.stdout.decode("ascii").strip(), flush=True)
+
+            with archive.open("rb") as stream:
+                rejected_image = docker.run("image", "import", "--change", "ENV AXON_FORBIDDEN=synthetic",
+                                            "--change", "VOLUME /forbidden", "-", stdin=stream, timeout=30)
+            require(IMAGE_ID.fullmatch(rejected_image), "unexpected rejected local image ID")
+            result = subprocess.run(factory_args(rejected_image, "reject"), env=env,
+                                    capture_output=True, timeout=35, check=False)
+            require(result.returncode == 0 and result.stdout.startswith(
+                b"PASS: factory refused inherited image env/volume before creation"),
+                "factory reject outcome: " + result.stderr.decode("utf-8", "replace")[-500:])
+            require(factory_ids() == baseline, "rejected image created a container")
+            print(result.stdout.decode("ascii").strip(), flush=True)
+
+            proc = subprocess.Popen(factory_args(image, "hang"), env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            owned = None
+            try:
+                def running_factory():
+                    nonlocal owned
+                    candidates = factory_ids() - baseline
+                    if len(candidates) != 1:
+                        return False
+                    cid = next(iter(candidates))
+                    info = docker.inspect(cid)
+                    label = info["Config"]["Labels"].get("org.axon.lease", "")
+                    require(re.fullmatch(r"[0-9a-f]{32}", label) and
+                            info["Name"] == "/axon-offline-" + label and info["Image"] == image,
+                            "factory exact identity")
+                    if info["State"]["Running"]:
+                        owned = cid
+                        return True
+                    return False
+
+                wait_until(running_factory, "factory failed to start owned container", seconds=8)
+                info = docker.inspect(owned)
+                hc = info["HostConfig"]
+                require(hc["NetworkMode"] == "none" and hc["ReadonlyRootfs"]
+                        and not hc["Privileged"] and hc["LogConfig"]["Type"] == "none"
+                        and hc["Memory"] == 256 * MIB and hc["PidsLimit"] == 64
+                        and all(m["Type"] == "tmpfs" and m["Destination"] == "/tmp"
+                                for m in info["Mounts"]), "actual factory config")
+                pids = []
+                def descendants():
+                    nonlocal pids
+                    pids = [int(row.strip()) for row in docker.run("container", "top", owned, "-eo", "pid").splitlines()[1:]]
+                    return len(set(pids)) == 2 and all(p > 1 for p in pids)
+                wait_until(descendants, "factory blocked descendant not observed", seconds=5)
+                identities = {p: process_start(p) for p in pids}
+                require(all(t is not None for t in identities.values()), "factory process evidence missing")
+                stdout, stderr = proc.communicate(timeout=30)
+                require(proc.returncode == 0 and stdout.startswith(
+                    b"PASS: factory deadline removed sandbox and joined worker"),
+                    "factory deadline outcome: " + stderr.decode("utf-8", "replace")[-500:])
+                require(factory_ids() == baseline, "factory deadline left container")
+                wait_until(lambda: all(process_start(p) != stamp for p, stamp in identities.items()),
+                           "factory process identity remains after deadline")
+                print(stdout.decode("ascii").strip(), flush=True)
+                print("PASS: factory real blocked parent and descendant gone", flush=True)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                # Exact ID/label prevalidated above, only this disposable runner.
+                if owned and owned in factory_ids() - baseline:
+                    info = docker.inspect(owned)
+                    label = info["Config"]["Labels"].get("org.axon.lease", "")
+                    if re.fullmatch(r"[0-9a-f]{32}", label) and info["Name"] == "/axon-offline-" + label and info["Image"] == image:
+                        docker.run("container", "rm", "--force", "--volumes", owned)
+
         finally:
             # Only the exact random fixture names and imported image. No prune,
             # no credential persistence, and no existing image/container removal.
             failures = []
+            if factory_baseline is not None:
+                try:
+                    for cid in factory_ids() - factory_baseline:
+                        info = docker.inspect(cid)
+                        label = info["Config"]["Labels"].get("org.axon.lease", "")
+                        require(re.fullmatch(r"[0-9a-f]{32}", label)
+                                and info["Name"] == "/axon-offline-" + label
+                                and info["Image"] in (image, rejected_image),
+                                "unverified factory fixture identity; no removal")
+                        docker.run("container", "rm", "--force", "--volumes", cid)
+                except Exception as error:
+                    failures.append(str(error))
             for name in reversed(containers):
                 try:
                     if docker.run("container", "ls", "--all",
                                   "--filter", f"name=^/{name}$", "--format", "{{.ID}}"):
                         docker.run("container", "rm", "--force", name)
+                except Exception as error:
+                    failures.append(str(error))
+            if rejected_image and IMAGE_ID.fullmatch(rejected_image):
+                try:
+                    docker.run("image", "rm", rejected_image)
                 except Exception as error:
                     failures.append(str(error))
             if image and IMAGE_ID.fullmatch(image):
@@ -321,12 +444,14 @@ def main():
             and os.environ.get("RUNNER_OS") == "Linux",
             "actual disposable GitHub-hosted Linux runner required; no local fallback")
     require(os.geteuid() != 0, "run as ordinary CI user, never sudo")
-    require(len(sys.argv) == 2 and sys.argv[1] == "target/debug/examples/supervised_acp_fixture",
+    require(len(sys.argv) == 3 and sys.argv[1] == "target/debug/examples/supervised_acp_fixture"
+            and sys.argv[2] == "target/debug/examples/offline_factory_fixture",
             "exact built supervisor fixture required")
     supervisor = Path(sys.argv[1]).resolve()
-    require(supervisor.is_file(), "built supervisor fixture missing")
+    factory = Path(sys.argv[2]).resolve()
+    require(supervisor.is_file() and factory.is_file(), "built supervisor or factory fixture missing")
     with tempfile.TemporaryDirectory(prefix="axon-isolation-") as tmp:
-        probe(Path(tmp), supervisor)
+        probe(Path(tmp), supervisor, factory)
 
 
 if __name__ == "__main__":

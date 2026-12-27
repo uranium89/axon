@@ -174,3 +174,40 @@ The daemon and command paths are trusted host infrastructure. The production
 factory (including daemon recovery, provider credentials, cancellation UI,
 platform integration and end-to-end policy enforcement) is still a separate
 gate. Do not treat a declared lease as proof of sandbox policy.
+
+## Owner-local offline factory (#94)
+
+Linux trusted host API `OfflineFactory` takes an explicitly trusted **already
+local** image content ID (`sha256:<64 lowercase hex>`), fixed absolute
+entrypoint and bounded literal argv from the owner configuration, a trusted
+local Docker CLI and a dedicated empty mode-0700 config directory. No registry
+pull/tag, shell, arbitrary Docker flags, user config/credentials, host mounts,
+devices, published ports, provider network or user data. The trusted daemon
+must report Linux, memory/swap/CPU/PID limits and builtin/default seccomp; an
+unavailable or unsupported daemon refuses. Image OS/identity, declared
+volumes/ports and inherited environment are checked before create.
+
+Fresh kernel-random label/name, exact image, explicit `--pull=never`, local
+Unix socket and cleared host environment. Container uses numeric nonroot,
+readonly root, dropped capabilities, no-new-privileges, isolated PID/IPC/
+cgroup/network, 256 MiB memory/swap, 0.5 CPU, 64 PIDs, nofile64/core0,
+4 MiB shm, 32 MiB private noexec/nodev/nosuid tmpfs, no restart or healthcheck,
+and no daemon logs. Owner only supplies trusted image content; no host
+filesystem or provider credentials. Before start verify exact object/label,
+image, executable/argv, user, environment, mounts, namespace/security,
+resource, port/device and log configuration; then existing one-use supervisor
+validates identity again and bounds ACP I/O/lifetime. On clean success remove
+exact owned stopped container and verify absence; on failure require verified
+supervisor cleanup or explicit recovery label. Ambiguous creation is not
+automatically retried. Never remove by name, filter, or prefix in the factory.
+
+Actual gate on disposable GitHub-hosted Linux constructs only an original
+local synthetic scratch fixture image, verifies nonroot/seccomp/namespace/
+no-mount/no-network filesystem and scratch behavior, performs ACP handshake,
+asserts clean removal; rejects an explicitly synthetic inherited-env/volume
+image and forces hung worker/descendant deadline with independently observed
+process identities gone. No registry images, provider calls, model tokens,
+or user workspace/auth. This is an offline foundation, not authorization to
+run a real provider or mount a workspace. Requires trusted local daemon,
+private config and exclusive ownership; malicious same-UID host/control-plane
+operators or host crashes are not isolated by this API.

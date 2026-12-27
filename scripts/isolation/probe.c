@@ -119,7 +119,21 @@ int main(int argc, char **argv) {
         for (;;) pause();
     }
 
-    if (strcmp(argv[1], "supervisor-hang") == 0) {
+    bool factory_mode = strcmp(argv[1], "factory-normal") == 0 ||
+                        strcmp(argv[1], "factory-hang") == 0;
+    if (factory_mode) {
+        require(prctl(PR_GET_SECCOMP, 0, 0, 0, 0) == 2, "seccomp active");
+        absent("/workspace/input", "no workspace bind");
+        absent("/var/run/docker.sock", "no daemon socket");
+        absent("/run/docker.sock", "no daemon socket");
+        readonly("/root-write-canary");
+        int scratch = open("/tmp/factory-scratch", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        require(scratch >= 0 && write(scratch, "ok", 2) == 2, "bounded scratch write");
+        close(scratch);
+        require(unlink("/tmp/factory-scratch") == 0, "scratch cleanup");
+        network(argv[5]);
+    }
+    if (strcmp(argv[1], "supervisor-hang") == 0 || strcmp(argv[1], "factory-hang") == 0) {
         char line[4096];
         require(fgets(line, sizeof(line), stdin) != NULL
                 && strstr(line, "\"method\":\"initialize\"") != NULL,
@@ -132,7 +146,7 @@ int main(int argc, char **argv) {
         /* No ACP reply: the actual Rust worker blocks on stdout. */
         for (;;) pause();
     }
-    if (strcmp(argv[1], "supervisor-normal") == 0) {
+    if (strcmp(argv[1], "supervisor-normal") == 0 || strcmp(argv[1], "factory-normal") == 0) {
         char line[4096];
         require(fgets(line, sizeof(line), stdin) != NULL
                 && strstr(line, "\"method\":\"initialize\"") != NULL,
