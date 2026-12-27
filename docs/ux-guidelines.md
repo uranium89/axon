@@ -232,3 +232,26 @@ explicit `--new PATH` opens a dirty empty named buffer; no physical file
 exists before Save. The normal dirty-quit prompt handles discard, and a
 concurrent file creation is refused rather than overwritten. No fallback
 to overwrite if atomic new-file publication is unsupported.
+
+### Regex search and replacement (E03)
+
+Search and Replace start in literal mode for a new editor. F3 switches
+between literal and regex in either field; the active mode is always named.
+Regex is case-sensitive by default (use `(?i)` for Unicode case folding).
+It runs on a bounded background snapshot with at most one outstanding search
+or replace worker; edits or new query/mode cancel stale results.
+
+Regex supports Rust regex syntax and capture templates `$0`, `$1`,
+`$name`, `${name}`, and `$$`. Unknown/malformed references fail visibly;
+unmatched optional groups expand to empty. Zero-width matches and matches
+that split an existing CRLF pair are refused rather than invisibly edited.
+Regex is capped at 8 MiB input, 4096-byte pattern/template, 1 MiB total result
+or replacement bytes, and the existing 500 interactive replace-match cap.
+For bigger files use streaming literal search or narrow the input. No silent
+partial replacement.
+
+Every regex replace opens a separate count and bounded exact sample preview
+(first up to three matches, explicitly clipped if long). Y applies the
+frozen plan only if the document, revision, query, mode and replacement
+still match; Enter does not approve, Esc/N cancels. The operation remains
+one undo group. No disk save is implicit.
