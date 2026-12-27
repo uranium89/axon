@@ -12,3 +12,6 @@ workspace = true
 [dependencies]
 axon-buffer = { path = "../axon-buffer" }
 axon-platform = { path = "../axon-platform" }
+# Already locked/audited via native Tree-sitter. Portable regex search uses the
+# same version; no new external package, runtime, or native-only feature.
+regex = { version = "=1.13.2", default-features = true }
