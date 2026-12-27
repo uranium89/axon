@@ -2,9 +2,11 @@
 
 `.github/workflows/check.yml` uses `.github/scripts/select_ci.py` (Python 3 standard library only) together with `cargo metadata --no-deps --format-version 1 --locked` and source-level portability scanning to select only the crates, targets, and operating systems required for a change.
 
+Protocol-only Rust changes check both `axon-protocol` and `axon-core` on wasm32 without a browser job. Core or web changes still run the web build and browser smoke.
+
 ## Temporary macOS policy (#35)
 
-> **Important:** Automated `macos-latest` CI is **temporarily skipped by default** across **all** automatic CI runs (portable, OS-specific, full, nightly `schedule`, release/RC tags, and default `workflow_dispatch`) due to repeated 15-minute GitHub-hosted macOS runner queue timeouts on this private repository.
+> **Important:** Automated `macos-latest` CI is **temporarily skipped by default** across **all** automatic CI runs (portable, OS-specific, full, nightly `schedule`, release/RC tags, and default `workflow_dispatch`) due to repeated 15-minute GitHub-hosted macOS runner queue timeouts when the repository was private.
 >
 > **macOS support is NOT automatically revalidated by default CI.** Vinh personally tests macOS locally on release. Skipped macOS runs are **never** reported as passed.
 
