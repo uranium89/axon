@@ -10,7 +10,8 @@ Use a clean checkout of the reviewed commit, Python 3.11+, the repository's Rust
 python3 -B scripts/package_terminal.py
 ```
 
-The script builds the host release target, verifies every ZIP entry against its source, then launches the extracted executable. Find the ZIP and its .sha256 file under target/pilot. BUILD.json records the source commit, Rust version, target, lockfile digest and member hashes, including Apache-2.0 LICENSE and the complete workspace THIRD_PARTY_NOTICES.txt. The packaging step is stable for identical inputs. Different linkers, host libraries or compiler environments can change binary hashes.
+The script builds the host release target, verifies every ZIP entry against its source, then launches the extracted executable. Find the ZIP and its .sha256 file under target/pilot. BUILD.json records the source commit, Rust version, target, canonical committed lockfile digest, checkout lockfile digest (which can differ
+with Windows line endings), and member hashes, including Apache-2.0 LICENSE and the complete workspace THIRD_PARTY_NOTICES.txt. The packaging step is stable for identical inputs. Different linkers, host libraries or compiler environments can change binary hashes.
 
 For a transferred ZIP, confirm the exact commit and compare its SHA-256 with the trusted builder's record before extraction. A sidecar alone cannot authenticate a download. Stop on any mismatch. Use a new private folder containing only one ZIP and its sidecar.
 
