@@ -22,8 +22,15 @@ SAMPLE_METADATA = {
         "axon-cli",
         "axon-tui",
         "axon-web",
+        "axon-protocol",
     ],
     "packages": [
+        {
+            "id": "axon-protocol",
+            "name": "axon-protocol",
+            "manifest_path": "/repo/crates/axon-protocol/Cargo.toml",
+            "dependencies": [{"name": "axon-core", "path": "/repo/crates/axon-core"}],
+        },
         {
             "id": "axon-buffer",
             "name": "axon-buffer",
@@ -104,7 +111,7 @@ class SelectCiTests(unittest.TestCase):
         self.assertEqual(sel.tier, "portable")
         self.assertTrue(sel.run_wasm)
         self.assertTrue(sel.check_wasm_core)
-        self.assertEqual(sel.affected_crates, ["axon-buffer", "axon-core", "axon-web"])
+        self.assertEqual(sel.affected_crates, ["axon-buffer", "axon-core", "axon-protocol", "axon-web"])
         self.assertEqual(sel.native_os, ["ubuntu-latest"])
 
         core = run_select("M\tcrates/axon-core/src/lib.rs\n")
@@ -112,6 +119,12 @@ class SelectCiTests(unittest.TestCase):
         self.assertTrue(core.run_wasm)
         self.assertTrue(core.check_wasm_core)
         self.assertEqual(core.native_os, ["ubuntu-latest"])
+
+    def test_protocol_only_checks_wasm_without_browser(self):
+        sel = run_select("M\tcrates/axon-protocol/src/wire.rs\n")
+        self.assertTrue(sel.check_wasm_core)
+        self.assertFalse(sel.run_wasm)
+        self.assertEqual(sel.native_packages, ["axon-protocol"])
 
     def test_web_only_runs_wasm_and_ubuntu_native(self):
         sel = run_select("M\tcrates/axon-web/browser.mjs\n")

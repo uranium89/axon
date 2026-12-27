@@ -185,7 +185,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - if: needs.changes.outputs.check_wasm_core == 'true'
-        run: cargo check -p axon-core --target wasm32-unknown-unknown --locked
+        run: cargo check -p axon-core -p axon-protocol --target wasm32-unknown-unknown --locked
       - if: needs.changes.outputs.run_wasm == 'true'
         run: cargo build -p axon-web --release --target wasm32-unknown-unknown --locked
       - if: needs.changes.outputs.run_wasm == 'true'

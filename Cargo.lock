@@ -71,6 +71,16 @@ name = "axon-platform"
 version = "0.0.0"
 
 [[package]]
+name = "axon-protocol"
+version = "0.0.0"
+dependencies = [
+ "axon-core",
+ "axon-platform",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "axon-syntax"
 version = "0.0.0"
 dependencies = [

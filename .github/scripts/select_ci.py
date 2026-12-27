@@ -412,8 +412,8 @@ def select_ci(
                 queue.append(dependent)
 
     affected_sorted = sorted(affected)
-    check_wasm_core = "axon-core" in affected
-    run_wasm = "axon-web" in affected or check_wasm_core
+    check_wasm_core = "axon-core" in affected or "axon-protocol" in affected
+    run_wasm = "axon-web" in affected or "axon-core" in affected
 
     effective_root = repo_root or metadata.get("workspace_root")
     needs_all_os, os_reason = detect_os_sensitivity(
