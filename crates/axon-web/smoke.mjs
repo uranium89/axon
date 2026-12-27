@@ -34,3 +34,35 @@ if (edit.body.edit.text !== "中" || edit.body.edit.start !== 9 || edit.body.edi
 command(2,0,0,reply(3,{ack:{revision:"1"}}));
 if (w.axon_remote_revision() !== 1n || command(4) !== "fixture\r\n中🦀") throw Error("ACK failed");
 console.log("WASM Replica bridge passed");
+
+// Actual WASM bridge reconnect with deterministic fixture replies: the retained
+// frame is byte-for-byte identical and must not be regenerated or auto-sent.
+async function reconcile(revision,lastEditId,text) {
+  command(7);
+  const hello = JSON.parse(command(1,4096,64));
+  command(2,0,0,reply(hello.id,{welcome:{features:1,maxFrame:4096,maxPage:64,revision,lastEditId}}));
+  const page = JSON.parse(command(3));
+  const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256",enc.encode(text)))].map(b=>b.toString(16).padStart(2,"0")).join("");
+  command(2,0,0,reply(page.id,{page:{revision,hash,offset:0,total:enc.encode(text).length,text}}));
+}
+const retained = command(6,9,12,"界");
+const retainedId = JSON.parse(retained).id;
+await reconcile("2",retainedId,"fixture\r\n界🦀");
+if (w.axon_remote_state() !== 5 || !w.axon_remote_dirty() || command(8) !== retained) throw Error("Exact retry unavailable");
+command(2,0,0,reply(retainedId,{ack:{revision:"2"}}));
+if (w.axon_remote_revision() !== 2n || w.axon_remote_dirty()) throw Error("Retry ACK mismatch");
+const conflictEdit = JSON.parse(command(6,9,12,"草"));
+await reconcile("3",String(BigInt(conflictEdit.id)+1n),"fixture\r\n外🦀");
+if (w.axon_remote_state() !== 6 || command(5) !== "fixture\r\n草🦀" || w.axon_remote_call(8,0,0) !== 0)
+  throw Error("Conflict did not preserve draft");
+command(9,0);
+if (w.axon_remote_state() !== 3 || !w.axon_remote_dirty() || command(5) !== "fixture\r\n草🦀")
+  throw Error("Keep draft failed");
+command(10);
+if (w.axon_remote_dirty() || command(5) !== "fixture\r\n外🦀") throw Error("Explicit local discard failed");
+const conflictAgain = JSON.parse(command(6,9,12,"海"));
+await reconcile("4",String(BigInt(conflictAgain.id)+1n),"fixture\r\n山🦀");
+if (w.axon_remote_state() !== 6 || command(5) !== "fixture\r\n海🦀") throw Error("Second conflict failed");
+command(9,1);
+if (w.axon_remote_dirty() || command(5) !== "fixture\r\n山🦀") throw Error("Use confirmed failed");
+console.log("WASM Replica exact retry and conflict choices passed");

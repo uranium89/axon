@@ -1,80 +1,162 @@
-// Original DOM fallback preview; the authoritative replica lives in WASM.
-// No actual credential delivery endpoint. Trusted local host supplies ticket
-// out of band once. No URL, cookie, storage, headers, logging or auto reconnect.
+// Original DOM fallback preview. Replica is authoritative for local confirmed
+// and draft state. Trusted local host hands off each one-use ticket; no URL,
+// cookie, persistent storage, HTTP header, logging, automatic retry or reset.
 const $ = id => document.getElementById(id);
 const status = message => { $("status").textContent = message; };
 const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const maxFrame = 1 << 20;
-const maxDoc = 20 * maxFrame;
-let wasm, socket, started = false;
+const decoder = new TextDecoder("utf-8", {fatal:true, ignoreBOM:true});
+const maxFrame = 1 << 20, maxDoc = 20 * maxFrame;
+let wasm, socket = null, started = false, binding = null, offered = "";
 function put(bytes) {
   if (bytes.byteLength > maxFrame) throw Error("Input exceeds frame bound");
   const ptr = wasm.axon_remote_input(bytes.byteLength);
   if (!ptr) throw Error("Input refused");
   new Uint8Array(wasm.memory.buffer, ptr, bytes.byteLength).set(bytes);
 }
-function call(op, a = 0, b = 0, bytes = null) {
+function call(op, a=0, b=0, bytes=null) {
   if (bytes !== null) put(bytes);
-  if (!wasm.axon_remote_call(op, a, b)) throw Error("Replica refused operation");
+  if (!wasm.axon_remote_call(op,a,b)) throw Error("Replica refused operation");
   const len = wasm.axon_remote_output_len();
   if (len > maxDoc) throw Error("Output exceeds bound");
   return new Uint8Array(wasm.memory.buffer, wasm.axon_remote_output(), len).slice();
 }
+function updateActions() {
+  const state = wasm?.axon_remote_state() ?? 0, dirty = !!wasm?.axon_remote_dirty();
+  const open = socket?.readyState === WebSocket.OPEN;
+  $("apply").disabled = state !== 3 || dirty || !open;
+  $("retry").disabled = state !== 5 || !open;
+  $("keep").disabled = state !== 6 || !open;
+  $("use-confirmed").disabled = !(open && (state === 6 || (state === 3 && dirty)));
+  $("reconnect").disabled = !offered || socket !== null || state !== 0;
+  if ($("use-confirmed").disabled) $("discard-review").hidden = true;
+  return {state,dirty};
+}
 function view() {
   try { $("confirmed").textContent = decoder.decode(call(4)); } catch { /* No verified baseline yet. */ }
   $("draft").textContent = decoder.decode(call(5));
-  const state = wasm.axon_remote_state();
-  const dirty = !!wasm.axon_remote_dirty();
-  $("apply").disabled = state !== 3 || dirty || socket?.readyState !== WebSocket.OPEN;
+  const {state,dirty} = updateActions();
   if (state === 3 && !dirty) status("Memory confirmed · revision " + wasm.axon_remote_revision());
   else if (state === 4) status("Awaiting acknowledgment · local draft retained");
   else if (state === 2) status("Verifying snapshot");
-  else if (state === 5 || dirty) status("Not confirmed · local draft retained");
+  else if (state === 5) status("Retry available · retained edit · nothing sent automatically");
+  else if (state === 6) status("Conflict · compare confirmed and local draft");
+  else if (dirty) status("Not confirmed · local draft retained");
 }
-function transmit(bytes) {
-  if (bytes.byteLength > maxFrame || socket?.readyState !== WebSocket.OPEN ||
-      socket.bufferedAmount !== 0) throw Error("Connection unavailable");
-  socket.send(bytes);
+function transmit(bytes, current=socket) {
+  if (bytes.byteLength > maxFrame || socket !== current || current?.readyState !== WebSocket.OPEN ||
+      current.bufferedAmount !== 0) throw Error("Connection unavailable");
+  current.send(bytes);
 }
-function fail() {
+function disconnected(current, message) {
+  // Queued callbacks from a superseded connection must not touch the replica.
+  if (current !== socket) return;
+  socket = null;
+  offered = "";
+  $("discard-review").hidden = true;
   if (wasm) { try { call(7); view(); } catch { /* No initialized replica. */ } }
-  status("Disconnected or refused · local draft retained");
-  $("apply").disabled = true;
-  socket?.close();
+  updateActions();
+  status(message);
+  current?.close();
 }
-window.axonConnect = async (ticket, binding) => {
+function open(ticket) {
+  if (!wasm || socket !== null || !/^[0-9a-f]{64}$/.test(ticket)) throw Error("Fresh ticket required");
+  offered = "";
+  const current = new WebSocket("ws://" + location.host + "/fixture", "axon.v1");
+  socket = current;
+  current.binaryType = "arraybuffer";
+  updateActions();
+  status("Connecting with fresh local ticket");
+  current.onopen = () => {
+    if (current !== socket) { ticket = ""; return; }
+    try {
+      current.send(ticket); ticket = "";
+      // Hello is ordered after the ticket; the Replica is never reinitialized.
+      current.send(call(1,4096,4));
+      status("Verifying authorization and snapshot");
+    } catch { ticket = ""; disconnected(current, "Disconnected or refused · local draft retained"); }
+  };
+  current.onmessage = ({data}) => {
+    if (current !== socket) return;
+    try {
+      if (!(data instanceof ArrayBuffer) || data.byteLength > maxFrame) throw Error("Frame refused");
+      call(2,0,0,new Uint8Array(data));
+      if (wasm.axon_remote_state() === 2) transmit(call(3),current);
+      view();
+    } catch { disconnected(current, "Disconnected or refused · local draft retained"); }
+  };
+  current.onerror = () => { ticket = ""; disconnected(current, "Disconnected or refused · local draft retained"); };
+  current.onclose = () => { ticket = ""; disconnected(current, "Disconnected · local draft retained"); };
+}
+function canonicalBinding(value) {
+  return [value.session,value.client,value.doc].map(x => BigInt(x).toString()).join(":");
+}
+window.axonConnect = async (ticket, identity) => {
   if (started || !/^[0-9a-f]{64}$/.test(ticket)) throw Error("Explicit one-use ticket required");
   started = true;
   try {
-    const response = await fetch("/remote.wasm", { cache: "no-store" });
+    const response = await fetch("/remote.wasm", {cache:"no-store"});
     if (!response.ok) throw Error("WASM unavailable");
     wasm = (await WebAssembly.instantiate(await response.arrayBuffer())).instance.exports;
-    if (!wasm.axon_remote_init(BigInt(binding.session), BigInt(binding.client), BigInt(binding.doc)))
+    binding = canonicalBinding(identity);
+    if (!wasm.axon_remote_init(BigInt(identity.session),BigInt(identity.client),BigInt(identity.doc)))
       throw Error("Binding refused");
-    socket = new WebSocket("ws://" + location.host + "/fixture", "axon.v1");
-    socket.binaryType = "arraybuffer";
-    socket.onopen = () => {
-      try {
-        socket.send(ticket); ticket = "";
-        // One ordered hello may follow the ticket on the same connection.
-        socket.send(call(1, 4096, 4));
-        status("Verifying authorization and snapshot");
-      } catch { ticket = ""; fail(); }
-    };
-    socket.onmessage = ({data}) => {
-      try {
-        if (!(data instanceof ArrayBuffer) || data.byteLength > maxFrame) throw Error("Frame refused");
-        call(2, 0, 0, new Uint8Array(data));
-        if (wasm.axon_remote_state() === 2) transmit(call(3));
-        view();
-      } catch { fail(); }
-    };
-    socket.onerror = () => { ticket = ""; fail(); };
-    socket.onclose = () => { ticket = ""; call(7); view(); status("Disconnected · local draft retained"); };
-  } catch { ticket = ""; fail(); }
+    open(ticket); ticket = "";
+  } catch { ticket = ""; disconnected(socket, "Disconnected or refused · local draft retained"); }
+};
+// Trusted host offers a fresh, scoped ticket after a real disconnect. It does
+// not start a connection until the user activates the visible reconnect action.
+window.axonOfferReconnect = (ticket, identity) => {
+  let candidate;
+  try { candidate = canonicalBinding(identity); } catch { return false; }
+  if (!wasm || socket !== null || wasm.axon_remote_state() !== 0 ||
+      candidate !== binding || !/^[0-9a-f]{64}$/.test(ticket)) return false;
+  offered = ticket;
+  updateActions();
+  status("Fresh ticket available · reconnect explicitly");
+  $("reconnect").focus();
+  return true;
 };
 window.axonClose = () => socket?.close();
+$("reconnect").addEventListener("click", () => {
+  if ($("reconnect").disabled) return;
+  const ticket = offered; offered = "";
+  try { open(ticket); }
+  catch { disconnected(socket,"Disconnected or refused · local draft retained"); }
+});
+$("retry").addEventListener("click", () => {
+  if ($("retry").disabled) return;
+  try {
+    const bytes = call(8);
+    view();
+    transmit(bytes);
+  } catch { disconnected(socket,"Retry unconfirmed · local draft retained"); }
+});
+$("keep").addEventListener("click", () => {
+  if ($("keep").disabled) return;
+  call(9,0);
+  view();
+  status("Local draft kept · no edit sent; review or deliberately discard");
+  $("use-confirmed").focus();
+});
+$("use-confirmed").addEventListener("click", () => {
+  if ($("use-confirmed").disabled) return;
+  $("discard-review").hidden = false;
+  // Default focus is Cancel to prevent held/repeated Enter from discarding.
+  $("cancel-discard").focus();
+});
+$("cancel-discard").addEventListener("click", () => {
+  $("discard-review").hidden = true;
+  $("use-confirmed").focus();
+});
+$("confirm-discard").addEventListener("click", () => {
+  if ($("discard-review").hidden || $("use-confirmed").disabled) return;
+  const state = wasm.axon_remote_state();
+  if (state === 6) call(9,1);
+  else if (state === 3 && wasm.axon_remote_dirty()) call(10);
+  else return;
+  $("discard-review").hidden = true;
+  view(); $("start").focus();
+});
 $("edit").addEventListener("submit", event => {
   event.preventDefault();
   if ($("apply").disabled) return;
@@ -85,10 +167,13 @@ $("edit").addEventListener("submit", event => {
   try {
     const frame = call(6, Number($("start").value), Number($("end").value),
                        encoder.encode($("replacement").value));
-    view();
-    transmit(frame);
+    view(); transmit(frame);
   } catch {
-    view();
-    status(wasm.axon_remote_dirty() ? "Edit unconfirmed · local draft retained" : "Invalid range · nothing sent");
+    if (wasm.axon_remote_state() === 4) {
+      disconnected(socket,"Edit unconfirmed · local draft retained");
+    } else {
+      view();
+      status(wasm.axon_remote_dirty() ? "Edit unconfirmed · local draft retained" : "Invalid range · nothing sent");
+    }
   }
 });

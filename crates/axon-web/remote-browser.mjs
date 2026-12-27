@@ -5,14 +5,24 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
+import { createInterface } from "node:readline";
 const origin = process.argv[2];
 if (!/^http:\/\/127\.0\.0\.1:[0-9]+$/.test(origin)) throw Error("Loopback required");
-let ticket = "";
-for await (const chunk of process.stdin) {
-  ticket += chunk.toString("ascii");
-  if (ticket.length > 64) throw Error("Bad handoff");
+const reconnect = process.argv[3] === "reconnect";
+if (!reconnect && process.argv[3] !== "normal") throw Error("Unknown fixture case");
+const input = createInterface({input:process.stdin, terminal:false, crlfDelay:Infinity});
+const lines = input[Symbol.asyncIterator]();
+async function readTicket() {
+  let timer;
+  try {
+    const next = await Promise.race([lines.next(), new Promise((_,reject) => {
+      timer = setTimeout(() => reject(Error("Trusted ticket deadline")), 10000);
+    })]);
+    if (next.done || !/^[0-9a-f]{64}$/.test(next.value)) throw Error("Missing trusted ticket");
+    return next.value;
+  } finally { clearTimeout(timer); }
 }
-if (!/^[0-9a-f]{64}$/.test(ticket)) throw Error("Missing trusted ticket");
+let ticket = await readTicket();
 const profile = await mkdtemp(join(tmpdir(), "axon-remote-browser-"));
 const browser = spawn(process.env.CHROME_BIN || "google-chrome", [
   "--headless", "--no-first-run", "--disable-background-networking",
@@ -127,6 +137,50 @@ try {
   await devtools("Input.dispatchKeyEvent", {type:"keyUp",key:"Enter",code:"Enter",
     windowsVirtualKeyCode:13,nativeVirtualKeyCode:13}, sessionId);
   await until("window.axonTestKeyboard.keydown === 1 && window.axonTestKeyboard.submit === 1");
+  if (reconnect) {
+    stage = "lost acknowledgment";
+    await until('document.getElementById("status").textContent.startsWith("Disconnected")');
+    if (!await evaluate('document.getElementById("confirmed").textContent === "fixture\\r\\n界🦀" && document.getElementById("draft").textContent === "fixture\\r\\n中🦀" && document.getElementById("apply").disabled && document.getElementById("retry").disabled'))
+      throw Error("Pending draft not retained on disconnect");
+    console.log("AXON_NEEDS_FRESH_TICKET");
+    stage = "fresh ticket handoff";
+    let fresh = await readTicket();
+    const offered = await evaluate(`window.axonOfferReconnect(${JSON.stringify(fresh)}, {session:"11",client:"3",doc:"7"})`);
+    fresh = "";
+    if (!offered || !await evaluate('document.getElementById("status").textContent.startsWith("Fresh ticket available") && document.getElementById("confirmed").textContent === "fixture\\r\\n界🦀"'))
+      throw Error("Fresh ticket did not require deliberate reconnect");
+    async function pressRecovery(id) {
+      const focused = await evaluate(`(() => {
+        const button = document.getElementById(${JSON.stringify(id)});
+        window.axonRecoveryKeys = {keydown:0, click:0};
+        button.addEventListener("keydown", e => {
+          if (e.isTrusted && e.key === "Enter") window.axonRecoveryKeys.keydown++;
+        }, {once:true});
+        button.addEventListener("click", e => {
+          if (e.isTrusted) window.axonRecoveryKeys.click++;
+        }, {once:true});
+        button.focus();
+        return document.hasFocus() && document.activeElement === button && !button.disabled;
+      })()`);
+      if (!focused) throw Error("Recovery action unavailable");
+      await devtools("Input.dispatchKeyEvent", {type:"keyDown",key:"Enter",code:"Enter",
+        text:"\r",unmodifiedText:"\r",windowsVirtualKeyCode:13,nativeVirtualKeyCode:13}, sessionId);
+      await devtools("Input.dispatchKeyEvent", {type:"keyUp",key:"Enter",code:"Enter",
+        windowsVirtualKeyCode:13,nativeVirtualKeyCode:13}, sessionId);
+      await until("window.axonRecoveryKeys.keydown === 1 && window.axonRecoveryKeys.click === 1");
+    }
+    stage = "deliberate reconnect";
+    await pressRecovery("reconnect");
+    await until('document.getElementById("status").textContent.startsWith("Retry available")');
+    if (!await evaluate('document.getElementById("confirmed").textContent === "fixture\\r\\n中🦀" && document.getElementById("draft").textContent === "fixture\\r\\n中🦀" && !document.getElementById("retry").disabled && document.getElementById("apply").disabled'))
+      throw Error("Snapshot and retained request not reconciled");
+    // Wait briefly to prove the adapter did not auto-retry on reconnect.
+    await sleep(200);
+    if (!await evaluate('document.getElementById("status").textContent.startsWith("Retry available")'))
+      throw Error("Unexpected automatic retransmit");
+    stage = "explicit retry";
+    await pressRecovery("retry");
+  }
   stage = "keyboard acknowledgment";
   await until('document.getElementById("status").textContent === "Memory confirmed · revision 1"');
   stage = "keyboard document";
@@ -136,7 +190,9 @@ try {
   await until('document.getElementById("status").textContent.startsWith("Disconnected")');
   if (!await denied(ticket)) throw Error("Consumed ticket exposed data");
   ticket = "";
-  console.log("PASS: Chrome WebSocket auth/replay denial, WASM snapshot and keyboard edit");
+  console.log(reconnect
+    ? "PASS: Chrome lost ACK, fresh ticket, retained draft and explicit keyboard retry"
+    : "PASS: Chrome WebSocket auth/replay denial, WASM snapshot and keyboard edit");
 } catch {
   console.error("Remote browser failed: " + stage);
   if (keyboardDiagnostics) {
@@ -146,6 +202,8 @@ try {
   process.exitCode = 1;
 } finally {
   ticket = "";
+  input.close();
+  process.stdin.destroy();
   try { await devtools("Browser.close"); } catch { /* Browser may have already exited. */ }
   if (browser.exitCode === null && browser.signalCode === null) {
     await Promise.race([once(browser, "close"), sleep(2000)]);

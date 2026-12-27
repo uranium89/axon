@@ -196,7 +196,7 @@ jobs:
         run: node crates/axon-web/browser.mjs
       - name: Authenticated real browser WASM replica
         if: needs.changes.outputs.run_wasm == 'true'
-        run: cargo test -p axon-server --locked --lib actual_browser_authenticated_wasm_replica -- --ignored --nocapture
+        run: cargo test -p axon-server --locked --lib actual_browser_ -- --ignored --nocapture --test-threads=1
 
   ci-summary:
     if: always()

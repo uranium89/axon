@@ -17,6 +17,17 @@ textarea{display:block;width:min(95%,36rem)} #status{font-weight:bold;color:#9be
 <p id="status" role="status" aria-live="polite">Waiting for trusted local authorization</p>
 <h2>Confirmed document</h2><pre id="confirmed" aria-label="Confirmed document"></pre>
 <h2>Local draft</h2><pre id="draft" aria-label="Local draft"></pre>
+<section aria-label="Recovery actions">
+<button type="button" id="reconnect" disabled>Reconnect with fresh ticket</button>
+<button type="button" id="retry" disabled>Retry retained edit</button>
+<button type="button" id="keep" disabled>Keep local draft</button>
+<button type="button" id="use-confirmed" disabled>Use confirmed text</button>
+<div id="discard-review" hidden>
+<p>Discard the retained local draft? This does not send an edit.</p>
+<button type="button" id="cancel-discard">Cancel</button>
+<button type="button" id="confirm-discard">Discard local draft</button>
+</div>
+</section>
 <form id="edit"><fieldset><legend>Replace exact UTF-8 byte range</legend>
 <label for="start">Start byte (inclusive)</label><input id="start" inputmode="numeric" value="0">
 <label for="end">End byte (exclusive)</label><input id="end" inputmode="numeric" value="0">

@@ -3,7 +3,7 @@
 //! JS copies input into a bounded initialized buffer and copies output
 //! immediately; pointers are invalidated by the next operation or growth.
 use axon_core::DocumentId;
-use axon_protocol::{Binding, Replica, ReplicaState, MAX_DOCUMENT, MAX_FRAME};
+use axon_protocol::{Binding, Replica, ReplicaState, Resolution, MAX_DOCUMENT, MAX_FRAME};
 use std::cell::RefCell;
 
 #[derive(Default)]
@@ -68,7 +68,8 @@ pub extern "C" fn axon_remote_state() -> u32 {
             Some(ReplicaState::Snapshot) => 2,
             Some(ReplicaState::Ready) => 3,
             Some(ReplicaState::AwaitingEdit) => 4,
-            Some(ReplicaState::RetryAvailable | ReplicaState::Conflict(_)) => 5,
+            Some(ReplicaState::RetryAvailable) => 5,
+            Some(ReplicaState::Conflict(_)) => 6,
             _ => 0,
         },
     )
@@ -123,7 +124,9 @@ fn replace(replica: &mut Replica, start: usize, end: usize, input: Vec<u8>) -> O
 }
 
 /// Opcode contract: hello(1), receive(2), page(3), confirmed(4), draft(5),
-/// replacement(6), disconnect(7). On any failure no output frame is returned.
+/// replacement(6), disconnect(7), explicit retry(8), conflict resolve(9),
+/// discard an explicitly retained local-only draft(10). No hidden replay.
+/// On any failure no output frame is returned.
 /// The host must stop on failure; no hidden reconnect/replay or reset.
 #[no_mangle]
 pub extern "C" fn axon_remote_call(op: u32, a: usize, b: usize) -> bool {
@@ -147,6 +150,27 @@ pub extern "C" fn axon_remote_call(op: u32, a: usize, b: usize) -> bool {
             7 => {
                 replica.disconnect();
                 Some(Vec::new())
+            }
+            8 => replica.retry().ok(),
+            9 => match a {
+                0 => replica
+                    .resolve(Resolution::KeepDraft)
+                    .ok()
+                    .map(|()| Vec::new()),
+                1 => replica
+                    .resolve(Resolution::UseConfirmed)
+                    .ok()
+                    .map(|()| Vec::new()),
+                _ => None,
+            },
+            // Only Ready has neither unresolved pending edit nor conflict.
+            // Explicitly preserving then discarding the local-only draft
+            // must not send an edit or erase an unresolved transaction.
+            10 if replica.state() == ReplicaState::Ready && replica.dirty() => {
+                let confirmed = replica.confirmed().map(|c| c.text().to_owned());
+                confirmed
+                    .and_then(|text| replica.set_draft(text).ok())
+                    .map(|()| Vec::new())
             }
             _ => None,
         };
