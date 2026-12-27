@@ -354,3 +354,31 @@ native Replica independently re-read the actual server authority. Only
 fixed outcome/stage is logged; no real files, user credentials, public
 listener or deployment. Full editor input, browser reconnect/conflict UX,
 cross-device performance, remote identity/TLS and GPU renderer remain open.
+
+## Browser reconnect and lost ACK preview (#88)
+
+The original DOM preview retains the same portable WASM Replica on a lost
+connection; callbacks from any superseded WebSocket are fenced by the exact
+socket identity. An out-of-band trusted local offer of a fresh ticket enables
+an explicit Reconnect action only after closure, for the same configured
+binding. No credential endpoint/URL/log/storage or automatic reconnect.
+The new hello and full verified snapshot decide between RetryAvailable
+(existing original immutable frame and ID) and Conflict. The UI exposes
+separate keyboard Retry, Keep Draft and Use Confirmed actions; the last
+requires explicit discard confirmation with Cancel initially focused. A
+retained dirty draft is not a new edit or an automatic rebase. No disk save.
+
+The real existing Chrome test suite additionally runs a synthetic native
+fixture that drops exactly one successful edit ACK *after Authority has
+committed*. Browser sees old confirmed bytes and dirty predicted draft,
+requests no replay automatically, and only after actual close the trusted
+test host issues a new ticket over the private runner stdin channel. The
+browser must use the focused Reconnect button, verify the snapshot and
+remain RetryAvailable, then activate the focused Retry button. The fixture independently compares the complete original and retransmitted
+frames at Authority's boundary. Server replays the exact original ACK, and
+an independent authorized native replica must re-read the exact Unicode/CRLF
+result at revision 1, never 2.
+The deterministic WASM bridge smoke covers exact retained frame bytes,
+conflict refusal, Keep Draft, explicit local discard and Use Confirmed.
+This is a limited same-authority preview, not full merge editing, secure
+remote identity, TLS or public deployment.
