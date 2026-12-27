@@ -87,6 +87,7 @@ Shortcuts:
   Ctrl+S              Save document
   Ctrl+Q              Quit (prompts Save / Keep editing / Discard when dirty)
   Ctrl+Z / Ctrl+Y     Undo / Redo
+  Ctrl+C / X / V     Copy / cut / paste within editor (local only)
   q                   Quit (read-only mode only)
 
 Arguments:
