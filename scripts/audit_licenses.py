@@ -12,26 +12,20 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry/cache"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
-# Exact Cargo.toml declarations transcribed from docs.rs. Keep this baseline
-# explicit so a different local cache cannot silently change the evidence tier.
+# Exact archive manifest declarations for target-only packages whose
+# published archives still omit license texts. Preserve an explicit evidence
+# tier; these are not in the Linux/WASM/MSVC harness graphs.
 MANIFEST_ONLY = {
-    "crossterm_winapi-0.9.1": "MIT",
-    "redox_syscall-0.5.18": "MIT",
-    "wasi-0.11.1+wasi-snapshot-preview1": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
-    "winapi-0.3.9": "MIT/Apache-2.0",
+    "r-efi-5.3.0": "MIT OR Apache-2.0 OR LGPL-2.1-or-later",
     "winapi-i686-pc-windows-gnu-0.4.0": "MIT/Apache-2.0",
     "winapi-x86_64-pc-windows-gnu-0.4.0": "MIT/Apache-2.0",
-    "windows-link-0.2.1": "MIT OR Apache-2.0",
-    "windows-link-0.101.0": "MIT OR Apache-2.0",
-    "windows-sys-0.61.2": "MIT OR Apache-2.0",
-    "windows-sys-0.101.0": "MIT OR Apache-2.0",
 }
 
 
-def graph(package, target):
+def graph(package, target, edges="normal,build"):
     result = subprocess.check_output(
         ["cargo", "tree", "--locked", "--offline", "-p", package, "--target", target,
-         "--edges", "normal,build", "--prefix", "none", "--no-dedupe", "--format", "{p}"],
+         "--edges", edges, "--prefix", "none", "--no-dedupe", "--format", "{p}"],
         cwd=ROOT, text=True)
     return {(line.split()[0], line.split()[1].removeprefix("v"))
             for line in result.splitlines()}
@@ -62,10 +56,12 @@ def archive_evidence(key, checksum):
 def generate():
     linux = graph("axon-cli", "x86_64-unknown-linux-gnu")
     wasm = graph("axon-web", "wasm32-unknown-unknown")
+    server_linux = graph("axon-server", "x86_64-unknown-linux-gnu", "normal,build,dev")
+    server_windows = graph("axon-server", "x86_64-pc-windows-msvc", "normal,build,dev")
     table = io.StringIO()
     writer = csv.writer(table, lineterminator="\n")
     writer.writerow(["package", "version", "source", "sha256", "spdx", "linux_cli",
-                     "wasm_web", "evidence", "manifest"])
+                     "wasm_web", "linux_server_test", "windows_server_test", "evidence", "manifest"])
     groups = {}
     missing = set()
     for p in tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]:
@@ -88,7 +84,8 @@ def generate():
                 normalized = "\n".join(line.rstrip() for line in text.splitlines()).strip()
                 groups.setdefault(normalized, []).append(path)
         writer.writerow([*pair, p["source"], p["checksum"], declaration.replace("/", " OR "),
-                         int(pair in linux), int(pair in wasm), tier,
+                         int(pair in linux), int(pair in wasm),
+                         int(pair in server_linux), int(pair in server_windows), tier,
                          f"https://docs.rs/crate/{name}/{version}/source/Cargo.toml"])
     if missing != MANIFEST_ONLY.keys():
         raise ValueError("refresh manifest-only baseline")
