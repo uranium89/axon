@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import shutil
 import subprocess
 import tempfile
 import time
@@ -100,9 +101,16 @@ def ime_gate(binary, root):
     daemon = start(["ibus-daemon","--xim","--replace","--panel","disable"], root/"ibus.log")
     apps = []
     try:
-        wait_for(lambda: "Unikey" in command(["ibus","list-engine"]), 25, "IBus registered Unikey")
+        wait_for(lambda: "Unikey" in command(["ibus","list-engine","--name-only"]).splitlines(), 25, "IBus registered Unikey")
+        # The GTK-specific IBus module is not part of these pinned packages.
+        # Use the existing GTK XIM path, identical to Axon's X11 IM service,
+        # rather than accidentally routing raw keystrokes to GtkIMContextSimple.
+        if shutil.which("xprop"):
+            servers=wait_for(lambda: (v if "@server=ibus" in (v:=command(["xprop","-root","XIM_SERVERS"],check=False)) else None),15,"IBus XIM registered on X11")
+            print("Actual X11 IM server:",servers,flush=True)
+        engine()
         reference = root/"reference.txt"; reference.write_bytes(b"")
-        mousepad = start(["mousepad",str(reference)],root/"mousepad.log"); apps.append(mousepad)
+        mousepad = start(["mousepad",str(reference)],root/"mousepad.log",{"GTK_IM_MODULE":"xim","GDK_BACKEND":"x11"}); apps.append(mousepad)
         focus_window("reference.txt",mousepad); engine()
         key(*TELEX_KEYS); saved_bytes(reference,EXPECTED,reference=True)
         # Cancel a single pending preedit via BackSpace and type a committed
@@ -188,7 +196,9 @@ def atspi_gate(binary,root):
         focus_window("^Axon$",axon)
         def semantic_tree():
             nodes=at.walk();labels=[n[2] for n in nodes]
-            if all(any(want in name for name in labels) for want in ["Axon editor","Editor controls","Open files","Open file","Synthetic AT-SPI"]):return nodes
+            exact=["Axon editor","Editor controls","Open files","Open file"]
+            if all(f"<'{want}'>" in "".join(labels) for want in exact) and any("Synthetic AT-SPI tiếng Việt" in name for name in labels):
+                return nodes
             return None
         try:
             nodes=wait_for(semantic_tree,30,"external AT-SPI tree with app/control/visible line labels")
