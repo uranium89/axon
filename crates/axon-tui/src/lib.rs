@@ -7,6 +7,12 @@
 //! authoritative buffer.
 
 pub mod agent_preview;
+#[cfg(target_os = "linux")]
+mod offline_agent;
+#[cfg(target_os = "linux")]
+pub use axon_agent::offline_profile::OfflineProfile;
+#[cfg(target_os = "linux")]
+pub use ratatui_view::run_viewer_with_offline_agent;
 pub mod guard;
 pub mod keymap;
 pub mod lsp_ui;
