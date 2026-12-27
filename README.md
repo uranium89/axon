@@ -3,7 +3,7 @@
 
 Axon is a proposed terminal-first, GPU-accelerated, AI-native code editor built in Rust. It is designed for developers who work locally, through SSH, on a desktop or in a browser. The editor remains useful with AI completely disabled.
 
-**Status:** M0 feasibility prototype. The Rust workspace tests UTF-8 edits on native and WebAssembly targets. CLI, TUI and platform crates are placeholders.
+**Status:** Private terminal pilot candidate. Open an existing UTF-8 file with the native editor. See the [pilot guide](docs/terminal-pilot.md) and [acceptance report](docs/terminal-pilot-report.md).
 
 ## Design
 - Rust headless editor core and shared commands
@@ -13,16 +13,14 @@ Axon is a proposed terminal-first, GPU-accelerated, AI-native code editor built 
 - Optional external OpenCode agent through Agent Client Protocol
 - Local-first operation; authenticated remote execution; reversible, user-approved changes
 
-## Planned usage
+## Try the terminal editor
+From a checkout with the pinned Rust toolchain, open an existing file read-only.
+
 ```sh
-axon .
-axon main.rs
-axon . --gui
-axon . --web --port 8080
-axon serve
-axon connect ssh://dev-host
+cargo run --locked --release -p axon-cli -- --readonly README.md
 ```
-These are planned commands, not installation instructions. The initial release is terminal-only; graphical and agent capabilities follow the roadmap.
+
+Press q to exit. Omit `--readonly` to edit. Directory startup, graphical, web and remote CLI modes remain planned.
 
 ## Documentation
 | File | Purpose |

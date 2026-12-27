@@ -1,0 +1,36 @@
+name: Private terminal pilot
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/terminal-pilot.yml'
+      - 'scripts/*package_terminal.py'
+      - 'scripts/pilot_pty.py'
+      - 'docs/terminal-pilot.md'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pilot-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    if: github.event.repository.private && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Check integrity failures and repeatability
+        run: python -B -m unittest discover -s scripts -p test_package_terminal.py -v
+      - name: Build, verify and smoke extracted pilot
+        run: python -B scripts/package_terminal.py
