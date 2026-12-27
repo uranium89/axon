@@ -324,3 +324,33 @@ instances and revocation. No new registry package or lockfile change:
 enable only the `rand` feature of the existing audited Linux rustix 1.1.7,
 not a new dependency. Browser UX and trusted remote identity/TLS/proxy
 remain separate gates; do not expose this test adapter as a service.
+
+## Browser WASM replica preview (#86)
+
+`axon-web` imports the existing portable `axon-protocol` Replica as one
+workspace-local dependency, with previously locked serde/JSON transitive
+packages now selected for WASM (updated audited target inventory, no new
+registry package/version). The single-threaded JS/WASM bridge provides
+bounded initialized input storage (≤1 MiB) and copied output (≤20 MiB),
+no Rust raw pointer dereference, no retained JS memory view across calls.
+The trusted JS adapter supplies binding and one-use ticket out of band.
+A loopback-only test fixture serves static original HTML/JS + built WASM,
+never the ticket or workspace in the HTTP response. Browser WebSocket
+sends the ticket as the first application frame, then negotiates and
+verifies paged snapshot via the same Replica. Exact replacement is derived
+in Rust from confirmed UTF-8 bytes, preserving untouched CRLF; invalid
+ranges fail, retained dirty draft is distinct from confirmed ACK. Explicit
+UI byte-range form and keyboard focus are a limited DOM fallback, not GPUI.
+
+The ignored native integration test runs in the existing WASM CI job only
+when that target is selected. It launches preinstalled Chrome with its
+sandbox enabled and a new temporary profile, uses a private DevTools pipe
+(no debug TCP port), and hands the synthetic one-use ticket via stdin into
+the browser's trusted runtime, not URL, header, HTML, cookie or logs. Actual
+browser WebSocket denies unauthenticated and replayed tickets, obtains a
+verified snapshot, dispatches a keyboard Enter on the focused Apply button,
+and confirms exact Unicode/CRLF/revision. A fresh trusted local ticket and
+native Replica independently re-read the actual server authority. Only
+fixed outcome/stage is logged; no real files, user credentials, public
+listener or deployment. Full editor input, browser reconnect/conflict UX,
+cross-device performance, remote identity/TLS and GPU renderer remain open.

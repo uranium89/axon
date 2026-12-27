@@ -23,8 +23,14 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(locked, {(r["package"], r["version"], r["source"], r["sha256"])
                                   for r in rows})
         self.assertTrue(all(r["spdx"] and "/" not in r["spdx"] for r in rows))
-        self.assertEqual({r["package"] for r in rows if r["wasm_web"] == "1"},
-                         {"ropey", "smallvec", "str_indices", "unicode-segmentation", "unicode-width"})
+        # Exact reviewed WASM graph: portable core plus existing protocol/JSON
+        # dependency closure. Keep this allowlist explicit; neither native
+        # transport nor process/credential libraries may enter the web graph.
+        self.assertEqual({r["package"] for r in rows if r["wasm_web"] == "1"}, {
+            "ropey", "smallvec", "str_indices", "unicode-segmentation", "unicode-width",
+            "serde", "serde_core", "serde_derive", "serde_json", "memchr", "itoa", "zmij",
+            "proc-macro2", "quote", "syn", "unicode-ident",
+        })
         self.assertFalse(any(
             r["evidence"] != "archive" and "1" in (
                 r["linux_cli"], r["wasm_web"], r["linux_server_test"],

@@ -82,3 +82,24 @@ a synthetic CRLF file, sent five Shift+Right events, F1, "preview agent",
 Enter, Escape and Ctrl+Q. Observed the local-only panel and exact
 `00000000: hello` row, unchanged file bytes, exit 0 and alternate-screen
 restoration. No provider or real workspace was involved.
+
+### Original DOM remote preview (#86)
+
+A narrow fallback proof, not GPUI or a full web editor. The browser displays
+the exact verified WASM Replica baseline and separately retained local draft
+using textContent, never HTML. The form labels inclusive/exclusive UTF-8 byte
+offsets and explicitly replaces that range with text. A real keyboard action
+on the focused Apply button requests a single in-memory edit; no implicit
+disk save, close, or whole-document replacement. The Rust bridge preserves
+untouched Unicode and CRLF, refuses split scalar/CRLF ranges and excess input,
+and keeps a failed/ambiguous draft instead of pretending it is confirmed.
+
+**TasteKit output contract:** keyboard focus visible and form labels; persistent
+confirmed/draft separation; connecting, verifying, awaiting, refused and
+disconnected feedback; no hidden reconnect/replay, implicit save, or lost
+draft. No editable textarea round-trip of the entire original file (browser
+line-ending normalization would risk changing CRLF). Replacement textarea
+accepts the explicitly entered browser text. Restricted, small-document proof;
+not a full cursor/IME/clipboard, split-tab, recovery or GPU implementation.
+The actual Chrome fixture drives focus/Enter through the browser, verifies
+the exact DOM text and revision, then independently re-reads server authority.

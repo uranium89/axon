@@ -1,5 +1,6 @@
 //! Portable M0 smoke test shared by Node and the browser.
 use axon_core::{Document, EditError};
+mod remote;
 
 // SAFETY: this crate owns the unique axon_edit_smoke export.
 #[no_mangle]
