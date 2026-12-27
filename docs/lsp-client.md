@@ -74,3 +74,25 @@ LF/disk CRLF text. Existing hung-only real process lifecycle test also
 checks restoration and direct-child reaping. No new rust-analyzer binary or
 rust-src was installed for this change; it does not claim a fresh live
 rust-analyzer run beyond the prior pinned-toolchain evidence.
+
+## Opt-in actual pinned analyzer CI
+
+The separate **Live pinned Rust LSP smoke** workflow runs on a disposable
+Linux runner when manually dispatched or its workflow definition changes
+in a PR. It uses only the previously approved official Rust 1.101.0
+rust-analyzer and rust-src components, builds the locked release CLI,
+records exact commit/compiler/analyzer and binary hashes, and invokes
+the existing actual PTY harness with the direct pinned analyzer binary.
+The fixture supplies synthetic rust-project.json/sysroot source, an
+isolated temporary HOME, direct toolchain PATH and CARGO_NET_OFFLINE=true.
+No provider, user source, external model, Cargo build-script or proc-macro
+execution is part of the synthetic analyzer workload. The normal scoped
+CI retains its fast hung/fake-server checks rather than installing live
+LSP components in every unrelated build.
+
+The actual gate checks F6 off-by-default, same-file definition, completion
+prefix replacement, nonzero diagnostics, verified-child disconnect and
+restart, current dirty-buffer diagnostics, saved text, child reaping and
+terminal restoration. This is a same-file Linux fixture, not broader
+arbitrary-project, macOS, Windows interactive, or independent human
+pilot acceptance. No package/artifact is uploaded.
