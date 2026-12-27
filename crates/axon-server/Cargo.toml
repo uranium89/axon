@@ -22,5 +22,5 @@ futures-util = { version = "=0.3.34", default-features = false, features = ["sin
 # Linux host-side read capability. Reuse the already locked and audited
 # rustix version; no new external package, unsafe block or WASM edge.
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "=1.1.7", default-features = false, features = ["std", "fs"] }
+rustix = { version = "=1.1.7", default-features = false, features = ["std", "fs", "rand"] }
 axon-platform = { path = "../axon-platform" }
