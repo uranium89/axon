@@ -105,6 +105,8 @@ dependencies = [
  "axon-protocol",
  "axum",
  "futures-util",
+ "hyper",
+ "hyper-util",
  "rustix",
  "tokio",
  "tokio-tungstenite",
