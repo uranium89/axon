@@ -81,3 +81,29 @@ mid-write, may not be recoverable. Clean successful save or explicitly
 confirmed discard clears only after ordered worker completion; I/O error or
 crash retains the last valid snapshot. Failure pauses checkpointing rather
 than pretending success. No automatic network or provider operation.
+
+### Keep and export a recovery copy (#106)
+
+When a dirty revision is **verified**, F5 reviews leaving the editor without
+saving or deleting the record; F4 confirms, Esc cancels. Resize invalidates
+the review. This provides a normal exit after a save conflict, rather than
+having to force-terminate or discard the unsaved data.
+
+```sh
+axon --recovery-list /trusted/private/state
+axon --recovery-copy /trusted/private/state KEY /chosen/existing-parent/new-file.txt
+axon --legacy-recovery-copy /trusted/private/state KEY /chosen/existing-parent/salvage.txt
+```
+
+Normal copy validates V3; explicit legacy copy exposes only the payload and
+never treats recorded metadata as an authorized path. Review exact payload
+size/hash, full record identity, chosen new destination and review digest;
+type EXPORT to publish, Enter to cancel. The Linux copy uses a pinned
+directory, anonymous same-directory file, file sync and verified procfs
+descriptor-relative no-clobber publication. Existing paths (including
+dangling symlinks) are refused even if they appear after review. A verified
+V3 original target is refused even if deleted. The source and journal are
+retained; no automatic migration/clear. If the filesystem cannot create
+anonymous files or procfs is unavailable, fail closed, with no named-temp
+fallback. A post-publication durability error explicitly tells the owner
+to inspect the new file before retrying.
