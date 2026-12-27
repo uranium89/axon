@@ -1,5 +1,7 @@
 //! Portable, synchronous protocol v1. See docs/remote-protocol.md.
+mod replica;
 mod wire;
+pub use replica::*;
 pub use wire::*;
 
 use axon_core::{
