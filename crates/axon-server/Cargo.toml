@@ -24,3 +24,11 @@ futures-util = { version = "=0.3.34", default-features = false, features = ["sin
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "=1.1.7", default-features = false, features = ["std", "fs", "rand"] }
 axon-platform = { path = "../axon-platform" }
+# Existing approved private transport graph, now used by the Linux preview.
+axon-core = { path = "../axon-core" }
+axon-protocol = { path = "../axon-protocol" }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "ws"] }
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "net", "sync", "time", "macros"] }
+# Existing Axum transitives: explicit HTTP/1 header deadlines and buffers.
+hyper = { version = "=1.13.1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio", "service"] }
