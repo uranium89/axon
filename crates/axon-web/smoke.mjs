@@ -29,8 +29,13 @@ const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256",enc.encod
 command(3);
 command(2,0,0,reply(2,{page:{revision:"0",hash:digest,offset:0,total:enc.encode(text).length,text}}));
 if (w.axon_remote_state() !== 3 || command(4) !== text) throw Error("Verified snapshot failed");
+if (command(11,8,9) !== "9:12" || command(11,9,11) !== "12:16" ||
+    w.axon_remote_call(11,9,10) !== 0 || w.axon_remote_output_len() !== 0 ||
+    w.axon_remote_dirty() || command(4) !== text) throw Error("Normalized selection mapping or scalar rejection failed");
 const edit = JSON.parse(command(6,9,12,"中"));
 if (edit.body.edit.text !== "中" || edit.body.edit.start !== 9 || edit.body.edit.end !== 12) throw Error("Wrong edit");
+if (w.axon_remote_call(11,8,9) !== 0 || w.axon_remote_output_len() !== 0 || !w.axon_remote_dirty())
+  throw Error("Selection accepted during unresolved edit");
 command(2,0,0,reply(3,{ack:{revision:"1"}}));
 if (w.axon_remote_revision() !== 1n || command(4) !== "fixture\r\n中🦀") throw Error("ACK failed");
 console.log("WASM Replica bridge passed");
