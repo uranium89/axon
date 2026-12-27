@@ -25,8 +25,16 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(all(r["spdx"] and "/" not in r["spdx"] for r in rows))
         self.assertEqual({r["package"] for r in rows if r["wasm_web"] == "1"},
                          {"ropey", "smallvec", "str_indices", "unicode-segmentation", "unicode-width"})
-        self.assertFalse(any(r["evidence"] != "archive" and "1" in
-                             (r["linux_cli"], r["wasm_web"]) for r in rows))
+        self.assertFalse(any(
+            r["evidence"] != "archive" and "1" in (
+                r["linux_cli"], r["wasm_web"], r["linux_server_test"],
+                r["windows_server_test"]
+            ) for r in rows
+        ))
+        self.assertTrue(any(r["package"] == "axum" and r["linux_server_test"] == "1"
+                            and r["wasm_web"] == "0" for r in rows))
+        self.assertTrue(any(r["package"] == "tokio" and r["windows_server_test"] == "1"
+                            and r["wasm_web"] == "0" for r in rows))
 
     def test_nested_notice_and_checksum(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(audit, "CACHE", Path(tmp)):

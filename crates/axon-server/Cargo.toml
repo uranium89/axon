@@ -1,0 +1,20 @@
+[package]
+name = "axon-server"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+axon-core = { path = "../axon-core" }
+axon-protocol = { path = "../axon-protocol" }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "ws"] }
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "net", "sync", "time", "macros"] }
+# The test peer uses the same WebSocket implementation and futures traits
+# already required by Axum's ws feature; no TLS/client provider is enabled.
+tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["connect"] }
+futures-util = { version = "=0.3.34", default-features = false, features = ["sink"] }
