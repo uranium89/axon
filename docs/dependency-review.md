@@ -34,3 +34,18 @@ Omit --check to regenerate both files. Cargo tree uses normal and build edges, i
 ## Naming risk
 
 Read-only checks on 2026-12-27 found [axon 0.3.0](https://index.crates.io/ax/on/axon) already registered on crates.io and [another developer CLI](https://github.com/harshkedia177/axon) using `axon analyze`. GitHub names are owner-scoped. [Axon Framework](https://github.com/AxonIQ/AxonFramework), [npm axon](https://registry.npmjs.org/axon/latest) and [PyPI axon](https://pypi.org/project/axon/) are further collision signals. A missing local PATH command or missing crate index entry for axon-cli does not reserve a name. Keep publishing disabled and use explicit local paths. Before public distribution, select a distinct brand and executable, check registries and package managers again, and obtain jurisdiction-specific trademark review. No trademark clearance or reservation was performed.
+
+### 2026-12-27: native transport test graph supplement (#68)
+
+Owner approved Axum 0.8.9 and Tokio 1.55.0 and their necessary registry
+dependencies for a private loopback harness. Refer to
+[remote-protocol.md](remote-protocol.md#private-websocket-transport-test-harness-68)
+for exact scope, MSRV, checksums, OSV and license evidence. The inventory
+now records 161 lock entries (158 archive-verified, 3 target-only
+manifest-only); archived notice evidence for eight previous target-only
+entries was recovered. All four selected Linux CLI, WASM web, Linux
+server-test and Windows/MSVC server-test graphs have archive notices.
+The target-only r-efi license has permissive alternatives but no archive
+license file; two Windows GNU architecture archives likewise lack notices.
+Neither transport testing nor this audit resolves GPUI/brand/public
+distribution gates under #2 and #20.
