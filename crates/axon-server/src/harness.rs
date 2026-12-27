@@ -84,6 +84,8 @@ struct Shared {
     drop_ack_once: std::sync::atomic::AtomicBool,
     dropped_frame: Mutex<Option<Vec<u8>>>,
     observed_exact_retry: std::sync::atomic::AtomicBool,
+    // Test-only synthetic one-way application delay; never configurable by peer.
+    delay_one_way_ms: std::sync::atomic::AtomicU64,
     #[cfg(target_os = "linux")]
     pending: std::sync::atomic::AtomicBool,
 }
@@ -270,6 +272,12 @@ async fn dispatch(
         if bytes.len() > MAX_FRAME {
             return;
         }
+        let one_way = shared
+            .delay_one_way_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        if one_way != 0 {
+            tokio::time::sleep(Duration::from_millis(one_way)).await;
+        }
         let Some(reply) = handle_frame(shared, lease, bytes, grant) else {
             return;
         };
@@ -292,6 +300,9 @@ async fn dispatch(
                     .observed_exact_retry
                     .store(true, std::sync::atomic::Ordering::Release);
             }
+        }
+        if one_way != 0 {
+            tokio::time::sleep(Duration::from_millis(one_way)).await;
         }
         if reply.len() > MAX_FRAME
             || !matches!(
@@ -348,6 +359,7 @@ impl Fixture {
             drop_ack_once: std::sync::atomic::AtomicBool::new(false),
             dropped_frame: Mutex::new(None),
             observed_exact_retry: std::sync::atomic::AtomicBool::new(false),
+            delay_one_way_ms: std::sync::atomic::AtomicU64::new(0),
             #[cfg(target_os = "linux")]
             pending: std::sync::atomic::AtomicBool::new(false),
         });
@@ -938,12 +950,51 @@ async fn actual_lost_ack_reconnect_keeps_draft_and_replays_identical_bytes() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn actual_authenticated_500_edits_with_five_lost_acks() {
+    run_remote_edit_stress(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "opt-in: 500 edits with synthetic bidirectional application delays"]
+async fn remote_profile_500_edits() {
+    run_remote_edit_stress(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn authenticated_stress_reconnect(fixture: &Fixture, replica: &mut Replica) -> Peer {
+    await_auth_slot(fixture).await;
+    let fresh = fixture
+        .shared
+        .auth
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .issue(IO_DEADLINE, Duration::from_secs(10))
+        .unwrap();
+    let mut peer = fixture.peer().await;
+    send_ticket(&mut peer, fresh.as_bytes()).await;
+    drop(fresh);
+    read_snapshot(replica, &mut peer, MIN_FRAME, 64).await;
+    peer
+}
+
+#[cfg(target_os = "linux")]
+async fn run_remote_edit_stress(profiled: bool) {
     use std::sync::atomic::Ordering;
     use std::time::Instant;
 
     const EDITS: usize = 500;
     const LOSS_COUNT: usize = 5;
+    const RTT_MS: [u64; 3] = [40, 100, 200];
     let (fixture, ticket) = Fixture::authenticated(Duration::from_secs(10)).await;
+    let mut group = 0;
+    if profiled {
+        fixture
+            .shared
+            .delay_one_way_ms
+            .store(RTT_MS[group] / 2, Ordering::Release);
+    }
     let mut peer = fixture.peer().await;
     send_ticket(&mut peer, ticket.as_bytes()).await;
     drop(ticket);
@@ -961,25 +1012,43 @@ async fn actual_authenticated_500_edits_with_five_lost_acks() {
         "x\nY",
         "🧑\u{200d}💻",
     ];
-    let mut normal_us = Vec::with_capacity(EDITS - LOSS_COUNT);
-    let mut recovery_us = Vec::with_capacity(LOSS_COUNT);
+    let mut normal_us: [Vec<u128>; 3] = std::array::from_fn(|_| Vec::new());
+    let mut recovery_us: [Vec<u128>; 3] = std::array::from_fn(|_| Vec::new());
+    let mut prepare_us: [Vec<u128>; 3] = std::array::from_fn(|_| Vec::new());
     let started = Instant::now();
 
     for index in 0..EDITS {
+        if profiled {
+            let next = index * RTT_MS.len() / EDITS;
+            // Keep every synthetic delayed connection within the existing
+            // 10-second hard deadline; no enlargement of production bounds.
+            if index != 0 && (index % 20 == 0 || next != group) {
+                close(&fixture, peer).await;
+                replica.disconnect();
+                group = next;
+                fixture
+                    .shared
+                    .delay_one_way_ms
+                    .store(RTT_MS[group] / 2, Ordering::Release);
+                peer = authenticated_stress_reconnect(&fixture, &mut replica).await;
+                assert_eq!(replica.state(), ReplicaState::Ready);
+                assert!(!replica.dirty());
+            }
+        }
         assert_eq!(replica.confirmed().unwrap().text(), oracle);
         assert_eq!(replica.confirmed().unwrap().revision(), index as u64);
         let end = oracle.len() - "🦀".len();
         let replacement = replacements[index % replacements.len()];
-        // String is the independent scalar/CRLF boundary oracle; the
-        // prefix and terminal emoji remain unchanged through every edit.
+        // Independent String oracle with stable raw prefix and suffix.
         assert_ne!(&oracle[9..end], replacement);
         oracle.replace_range(9..end, replacement);
+        let prepare = Instant::now();
         replica.set_draft(oracle.clone()).unwrap();
         let sent = replica.edit(9..end, replacement).unwrap();
+        prepare_us[group].push(prepare.elapsed().as_micros());
         let latency = Instant::now();
         if index % 100 == 49 {
-            // Exactly five deliberately lost application ACKs, AFTER
-            // actual authority commit. This is not simulated IP loss.
+            // Five deliberately lost committed application ACKs, not IP loss.
             fixture
                 .shared
                 .observed_exact_retry
@@ -989,7 +1058,6 @@ async fn actual_authenticated_500_edits_with_five_lost_acks() {
                 .await
                 .unwrap();
             assert_closed_without_data(&fixture, peer).await;
-            await_auth_slot(&fixture).await;
             assert!(!fixture.shared.drop_ack_once.load(Ordering::Acquire));
             assert_eq!(
                 fixture.shared.dropped_frame.lock().unwrap().as_deref(),
@@ -998,24 +1066,9 @@ async fn actual_authenticated_500_edits_with_five_lost_acks() {
             replica.disconnect();
             assert_eq!(replica.confirmed().unwrap().revision(), index as u64);
             assert_eq!(replica.draft(), oracle);
-
-            // Local typing during the disconnect must never replace the
-            // original serialized pending edit or be sent by its retry.
             let later = format!("{oracle} local-only");
             replica.set_draft(later.clone()).unwrap();
-            let fresh = fixture
-                .shared
-                .auth
-                .as_ref()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .issue(IO_DEADLINE, Duration::from_secs(10))
-                .unwrap();
-            peer = fixture.peer().await;
-            send_ticket(&mut peer, fresh.as_bytes()).await;
-            drop(fresh);
-            read_snapshot(&mut replica, &mut peer, MIN_FRAME, 64).await;
+            peer = authenticated_stress_reconnect(&fixture, &mut replica).await;
             assert_eq!(replica.state(), ReplicaState::RetryAvailable);
             assert_eq!(replica.confirmed().unwrap().revision(), (index + 1) as u64);
             assert_eq!(replica.confirmed().unwrap().text(), oracle);
@@ -1026,13 +1079,12 @@ async fn actual_authenticated_500_edits_with_five_lost_acks() {
             assert!(fixture.shared.observed_exact_retry.load(Ordering::Acquire));
             assert_eq!(replica.draft(), later);
             assert!(replica.dirty());
-            // Explicitly discard this synthetic unsent suffix; subsequent
-            // generated edits continue from the independently tracked text.
+            // Deliberately discard only this generated unsent suffix.
             replica.set_draft(oracle.clone()).unwrap();
-            recovery_us.push(latency.elapsed().as_micros());
+            recovery_us[group].push(latency.elapsed().as_micros());
         } else {
             replica.receive(&exchange(&mut peer, sent).await).unwrap();
-            normal_us.push(latency.elapsed().as_micros());
+            normal_us[group].push(latency.elapsed().as_micros());
         }
         assert_eq!(replica.state(), ReplicaState::Ready);
         assert_eq!(replica.confirmed().unwrap().revision(), (index + 1) as u64);
@@ -1040,24 +1092,17 @@ async fn actual_authenticated_500_edits_with_five_lost_acks() {
         assert_eq!(replica.draft(), oracle);
         assert!(!replica.dirty());
     }
-    assert_eq!(normal_us.len(), EDITS - LOSS_COUNT);
-    assert_eq!(recovery_us.len(), LOSS_COUNT);
+    assert_eq!(
+        normal_us.iter().map(Vec::len).sum::<usize>(),
+        EDITS - LOSS_COUNT
+    );
+    assert_eq!(recovery_us.iter().map(Vec::len).sum::<usize>(), LOSS_COUNT);
+    assert_eq!(prepare_us.iter().map(Vec::len).sum::<usize>(), EDITS);
     let elapsed = started.elapsed().as_millis();
+
     close(&fixture, peer).await;
-    await_auth_slot(&fixture).await;
-    let fresh = fixture
-        .shared
-        .auth
-        .as_ref()
-        .unwrap()
-        .lock()
-        .unwrap()
-        .issue(IO_DEADLINE, Duration::from_secs(10))
-        .unwrap();
-    let mut peer = fixture.peer().await;
-    send_ticket(&mut peer, fresh.as_bytes()).await;
     let mut independent = Replica::new(OWNER);
-    read_snapshot(&mut independent, &mut peer, MIN_FRAME, 64).await;
+    let peer = authenticated_stress_reconnect(&fixture, &mut independent).await;
     assert_eq!(independent.confirmed().unwrap().revision(), EDITS as u64);
     assert_eq!(independent.confirmed().unwrap().text(), oracle);
     assert_eq!(independent.draft(), oracle);
@@ -1065,13 +1110,32 @@ async fn actual_authenticated_500_edits_with_five_lost_acks() {
     close(&fixture, peer).await;
     fixture.shutdown().await;
 
-    normal_us.sort_unstable();
-    recovery_us.sort_unstable();
     let percentile = |values: &[u128], pct: usize| values[(values.len() * pct).div_ceil(100) - 1];
+    if profiled {
+        assert_eq!(prepare_us.each_ref().map(Vec::len), [167, 167, 166]);
+        assert_eq!(recovery_us.each_ref().map(Vec::len), [2, 1, 2]);
+    }
     println!("PASS: authenticated loopback {EDITS} edits, {LOSS_COUNT} dropped committed ACKs, identical retries, independent revision {EDITS}");
-    println!("PERF: native loopback unshaped application ACK samples={} p50_us={} p95_us={} p99_us={}; recovery samples={} min_us={} max_us={}; elapsed_ms={elapsed}",
-        normal_us.len(), percentile(&normal_us, 50), percentile(&normal_us, 95), percentile(&normal_us, 99),
-        recovery_us.len(), recovery_us[0], recovery_us[recovery_us.len() - 1]);
+    for g in 0..if profiled { 3 } else { 1 } {
+        let delay = if profiled { RTT_MS[g] } else { 0 };
+        if profiled {
+            println!("REMOTE_RAW configured_application_delay_ms={delay} prepare_us={:?} normal_ack_us={:?} recovery_us={:?}",
+                prepare_us[g], normal_us[g], recovery_us[g]);
+        }
+        normal_us[g].sort_unstable();
+        recovery_us[g].sort_unstable();
+        prepare_us[g].sort_unstable();
+        let ack_p50 = percentile(&normal_us[g], 50);
+        if profiled {
+            // Check delay was observable (2ms scheduler tolerance), not a
+            // speed threshold for variable hosted infrastructure.
+            assert!(ack_p50 >= u128::from(delay.saturating_sub(2)) * 1000);
+        }
+        println!("REMOTE_PROFILE configured_application_delay_ms={delay} prepare_n={} prepare_p95_us={} ack_n={} ack_p50_us={ack_p50} ack_p95_us={} ack_p99_us={} recovery_n={} recovery_min_us={} recovery_max_us={} total_elapsed_ms={elapsed}",
+            prepare_us[g].len(), percentile(&prepare_us[g], 95), normal_us[g].len(),
+            percentile(&normal_us[g], 95), percentile(&normal_us[g], 99),
+            recovery_us[g].len(), recovery_us[g][0], recovery_us[g][recovery_us[g].len() - 1]);
+    }
 }
 
 #[cfg(target_os = "linux")]
