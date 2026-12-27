@@ -1,11 +1,13 @@
 """Pure archive and command policy tests; no network or Docker execution."""
 import io
+from contextlib import redirect_stdout
 from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
-from run import extract_executable, create_args, scratch_archive, DIGEST, URL
+from run import extract_executable, create_args, scratch_archive, fetch_and_verify, DIGEST, URL
 
 
 def archive(path, entries):
@@ -35,6 +37,27 @@ class OfflinePolicyTests(unittest.TestCase):
         self.assertEqual(args.count("--mount"), 1)
         self.assertEqual(args[-2:], ["/opencode", "acp"])
         self.assertNotIn("GH_TOKEN", " ".join(args))
+
+    def test_ci_token_only_reaches_two_verification_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            captured = []
+
+            def checked(command, env, timeout=30):
+                captured.append((list(command), dict(env)))
+                if command[1] == "--version":
+                    return "gh version 2.107.0"
+                if Path(command[0]).name == "curl":
+                    Path(command[command.index("--output") + 1]).write_bytes(b"fixture")
+                return ""
+
+            with mock.patch("run.checked", side_effect=checked), \
+                    mock.patch("run.shutil.which", side_effect=lambda name, **_: "/usr/bin/" + name), \
+                    mock.patch("run.sha256", return_value=DIGEST), redirect_stdout(io.StringIO()):
+                fetch_and_verify(root, {"PATH": "/usr/bin"}, "synthetic-ephemeral-token")
+            with_token = [(args[1:3], env["GH_TOKEN"]) for args, env in captured if "GH_TOKEN" in env]
+            self.assertEqual(with_token, [(["release", "verify"], "synthetic-ephemeral-token"),
+                                          (["release", "verify-asset"], "synthetic-ephemeral-token")])
 
     def test_select_exact_regular_elf_without_extracting_other_files(self):
         with tempfile.TemporaryDirectory() as tmp:
