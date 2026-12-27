@@ -211,3 +211,38 @@ or user workspace/auth. This is an offline foundation, not authorization to
 run a real provider or mount a workspace. Requires trusted local daemon,
 private config and exclusive ownership; malicious same-UID host/control-plane
 operators or host crashes are not isolated by this API.
+
+## Offline profile schema v1 and migration
+
+The explicit local `--offline-agent-config <PATH>` uses a JSON **object**
+with the following named fields. New profiles include `"schema_version": 1`
+(an integer). Existing named profiles without this field are accepted as
+legacy v1; all existing fields and validation rules remain unchanged.
+
+```json
+{
+  "schema_version": 1,
+  "name": "offline-preview",
+  "docker": "/absolute/path/to/trusted/docker",
+  "private_config": "/absolute/path/to/dedicated-empty-private-config",
+  "image": "sha256:<64 lowercase hex of an already local image>",
+  "entrypoint": "/absolute/path/inside/the-image",
+  "args": ["acp"]
+}
+```
+
+The sample is illustrative, not a runnable image or credential. For an
+existing working profile, make a private backup, add just the integer
+schema field, and retain the same approved values. Automatic migration
+does not write the profile, acquire credentials, start a worker, or
+change Docker state. Explicit null, non-integer/string, duplicate,
+unknown fields, positional arrays, and unsupported versions are refused
+before factory creation. Invalid and unsupported version errors remain
+distinct. Use the corresponding supported Axon binary for a future
+schema, rather than deleting or changing its version to bypass checks.
+
+This version is independent of remote wire v1 and native recovery record
+V1/V2/V3 formats. Wire messages require exact version and are not silently
+downgraded; recovery can decode supported legacy records for explicit
+review, not automatically overwrite workspace content. No binary or
+transport migration, signing, or release is implied.
