@@ -10,11 +10,18 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliAction {
     /// Open a document in the terminal viewport.
-    Open { path: String, readonly: bool },
+    Open {
+        path: String,
+        readonly: bool,
+    },
     OpenWithOfflineAgent {
         path: String,
         readonly: bool,
         config: String,
+    },
+    OpenWithRecovery {
+        path: String,
+        directory: String,
     },
     /// Print usage text and exit with status 0.
     Help,
@@ -28,6 +35,8 @@ pub enum CliError {
     /// No document path was provided.
     MissingPath,
     MissingAgentConfig,
+    MissingRecoveryDirectory,
+    RecoveryConflict,
     /// More than one positional path argument was provided.
     UnexpectedArg(String),
     /// An unrecognized option flag was provided.
@@ -41,6 +50,10 @@ impl fmt::Display for CliError {
         match self {
             Self::MissingPath => f.write_str("missing document path (run `axon --help` for usage)"),
             Self::MissingAgentConfig => f.write_str("missing explicit offline agent config path"),
+            Self::MissingRecoveryDirectory => f.write_str("missing explicit recovery directory"),
+            Self::RecoveryConflict => {
+                f.write_str("recovery mode cannot be combined with readonly or offline agent mode")
+            }
             Self::UnexpectedArg(arg) => write!(f, "unexpected positional argument: {arg}"),
             Self::UnknownFlag(flag) => write!(f, "unknown option: {flag}"),
             Self::InvalidUtf8Arg => f.write_str("argument is not valid UTF-8"),
@@ -66,6 +79,7 @@ Arguments:
 Options:
   -r, --readonly      Open document in read-only mode
   --offline-agent-config <PATH>  Opt-in Linux offline agent; F8 prompt, F9 approve
+  --recovery-dir <DIR>           Opt-in Linux single-document crash recovery
   -h, --help          Print help information
   -V, --version       Print version information
   --                  Treat remaining arguments as positional paths
@@ -80,6 +94,7 @@ where
     let mut readonly = false;
     let mut path: Option<String> = None;
     let mut config: Option<String> = None;
+    let mut recovery: Option<String> = None;
     let mut after_double_dash = false;
 
     let mut args = args.into_iter();
@@ -97,6 +112,21 @@ where
                 "-V" | "--version" => return Ok(CliAction::Version),
                 "-r" | "--readonly" => {
                     readonly = true;
+                    continue;
+                }
+                "--recovery-dir" => {
+                    if recovery.is_some() {
+                        return Err(CliError::UnexpectedArg(text.into()));
+                    }
+                    let value: OsString = args
+                        .next()
+                        .ok_or(CliError::MissingRecoveryDirectory)?
+                        .into();
+                    let value = os_to_utf8(&value)?;
+                    if value.is_empty() || value.starts_with('-') {
+                        return Err(CliError::MissingRecoveryDirectory);
+                    }
+                    recovery = Some(value.to_owned());
                     continue;
                 }
                 "--offline-agent-config" => {
@@ -124,6 +154,15 @@ where
         path = Some(text.to_string());
     }
 
+    if let Some(directory) = recovery {
+        if readonly || config.is_some() {
+            return Err(CliError::RecoveryConflict);
+        }
+        return Ok(CliAction::OpenWithRecovery {
+            path: path.ok_or(CliError::MissingPath)?,
+            directory,
+        });
+    }
     match (path, config) {
         (Some(path), Some(config)) => Ok(CliAction::OpenWithOfflineAgent {
             path,
@@ -142,6 +181,35 @@ fn os_to_utf8(os: &OsStr) -> Result<&str, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_requires_explicit_directory_and_excludes_other_modes() {
+        assert_eq!(
+            parse_args(["--recovery-dir", "state", "file.txt"]),
+            Ok(CliAction::OpenWithRecovery {
+                path: "file.txt".into(),
+                directory: "state".into()
+            })
+        );
+        assert_eq!(
+            parse_args(["--recovery-dir"]),
+            Err(CliError::MissingRecoveryDirectory)
+        );
+        assert_eq!(
+            parse_args(["--recovery-dir", "state", "-r", "file.txt"]),
+            Err(CliError::RecoveryConflict)
+        );
+        assert_eq!(
+            parse_args([
+                "--recovery-dir",
+                "state",
+                "--offline-agent-config",
+                "profile",
+                "file.txt"
+            ]),
+            Err(CliError::RecoveryConflict)
+        );
+    }
 
     #[test]
     fn explicit_offline_profile_only() {
