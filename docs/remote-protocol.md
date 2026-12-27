@@ -214,3 +214,71 @@ Real authentication, private host/proxy boundary, TLS, browser runtime,
 process/filesystem containment and resource measurements remain open
 under #17. No public deployment, access changes or extra provider
 credentials were initiated.
+
+## Linux workspace read boundary (#70)
+
+The read capability in `axon-server::workspace` is a Linux-only host
+primitive, not wired to the WebSocket harness or a public API endpoint.
+The **trusted supervisor** supplies a directory descriptor (not a client
+pathname), after selecting a workspace in a private mount/user namespace.
+The descriptor pins the workspace identity; renaming/replacing its original
+pathname cannot redirect reads. Logical paths must be relative UTF-8,
+bounded to 1024 bytes, with no empty, dot or dot-dot components, controls,
+backslashes or drive/stream colon syntax. Unicode names are supported.
+
+For each request the Linux kernel's `openat2` resolves the entire path
+beneath that descriptor with BENEATH, NO_SYMLINKS, NO_MAGICLINKS and
+NO_XDEV. This excludes symlink and mount traversal, even in intermediate
+components. No canonicalize/prefix check or fallback is allowed if the
+kernel lacks support (Linux >=5.6 required). An O_PATH descriptor first
+permits metadata inspection without opening a device or FIFO for I/O.
+Only singly-linked regular files pass. A second lookup of the original name
+would race, so the host opens the exact pinned inode through its own numeric
+descriptor in a pinned, filesystem-type-checked procfs descriptor directory.
+That procfs lookup is host-derived, not client input. It rechecks identity,
+size, link count and modification/change times before reading and after.
+Reads are bounded by the requested limit and an absolute 1 MiB cap; invalid
+UTF-8/NUL-containing binary data is rejected. Returned text preserves BOM
+and EOL and includes a hash. Errors do not expose host paths or OS messages.
+
+The supervisor must control the mount namespace, procfs, root selection,
+user permissions and workspace creation. Link-count checks reject common
+hard-link escapes but cannot prove a file's prior provenance, nor detect
+every hostile concurrent link mutation. Size/time checks detect observed
+changes, not a transactional disk snapshot against adversarial writers.
+A root moved after authorization still denotes that originally selected
+directory. Use an isolated, sanitized workspace with no host secret mounts,
+untrusted device nodes, outside hard links or untrusted mount control.
+No host sandbox, authenticated routing, filesystem writes, disk atomicity,
+save/recovery adapter, remote process launch, filesystem deadline, Windows
+or macOS implementation is provided. Blocking read must be dispatched off
+the UI/network event loop and separately supervised before integration.
+Unsupported platforms have no workspace capability; never substitute the
+ordinary terminal NativeFileSystem for this boundary.
+
+Actual Linux temporary-fixture tests cover valid nested Unicode/BOM/CRLF,
+empty files, invalid root/path/missing files, all symlinks (including those
+inside the workspace), hard links, directory/FIFO, byte limits and binary/
+invalid UTF-8, pinned-root replacement, and 400 symlink/regular swaps
+against 2,000 concurrent reads, plus 300 intermediate directory/symlink
+swaps against 1,500 reads. Snapshot Debug output redacts file bytes/hash.
+The outside file is a synthetic canary;
+no real host secrets or privileges are used. Bind-mount/device creation
+is not exercised because those require privileged fixtures; the kernel
+resolution flags and O_PATH checks are enforced regardless. Failed kernel
+support is a failing Linux test, not a skipped green check.
+See the versioned rustix [openat2 source](https://docs.rs/rustix/1.1.7/rustix/fs/fn.openat2.html).
+
+Dependency decision: reuse rustix =1.1.7 with only std/fs features already
+in the audited lock and a workspace-local axon-platform edge. The safe
+rustix wrapper avoids app unsafe code; std path canonicalization cannot
+provide kernel-enforced containment, and a new sandbox crate is not needed
+for this limited read primitive. No new registry package/version/checksum,
+downloads or license text. Rustix offers Apache-2.0 WITH LLVM-exception
+OR Apache-2.0 OR MIT; existing third-party notices are retained. The direct
+edge is Linux-only; selected Linux server graph inventory updated.
+Rustix declares Rust 1.65 MSRV, below the pinned 1.101.0. On 2026-12-27 the
+OSV exact-version batch for the three existing packages newly reachable
+in the Linux server graph (rustix 1.1.7, linux-raw-sys 0.12.1, bitflags
+2.13.2) returned no advisories. Cached archive checksums and notices were
+rechecked offline. Windows server and WASM graphs did not change.

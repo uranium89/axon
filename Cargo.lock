@@ -101,9 +101,11 @@ name = "axon-server"
 version = "0.0.0"
 dependencies = [
  "axon-core",
+ "axon-platform",
  "axon-protocol",
  "axum",
  "futures-util",
+ "rustix",
  "tokio",
  "tokio-tungstenite",
 ]
