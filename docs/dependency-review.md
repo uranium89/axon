@@ -61,3 +61,48 @@ data terms for regex-syntax. No new package/source/version, no OS/runtime
 or process edge in WASM. The explicit reviewed WASM graph allowlist now
 includes these four only. Reachability is not linked binary size; continue
 actual browser build/smoke and release payload verification.
+
+### 2026-12-27: M6 SPDX and vulnerability evidence (#126)
+
+`docs/sbom-reviewed.json` binds the canonical LF Cargo.lock SHA-256, the
+reviewed license inventory SHA-256 and exact normal/build Cargo tree
+package and relationship fingerprints per target. The snapshot creation
+time is the actual review time; repeated emission of an unchanged graph
+is deterministic. The [SPDX 2.3 exporter](../scripts/sbom.py) builds
+a document from that snapshot and rejects any stale or unreviewed graph.
+Linux and MSVC CLI are native build targets; two macOS graphs were
+resolved from metadata only (no Mac build or test). WASM web is separate.
+Reachability includes build inputs and does **not** identify the final
+linked binary, system libraries, external tools, fonts, runtime or full
+asset inventory. Archive checksums are registry source package hashes;
+declared SPDX licenses are not concluded legal rights. The package's
+BUILD.json ties the matching target SBOM to the exact candidate and member
+hashes. A lock or graph change requires explicit evidence review and
+refresh, not silent acceptance.
+
+Reproduce offline with the pinned toolchain and locked sources:
+
+```sh
+python3 -B scripts/sbom.py --check
+python3 -B scripts/sbom.py --emit --package axon-cli --target x86_64-unknown-linux-gnu --output /tmp/axon.spdx.json
+```
+
+Review graph changes first, then `--refresh` when the evidence is
+approved. The five documents passed local validation against the official
+[SPDX 2.3 JSON schema](https://github.com/spdx/spdx-spec/blob/v2.3/schemas/spdx-schema.json)
+(SHA-256 `239208b7ac287b3cf5d9a9af23f9d69863971102a5e1587a27a398b43490b89b`).
+No schema fetch or extra Python package is required in CI; independent
+structural tests and target graph verification fail closed on drift.
+
+The [OSV read-only query](../scripts/check_osv.py) sends only public
+crates.io package names and exact versions, in bounded batches, and
+requires a complete paginated response. Review dated results after lock
+changes and before any release. On 2026-12-27 at 09:46:40 UTC all
+161 registry package/version pairs in canonical lock
+`b27bb4e229bdf9e3f721ef9159e4471e4dc689451dc39d89e7e7107bb3cf3b02`
+returned no matching advisory IDs through
+[OSV querybatch](https://google.github.io/osv.dev/post-v1-querybatch/).
+This is a point-in-time database check, not proof of no vulnerabilities,
+not an audit of code or external artifacts and not a replacement for
+Dependabot or incident response. No credentials or source files sent.
+Keep release blockers #2, #13, #19 and #20 open.
