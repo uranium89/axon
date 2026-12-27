@@ -49,3 +49,90 @@ After losing a reply, reconnect to the same authority and retry only the identic
 The ten integration tests exercise the byte entry point, including truncation, malformed Unicode, escaped data, foreign leases, competing writers, partial delivery simulated by a lost ack, count and byte eviction, and a 400-step offset oracle. The limits bound payloads, not total RSS. Core edit inverse construction, rope storage, JSON decoding and hashing have temporary costs. Add adapter backpressure and resource measurements before exposure.
 
 M4.1 still needs a real trusted host and authentication lifecycle. M4.2 needs durable reconnect policy, safe paths, process isolation and SSH guidance. M4.3 needs speculative reconciliation, keyboard, clipboard and IME UX. M4.4 needs TLS, origin and CSRF enforcement, actual transport fragmentation, browser isolation and end-to-end latency tests. Do not expose this preview as a service.
+
+## Replica preview (#56)
+
+The transport-neutral `Replica` has an independently editable draft and a
+read-only confirmed snapshot (session, revision, UTF-8 text). Its states are
+disconnected, negotiating, snapshot, ready, awaiting edit, retry available, and
+explicit conflict. The trusted adapter supplies the connection binding; it
+must fence delivery across connections and enforce deadlines and bounded input
+before buffering. Nothing in the replica authenticates the peer.
+
+- `hello` proposes limits, then `next_page` requests one contiguous page at a
+  time until the full revision and SHA-256 verify. Partial, malformed, changed,
+  oversized or split-CRLF snapshots never replace the confirmed baseline.
+- `set_draft` stores bounded local text, even while waiting. `edit` verifies
+  that one replacement of the confirmed text produces the current draft,
+  retains its exact frame, and waits for one correlated ACK. The draft may
+  continue to change while an edit is in flight. An ACK advances only the
+  confirmed text and revision; it cannot replace later typing.
+- After loss, call `disconnect`, reconnect and finish a full verified snapshot.
+  An exact retry is offered only for the same binding, compatible frame limit,
+  and an unchanged base or the precise expected post-edit snapshot with the
+  matching high-water mark. A higher high-water mark, changed authority,
+  incompatible size, rejected retry, or divergent snapshot requires explicit
+  review. Retry returns the original bytes and ID; it is never automatic.
+- Conflict review is available only with a full verified snapshot. Choose
+  `KeepDraft` to retain the text for a new explicit edit, or `UseConfirmed` to
+  discard it intentionally. Neither action sends a frame. A correlated
+  malformed/rejected response requires reconnect before any further edit.
+  A late reply with unrelated routing/ID is ignored with an error.
+- This preview keeps bounded complete strings (baseline, draft, speculative
+  prediction, partial snapshot) and one serialized request. Peak allocation
+  is therefore several times the 20 MiB document cap; draft replacement is
+  not a per-keystroke performance promise. Transport cancellation, durable
+  recovery, actual browser UI and authentication remain open under #17.
+
+Verification: `cargo test --locked -p axon-protocol --test replica`, including
+real in-memory Authority interactions, reconnect with both delivered and lost
+requests, exact retry, later typing, malformed pages, replay eviction and
+session replacement. WASM compilation is not a browser transport test.
+
+## Candidate transport approval (not implemented)
+
+Reviewed 2026-12-27. Prefer a native-only adapter crate using a maintained
+HTTP/WebSocket stack, not a new wire parser or a home-grown credential system.
+The portable protocol/replica remains unchanged and must stay WASM-compatible.
+
+| Candidate pin | Purpose and scope | Declared license / minimum Rust |
+|---|---|---|
+| [axum 0.8.9](https://docs.rs/crate/axum/0.8.9) | HTTP/1 and WebSocket upgrade; disable defaults and select `http1`, `tokio`, `ws` | MIT / 1.80 |
+| [Tokio 1.55.0](https://docs.rs/crate/tokio/1.55.0) | Native listener, one bounded task/queue per authorized connection, timeouts; `rt`, `net`, `sync`, `time`, `macros` | MIT / 1.85 |
+| [rustls 0.23.49](https://github.com/rustls/rustls/tree/v/0.23.49) | Optional later native TLS, not required if an approved TLS terminator supplies it | Apache-2.0 OR ISC OR MIT / 1.71 |
+
+Versions were checked against the non-yanked stable records in the official
+crates.io sparse index ([axum](https://index.crates.io/ax/um/axum),
+[Tokio](https://index.crates.io/to/ki/tokio),
+[rustls](https://index.crates.io/ru/st/rustls)); licenses against tagged upstream
+manifests. All three declared MSRVs fit Axon's pinned compiler. These are
+candidate pins, not a resolved dependency graph or security clearance.
+
+Expected axum/Tokio transitive scope includes axum-core, hyper/hyper-util,
+http/http-body, tower/tower-service, futures-util, tokio-tungstenite/tungstenite,
+bytes, mio, socket2, target-specific libc/Windows support and WebSocket
+handshake primitives. No native TLS/crypto provider, compression, full Tokio
+feature set, OAuth/OIDC client or extra JSON stack should be pulled in without
+separate scope review. If in-process TLS is chosen, audit its actual selected
+crypto backend and build dependencies; the rustls default is not blanket
+approval. Resolve a candidate lockfile and compare exact target-specific
+transitives, checksums, licenses, MSRVs, advisories and WASM exclusions before
+any dependency approval/merge. No candidate crates were downloaded or added
+to the workspace in this PR.
+
+Security boundary: bind only to loopback (or owner-controlled local IPC), use
+a separately approved, configured authenticated SSH tunnel or TLS reverse
+proxy with established identity/session middleware, verify the principal and
+document grant before upgrade, and enforce strict same-origin policy for
+browsers. SSH encryption alone does not establish the browser origin. Untrusted
+client forwarding headers must not confer identity; a protected proxy-to-host
+boundary and explicit revocation/expiry are mandatory. Do not design a custom
+token signing or password scheme. Choose the actual identity provider and
+validate its session lifecycle before enabling a listener. The
+[WebSocketUpgrade API](https://docs.rs/axum/0.8.9/axum/extract/ws/struct.WebSocketUpgrade.html)
+provides configurable message/frame and write-buffer bounds; set explicit
+limits before accepting any payload rather than relying on its larger defaults.
+Test fragmentation, oversized messages, backpressure, invalid origin,
+unauthorized/expired/revoked sessions, disconnect/lease fencing, and TLS
+configuration on a private host. No unauthenticated listener or public
+deployment is authorized here.
