@@ -141,6 +141,7 @@ name = "axon-web"
 version = "0.0.0"
 dependencies = [
  "axon-core",
+ "axon-protocol",
 ]
 
 [[package]]
