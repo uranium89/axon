@@ -124,6 +124,7 @@ dependencies = [
 name = "axon-tui"
 version = "0.0.0"
 dependencies = [
+ "axon-agent",
  "axon-buffer",
  "axon-core",
  "axon-lsp",
