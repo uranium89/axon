@@ -103,3 +103,27 @@ accepts the explicitly entered browser text. Restricted, small-document proof;
 not a full cursor/IME/clipboard, split-tab, recovery or GPU implementation.
 The actual Chrome fixture drives focus/Enter through the browser, verifies
 the exact DOM text and revision, then independently re-reads server authority.
+
+### Browser reconnect and retained draft (#88)
+
+When the socket drops, keep the confirmed text and local draft visible,
+including an unresolved edit. The trusted local host offers a fresh one-use
+ticket, but the user must activate the labelled Reconnect button; the same
+WASM replica negotiates and verifies the new snapshot. Distinguish exact
+Retry Available (explicit Retry button, same retained bytes and ID) from
+Conflict (compare verified confirmed text and retained draft). Never
+automatically re-send a pending edit, clear a draft or create a new edit ID
+to bypass reconciliation. Keep Draft is a local-only resolution, not a
+silent rebase. Use Confirmed / discard is a deliberate two-step choice,
+with Cancel initially focused, not a repeated Enter confirmation. Editing
+remains disabled while a retained draft is unresolved/dirty. Full manual
+merge/rebase and general editor controls are separate follow-ups.
+
+**TasteKit output contract:** accessible labels, visible keyboard focus,
+deliberate reconnect and retry actions, separately displayed confirmed and
+local draft, retained dirty state and explicit conflict/refusal feedback.
+A Chrome fixture intentionally loses a real committed ACK, then requires
+fresh owner ticket, actual keyboard reconnect, verified snapshot and
+actual keyboard retry; independent native read must still report revision
+1, exact Unicode/CRLF. No synthetic click, hidden resend, or claim that
+this preview provides a production identity provider or full GPUI editor.
