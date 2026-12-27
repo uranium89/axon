@@ -29,38 +29,68 @@ const DEMO: &str =
 fn smoke_demo() -> String {
     format!("{DEMO}{}", "// scroll fixture\n".repeat(100))
 }
-const BG: u32 = 0x10151c;
-const PANEL: u32 = 0x17202b;
-const BORDER: u32 = 0x33465d;
-const TEXT: u32 = 0xe4edf5;
-const MUTED: u32 = 0x9fafbd;
-const ACCENT: u32 = 0x83c9ff;
-const FOCUSED: u32 = 0x1c3045;
-const SELECTED: u32 = 0x284b67;
-const ROW_HEIGHT: f32 = 23.;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Theme {
+    light: bool,
+    bg: u32,
+    panel: u32,
+    border: u32,
+    text: u32,
+    muted: u32,
+    accent: u32,
+    focused: u32,
+    selected: u32,
+    danger: u32,
+}
+const DARK_THEME: Theme = Theme {
+    light: false,
+    bg: 0x10151c,
+    panel: 0x17202b,
+    border: 0x33465d,
+    text: 0xe4edf5,
+    muted: 0x9fafbd,
+    accent: 0x83c9ff,
+    focused: 0x1c3045,
+    selected: 0x284b67,
+    danger: 0x713a3a,
+};
+const LIGHT_THEME: Theme = Theme {
+    light: true,
+    bg: 0xf8fafc,
+    panel: 0xe8edf4,
+    border: 0xc4d1df,
+    text: 0x182433,
+    muted: 0x43576b,
+    accent: 0x185da7,
+    focused: 0xe1ebf5,
+    selected: 0xc4ddf5,
+    danger: 0xffdada,
+};
+const DEFAULT_FONT: u8 = 14;
+const MIN_FONT: u8 = 11;
+const MAX_FONT: u8 = 24;
 const CHROME_HEIGHT: f32 = 42. + 38. + 64. + 2.;
 const MAX_ROWS: usize = 256;
-
-fn visible_rows(height: f32) -> usize {
-    if !height.is_finite() {
+fn row_height(font: u8) -> f32 {
+    f32::from(font) + 9.
+}
+fn visible_rows(height: f32, row: f32) -> usize {
+    if !height.is_finite() || !row.is_finite() || row <= 0. {
         return 0;
     }
-    ((height - CHROME_HEIGHT).max(0.) / ROW_HEIGHT)
+    ((height - CHROME_HEIGHT).max(0.) / row)
         .floor()
         .min(MAX_ROWS as f32) as usize
 }
-
-fn scroll_step(remainder: &mut f32, delta_pixels: f32) -> isize {
-    if !delta_pixels.is_finite() {
+fn scroll_step(remainder: &mut f32, delta_pixels: f32, row: f32) -> isize {
+    if !delta_pixels.is_finite() || !row.is_finite() || row <= 0. {
         return 0;
     }
-    // GPUI positive scroll moves content down (toward earlier lines).
-    let next = (*remainder - delta_pixels / ROW_HEIGHT).clamp(-256., 256.);
+    let next = (*remainder - delta_pixels / row).clamp(-256., 256.);
     let whole = next.trunc();
     *remainder = next - whole;
     whole as isize
 }
-
 const OPEN_PATH_LIMIT: usize = 4096;
 const SMOKE_OPEN_TEXT: &str = "new desktop file\r\n界🦀\r\n";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,6 +244,7 @@ struct RowHit {
     visual: VisualLine,
     layout: gpui::ShapedLine,
     projection_epoch: Option<u64>,
+    painted_theme: bool,
 }
 #[derive(Clone, Copy)]
 struct PointerDrag {
@@ -228,13 +259,23 @@ struct SyntaxSnapshot {
     revision: Revision,
     spans: Vec<axon_syntax::Span>,
 }
-fn syntax_color(role: axon_syntax::Role) -> u32 {
+fn syntax_color(role: axon_syntax::Role, theme: Theme) -> u32 {
     use axon_syntax::Role::*;
+    if theme.light {
+        return match role {
+            Keyword => 0x6b2797,
+            Type => 0x00675e,
+            Function => 0x185da7,
+            Comment => 0x465f46,
+            String => 0x2d6420,
+            Number => 0x835208,
+        };
+    }
     match role {
-        Keyword => 0xc8a5f5,
+        Keyword => 0xd2b4ff,
         Type => 0x80d5d1,
         Function => 0x8ecaff,
-        Comment => 0x9caa9c,
+        Comment => 0xb7c1b7,
         String => 0xb6da8b,
         Number => 0xefc57a,
     }
@@ -244,6 +285,7 @@ fn syntax_runs(
     line_start: usize,
     raw_len: usize,
     spans: &[axon_syntax::Span],
+    theme: Theme,
 ) -> Vec<gpui::TextRun> {
     let mut runs = Vec::new();
     let mut at = 0;
@@ -275,16 +317,16 @@ fn syntax_runs(
         if a < at || a >= b {
             continue;
         }
-        push(&mut runs, a - at, TEXT);
-        push(&mut runs, b - a, syntax_color(span.role));
+        push(&mut runs, a - at, theme.text);
+        push(&mut runs, b - a, syntax_color(span.role, theme));
         at = b;
     }
-    push(&mut runs, visual.text.len() - at, TEXT);
+    push(&mut runs, visual.text.len() - at, theme.text);
     if runs.is_empty() {
         runs.push(gpui::TextRun {
             len: 0,
             font: gpui::font("monospace"),
-            color: rgb(TEXT).into(),
+            color: rgb(theme.text).into(),
             background_color: None,
             underline: None,
             strikethrough: None,
@@ -473,6 +515,8 @@ struct Desktop {
     input_epoch: u64,
     paste_inflight: bool,
     rows: usize,
+    font_size: u8,
+    theme: Theme,
     row_hits: Rc<RefCell<BTreeMap<(ViewId, usize), RowHit>>>,
     syntax_worker: Option<axon_syntax::Worker>,
     syntax_cache: Option<SyntaxSnapshot>,
@@ -550,6 +594,8 @@ impl Desktop {
             input_epoch: 0,
             paste_inflight: false,
             rows: 22,
+            font_size: DEFAULT_FONT,
+            theme: DARK_THEME,
             row_hits: Rc::new(RefCell::new(BTreeMap::new())),
             syntax_worker: axon_syntax::Worker::start().ok(),
             syntax_cache: None,
@@ -1102,7 +1148,7 @@ impl Desktop {
     }
 
     fn resize_rows(&mut self, height: f32) {
-        let rows = visible_rows(height);
+        let rows = visible_rows(height, row_height(self.font_size));
         if rows != self.rows {
             let was_visible = self.caret_visible(self.rows);
             self.rows = rows;
@@ -1128,7 +1174,11 @@ impl Desktop {
         else {
             return;
         };
-        let step = scroll_step(self.scroll_remainders.entry(view).or_default(), delta);
+        let step = scroll_step(
+            self.scroll_remainders.entry(view).or_default(),
+            delta,
+            row_height(self.font_size),
+        );
         if step != 0 {
             let _ = self
                 .model
@@ -1339,6 +1389,37 @@ impl Desktop {
         };
     }
 
+    fn set_font(&mut self, font: u8) {
+        if self.composition.is_some()
+            || self.open_gate.phase != OpenPhase::Idle
+            || self.pending_close.is_some()
+        {
+            self.notice = "Finish active prompt/composition before changing font".into();
+            return;
+        }
+        self.font_size = font.clamp(MIN_FONT, MAX_FONT);
+        self.notice = format!("Editor font {} px · Ctrl+=/−/0", self.font_size);
+    }
+    fn toggle_theme(&mut self) {
+        if self.composition.is_some()
+            || self.open_gate.phase != OpenPhase::Idle
+            || self.pending_close.is_some()
+        {
+            self.notice = "Finish active prompt/composition before changing theme".into();
+            return;
+        }
+        self.theme = if self.theme.light {
+            DARK_THEME
+        } else {
+            LIGHT_THEME
+        };
+        self.notice = if self.theme.light {
+            "Light theme"
+        } else {
+            "Dark theme"
+        }
+        .into();
+    }
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
         let m = k.modifiers;
@@ -1361,6 +1442,18 @@ impl Desktop {
         // navigation away and back before a slow platform reply.
         self.pointer_drag = None;
         let cancelled = self.cancel_paste();
+        if m.alt
+            && !m.control
+            && !m.platform
+            && k.key == "t"
+            && self.open_gate.phase == OpenPhase::Idle
+            && self.pending_close.is_none()
+        {
+            self.toggle_theme();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if cancelled && k.key == "escape" {
             cx.stop_propagation();
             cx.notify();
@@ -1412,6 +1505,18 @@ impl Desktop {
             }
         } else if control {
             match k.key.as_str() {
+                "=" | "equal" | "+" | "plus" => {
+                    self.set_font(self.font_size.saturating_add(1));
+                    true
+                }
+                "-" | "minus" => {
+                    self.set_font(self.font_size.saturating_sub(1));
+                    true
+                }
+                "0" => {
+                    self.set_font(DEFAULT_FONT);
+                    true
+                }
                 "o" => {
                     self.begin_open();
                     true
@@ -1830,12 +1935,18 @@ impl Desktop {
                 projection_epoch.is_none() && s.document == document && s.revision == revision
             })
             .map_or(&[][..], |s| s.spans.as_slice());
-        let runs = syntax_runs(&visual, line_start, line.len(), spans);
+        let theme = self.theme;
+        let font = self.font_size;
+        let row = row_height(font);
+        let gutter_width =
+            (f32::from(font) * 0.65 * doc.buffer().len_lines().to_string().len() as f32 + 14.)
+                .max(48.);
+        let runs = syntax_runs(&visual, line_start, line.len(), spans, theme);
         let content = gpui::canvas(
             move |_, window, _| {
                 let layout = window.text_system().shape_line(
                     visual.text.clone().into(),
-                    px(14.),
+                    px(f32::from(font)),
                     &runs,
                     None,
                 );
@@ -1850,13 +1961,13 @@ impl Desktop {
                             gpui::point(bounds.left() + x1.min(x2), bounds.top()),
                             size((x1 - x2).abs(), bounds.size.height),
                         ),
-                        rgb(SELECTED),
+                        rgb(theme.selected),
                     ));
                 }
                 if layout
                     .paint(
                         bounds.origin,
-                        px(ROW_HEIGHT),
+                        px(row),
                         gpui::TextAlign::Left,
                         None,
                         window,
@@ -1878,7 +1989,7 @@ impl Desktop {
                             gpui::point(bounds.left() + x1.min(x2), bounds.bottom() - px(2.)),
                             size((x2 - x1).abs().max(px(2.)), px(2.)),
                         ),
-                        rgb(ACCENT),
+                        rgb(theme.accent),
                     ));
                 }
                 if let Some(caret) = caret_index {
@@ -1888,9 +1999,9 @@ impl Desktop {
                                 bounds.left() + layout.x_for_index(caret),
                                 bounds.top() + px(2.),
                             ),
-                            size(px(2.), px(ROW_HEIGHT - 4.)),
+                            size(px(2.), px(row - 4.)),
                         ),
-                        rgb(ACCENT),
+                        rgb(theme.accent),
                     ));
                 }
                 hits.borrow_mut().insert(
@@ -1903,24 +2014,27 @@ impl Desktop {
                         visual,
                         layout,
                         projection_epoch,
+                        painted_theme: theme.light,
                     },
                 );
             },
         )
         .flex_1()
-        .h(px(ROW_HEIGHT))
+        .h(px(row))
         .min_w(px(0.));
         div()
             .flex()
-            .h(px(ROW_HEIGHT))
+            .h(px(row))
             .flex_shrink_0()
             .items_center()
-            .bg(rgb(if active_line { FOCUSED } else { BG }))
+            .bg(rgb(if active_line { theme.focused } else { theme.bg }))
             .child(
                 div()
-                    .w(px(48.))
+                    .w(px(gutter_width))
+                    .font_family("monospace")
+                    .text_size(px(f32::from(font)))
                     .flex_shrink_0()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme.muted))
                     .child(format!("{:>4}", index + 1)),
             )
             .child(
@@ -1972,7 +2086,7 @@ fn smoke_after_resize(
 ) {
     window.on_next_frame(move |window, app| {
         let desktop = entity.read(app);
-        let actual_rows = visible_rows(f32::from(window.viewport_size().height));
+        let actual_rows = visible_rows(f32::from(window.viewport_size().height),row_height(desktop.font_size));
         if actual_rows >= old_rows || desktop.rows != actual_rows {
             assert!(frames_left > 0, "native resize did not produce a smaller viewport");
             window.refresh();
@@ -2003,8 +2117,8 @@ fn smoke_mouse_selection(window: &mut Window, app: &mut App, entity: gpui::Entit
         let hits = desktop.row_hits.borrow();
         let first = hits.get(&(view, 0)).expect("line 0 actual painted hit map");
         let second = hits.get(&(view, 1)).expect("line 1 actual painted hit map");
-        let y0 = first.bounds.top() + px(ROW_HEIGHT / 2.);
-        let y1 = second.bounds.top() + px(ROW_HEIGHT / 2.);
+        let y0 = first.bounds.top() + first.bounds.size.height / 2.;
+        let y1 = second.bounds.top() + second.bounds.size.height / 2.;
         assert!(second.bounds.size.width > second.layout.width() + px(3.));
         (
             gpui::point(first.bounds.left() + first.layout.width() + px(2.), y0),
@@ -2151,13 +2265,58 @@ fn smoke_ime(window: &mut Window, app: &mut App, entity: gpui::Entity<Desktop>) 
             let doc=entity.read(app).model.editor().document(target.document).unwrap();
             assert_eq!(doc.text(),prior);assert_eq!(doc.revision(),rev);
             println!("PASS: GPUI native input handler synthetic Vietnamese preedit geometry commit undo cancel rejects stale callback");
-            app.quit();
+            smoke_font_theme(window,app,entity);
+        });
+    });
+}
+
+fn smoke_font_theme(window: &mut Window, app: &mut App, entity: gpui::Entity<Desktop>) {
+    let desktop = entity.read(app);
+    let target = PasteTarget::capture(&desktop.model).unwrap();
+    let text = desktop
+        .model
+        .editor()
+        .document(target.document)
+        .unwrap()
+        .text();
+    let old_rows = desktop.rows;
+    assert_eq!(desktop.font_size, DEFAULT_FONT);
+    assert!(!desktop.theme.light);
+    for _ in 0..4 {
+        window.dispatch_event(smoke_key("equal", None, true), app);
+    }
+    window.dispatch_event(
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+                key: "t".into(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        }),
+        app,
+    );
+    window.on_next_frame(move |window,app|{
+        let desktop=entity.read(app);assert_eq!(desktop.font_size,DEFAULT_FONT+4);assert!(desktop.theme.light);assert!(desktop.rows<old_rows);
+        assert_eq!(PasteTarget::capture(&desktop.model),Some(target));assert_eq!(desktop.model.editor().document(target.document).unwrap().text(),text);
+        let hits=desktop.row_hits.borrow();assert!(!hits.is_empty());assert!(hits.values().all(|hit|hit.painted_theme&&hit.layout.font_size==px(f32::from(DEFAULT_FONT+4))));drop(hits);
+        window.dispatch_event(smoke_key("0",None,true),app);
+        window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent{keystroke:Keystroke{modifiers:Modifiers{alt:true,..Default::default()},key:"t".into(),key_char:None},is_held:false,prefer_character_input:false}),app);
+        window.on_next_frame(move |_,app|{
+            let desktop=entity.read(app);assert_eq!(desktop.font_size,DEFAULT_FONT);assert!(!desktop.theme.light);assert_eq!(desktop.rows,old_rows);assert_eq!(PasteTarget::capture(&desktop.model),Some(target));
+            assert!(desktop.row_hits.borrow().values().all(|hit|!hit.painted_theme&&hit.layout.font_size==px(f32::from(DEFAULT_FONT))));
+            println!("PASS: GPUI font size and theme shortcuts repaint actual shaped rows without changing document or selection");app.quit();
         });
     });
 }
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
         self.row_hits.borrow_mut().clear();
         self.refresh_input_target();
         self.resize_rows(f32::from(window.viewport_size().height));
@@ -2206,7 +2365,7 @@ impl Render for Desktop {
                             let right = tab.panes[1];
                             assert!(left.first_line >= 3);
                             assert_eq!(desktop.model.active_view(), Some(right.view));
-                            assert_eq!(desktop.rows, visible_rows(f32::from(window.viewport_size().height)));
+                            assert_eq!(desktop.rows, visible_rows(f32::from(window.viewport_size().height),row_height(desktop.font_size)));
                             window.dispatch_event(PlatformInput::Scroll(gpui::ScrollEvent {
                                 position: gpui::point(px(120.), px(150.)),
                                 delta: gpui::ScrollDelta::Lines(gpui::point(0., 3.)),
@@ -2446,7 +2605,7 @@ impl Render for Desktop {
             .gap_1()
             .items_center()
             .px_2()
-            .bg(rgb(PANEL));
+            .bg(rgb(theme.panel));
         for tab in &tabs {
             let id = tab.document;
             let label = format!(
@@ -2461,7 +2620,11 @@ impl Render for Desktop {
                     .py_2()
                     .rounded_sm()
                     .cursor_pointer()
-                    .bg(rgb(if Some(id) == active { FOCUSED } else { PANEL }))
+                    .bg(rgb(if Some(id) == active {
+                        theme.focused
+                    } else {
+                        theme.panel
+                    }))
                     .child(if self.model.saving_document() == Some(id) {
                         format!("{label} · Saving…")
                     } else {
@@ -2497,9 +2660,9 @@ impl Render for Desktop {
                     .overflow_hidden()
                     .border_1()
                     .border_color(rgb(if Some(view) == focused {
-                        ACCENT
+                        theme.accent
                     } else {
-                        BORDER
+                        theme.border
                     }))
                     .on_mouse_down(
                         gpui::MouseButton::Left,
@@ -2531,7 +2694,7 @@ impl Render for Desktop {
                     .on_scroll(cx.listener(move |this, event: &gpui::ScrollEvent, _, cx| {
                         this.scroll_pane(
                             view,
-                            f32::from(event.delta.pixel_delta(px(ROW_HEIGHT)).y),
+                            f32::from(event.delta.pixel_delta(px(row_height(this.font_size))).y),
                         );
                         cx.notify();
                     }));
@@ -2649,8 +2812,8 @@ impl Render for Desktop {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
+            .bg(rgb(theme.bg))
+            .text_color(rgb(theme.text))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .child(
@@ -2659,19 +2822,66 @@ impl Render for Desktop {
                     .items_center()
                     .h(px(42.))
                     .flex_shrink_0()
-                    .px_4()
-                    .bg(rgb(PANEL))
-                    .child("Axon  ·  Native desktop preview")
+                    .px_3()
+                    .gap_2()
+                    .bg(rgb(theme.panel))
+                    .child("Axon")
                     .child(
                         div()
                             .id("open-file")
                             .px_3()
                             .py_2()
-                            .bg(rgb(BORDER))
+                            .bg(rgb(theme.border))
                             .cursor_pointer()
                             .child("Open [Ctrl+O]")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.begin_open();
+                                this.focus.focus(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("font-down")
+                            .px_2()
+                            .py_1()
+                            .bg(rgb(theme.border))
+                            .cursor_pointer()
+                            .child("A−")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_font(this.font_size.saturating_sub(1));
+                                this.focus.focus(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("font-up")
+                            .px_2()
+                            .py_1()
+                            .bg(rgb(theme.border))
+                            .cursor_pointer()
+                            .child(format!("A+ {}", self.font_size))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_font(this.font_size.saturating_add(1));
+                                this.focus.focus(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("theme-toggle")
+                            .px_2()
+                            .py_1()
+                            .bg(rgb(theme.border))
+                            .cursor_pointer()
+                            .child(if theme.light {
+                                "Light · Alt+T"
+                            } else {
+                                "Dark · Alt+T"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_theme();
                                 this.focus.focus(window, cx);
                                 cx.notify();
                             })),
@@ -2685,9 +2895,9 @@ impl Render for Desktop {
                                     .id("close-pane")
                                     .px_3()
                                     .py_2()
-                                    .bg(rgb(BORDER))
+                                    .bg(rgb(theme.border))
                                     .cursor_pointer()
-                                    .child("Close pane [Ctrl+Shift+\\]")
+                                    .child("Close pane")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_focused_split();
                                         this.focus.focus(window, cx);
@@ -2705,15 +2915,19 @@ impl Render for Desktop {
                 .flex_col()
                 .gap_2()
                 .p_3()
-                .bg(rgb(FOCUSED))
+                .bg(rgb(theme.focused))
                 .child("Open UTF-8 file · explicit path")
-                .child(div().border_1().border_color(rgb(ACCENT)).p_2().child(
-                    if self.open_text.is_empty() {
-                        "Type a path…".into()
-                    } else {
-                        visible(&self.open_text)
-                    },
-                ));
+                .child(
+                    div()
+                        .border_1()
+                        .border_color(rgb(theme.accent))
+                        .p_2()
+                        .child(if self.open_text.is_empty() {
+                            "Type a path…".into()
+                        } else {
+                            visible(&self.open_text)
+                        }),
+                );
             let mut actions = div().flex().gap_2().items_center();
             if self.open_gate.phase == OpenPhase::Entry {
                 actions = actions
@@ -2722,7 +2936,7 @@ impl Render for Desktop {
                             .id("open-enter")
                             .px_3()
                             .py_2()
-                            .bg(rgb(BORDER))
+                            .bg(rgb(theme.border))
                             .cursor_pointer()
                             .child("Open [Enter]")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2735,7 +2949,7 @@ impl Render for Desktop {
                             .id("open-browse")
                             .px_3()
                             .py_2()
-                            .bg(rgb(BORDER))
+                            .bg(rgb(theme.border))
                             .cursor_pointer()
                             .child("Browse…")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2755,7 +2969,7 @@ impl Render for Desktop {
                     .id("open-cancel")
                     .px_3()
                     .py_2()
-                    .bg(rgb(BORDER))
+                    .bg(rgb(theme.border))
                     .cursor_pointer()
                     .child("Cancel [Esc]")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -2774,14 +2988,14 @@ impl Render for Desktop {
                     .gap_3()
                     .items_center()
                     .p_3()
-                    .bg(rgb(FOCUSED))
+                    .bg(rgb(theme.focused))
                     .child("Unsaved edits")
                     .child(
                         div()
                             .id("keep")
                             .px_3()
                             .py_2()
-                            .bg(rgb(BORDER))
+                            .bg(rgb(theme.border))
                             .cursor_pointer()
                             .child("Keep editing [Esc]")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -2795,7 +3009,7 @@ impl Render for Desktop {
                             .id("save-close")
                             .px_3()
                             .py_2()
-                            .bg(rgb(BORDER))
+                            .bg(rgb(theme.border))
                             .cursor_pointer()
                             .child("Save & close [Ctrl+S]")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2808,7 +3022,7 @@ impl Render for Desktop {
                             .id("discard")
                             .px_3()
                             .py_2()
-                            .bg(rgb(0x713a3a))
+                            .bg(rgb(theme.danger))
                             .cursor_pointer()
                             .child("Discard [Ctrl+Shift+D]")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2818,7 +3032,7 @@ impl Render for Desktop {
                     ),
             );
         }
-        root.child(div().flex().flex_col().h(px(64.)).flex_shrink_0().bg(rgb(PANEL)).px_3().py_2().text_color(rgb(MUTED))
+        root.child(div().flex().flex_col().h(px(64.)).flex_shrink_0().bg(rgb(theme.panel)).px_3().py_2().text_color(rgb(theme.muted))
             .child(format!("{status}   Ctrl+O open · Ctrl+S save · Ctrl+C/X/V clipboard · Ctrl+Z undo · Ctrl+Tab tab · Ctrl+\\ split · Ctrl+W close"))
             .child(self.notice.clone()))
     }
@@ -2882,17 +3096,47 @@ mod tests {
     }
     #[test]
     fn bounded_rows_and_fractional_scroll() {
-        assert_eq!(visible_rows(0.), 0);
-        assert_eq!(visible_rows(CHROME_HEIGHT + ROW_HEIGHT * 4. + 2.), 4);
-        assert_eq!(visible_rows(100000.), MAX_ROWS);
-        assert_eq!(visible_rows(f32::NAN), 0);
+        assert_eq!(visible_rows(0., row_height(DEFAULT_FONT)), 0);
+        assert_eq!(
+            visible_rows(
+                CHROME_HEIGHT + row_height(DEFAULT_FONT) * 4. + 2.,
+                row_height(DEFAULT_FONT)
+            ),
+            4
+        );
+        assert_eq!(visible_rows(100000., row_height(DEFAULT_FONT)), MAX_ROWS);
+        assert_eq!(visible_rows(f32::NAN, row_height(DEFAULT_FONT)), 0);
         let mut remainder = 0.;
         for _ in 0..3 {
-            assert_eq!(scroll_step(&mut remainder, -ROW_HEIGHT / 4.), 0);
+            assert_eq!(
+                scroll_step(
+                    &mut remainder,
+                    -row_height(DEFAULT_FONT) / 4.,
+                    row_height(DEFAULT_FONT)
+                ),
+                0
+            );
         }
-        assert_eq!(scroll_step(&mut remainder, -ROW_HEIGHT / 4.), 1);
-        assert_eq!(scroll_step(&mut remainder, ROW_HEIGHT * 2.), -2);
-        assert_eq!(scroll_step(&mut remainder, f32::INFINITY), 0);
+        assert_eq!(
+            scroll_step(
+                &mut remainder,
+                -row_height(DEFAULT_FONT) / 4.,
+                row_height(DEFAULT_FONT)
+            ),
+            1
+        );
+        assert_eq!(
+            scroll_step(
+                &mut remainder,
+                row_height(DEFAULT_FONT) * 2.,
+                row_height(DEFAULT_FONT)
+            ),
+            -2
+        );
+        assert_eq!(
+            scroll_step(&mut remainder, f32::INFINITY, row_height(DEFAULT_FONT)),
+            0
+        );
     }
     #[test]
     fn plain_clipboard_only_single_bounded_text() {
@@ -2966,9 +3210,58 @@ mod tests {
                 role: axon_syntax::Role::String,
             },
         ];
-        let runs = syntax_runs(&visual, 10, "a\t界".len(), &spans);
+        let runs = syntax_runs(&visual, 10, "a\t界".len(), &spans, DARK_THEME);
         assert_eq!(runs.iter().map(|r| r.len).collect::<Vec<_>>(), vec![5, 3]);
         assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), visual.text.len());
         assert_ne!(runs[0].color, runs[1].color);
+    }
+    #[test]
+    fn semantic_theme_text_and_syntax_contrast() {
+        fn luminance(color: u32) -> f64 {
+            let channel = |shift| {
+                let n = f64::from((color >> shift) & 255u32) / 255.;
+                if n <= 0.04045 {
+                    n / 12.92
+                } else {
+                    ((n + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        }
+        fn contrast(a: u32, b: u32) -> f64 {
+            let a = luminance(a);
+            let b = luminance(b);
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        }
+        for theme in [DARK_THEME, LIGHT_THEME] {
+            for bg in [
+                theme.bg,
+                theme.panel,
+                theme.border,
+                theme.focused,
+                theme.selected,
+                theme.danger,
+            ] {
+                assert!(contrast(theme.text, bg) >= 4.5);
+            }
+            for bg in [theme.bg, theme.panel] {
+                assert!(contrast(theme.muted, bg) >= 4.5);
+            }
+            for role in [
+                axon_syntax::Role::Keyword,
+                axon_syntax::Role::Type,
+                axon_syntax::Role::Function,
+                axon_syntax::Role::Comment,
+                axon_syntax::Role::String,
+                axon_syntax::Role::Number,
+            ] {
+                for bg in [theme.bg, theme.focused, theme.selected] {
+                    assert!(contrast(syntax_color(role, theme), bg) >= 4.5);
+                }
+            }
+        }
+        assert!(
+            visible_rows(460., row_height(MAX_FONT)) < visible_rows(460., row_height(DEFAULT_FONT))
+        );
     }
 }
