@@ -95,6 +95,38 @@ fn split_crlf(text: &str, at: usize) -> bool {
     at > 0 && at < text.len() && text.as_bytes()[at - 1] == b'\r' && text.as_bytes()[at] == b'\n'
 }
 
+const MAX_SELECTION_DOC: usize = 128 * 1024;
+
+/// Convert the DOM textarea's normalized LF UTF-16 boundary back to an exact
+/// raw UTF-8 byte boundary. CRLF occupies one textarea unit but two bytes;
+/// lone CR also displays as LF. A surrogate interior is never an edit point.
+fn textarea_offset(raw: &str, target: usize) -> Option<usize> {
+    let mut units = 0usize;
+    let mut chars = raw.char_indices().peekable();
+    while let Some((byte, ch)) = chars.next() {
+        if units == target {
+            return Some(byte);
+        }
+        if ch == '\r' && chars.peek().is_some_and(|(_, next)| *next == '\n') {
+            chars.next();
+            units = units.checked_add(1)?;
+        } else {
+            units = units.checked_add(ch.len_utf16())?;
+        }
+        if units > target {
+            return None;
+        }
+    }
+    (units == target).then_some(raw.len())
+}
+
+fn textarea_range(raw: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    if raw.len() > MAX_SELECTION_DOC || start > end {
+        return None;
+    }
+    Some((textarea_offset(raw, start)?, textarea_offset(raw, end)?))
+}
+
 fn replace(replica: &mut Replica, start: usize, end: usize, input: Vec<u8>) -> Option<Vec<u8>> {
     if replica.state() != ReplicaState::Ready || replica.dirty() || start > end {
         return None;
@@ -125,7 +157,8 @@ fn replace(replica: &mut Replica, start: usize, end: usize, input: Vec<u8>) -> O
 
 /// Opcode contract: hello(1), receive(2), page(3), confirmed(4), draft(5),
 /// replacement(6), disconnect(7), explicit retry(8), conflict resolve(9),
-/// discard an explicitly retained local-only draft(10). No hidden replay.
+/// discard an explicitly retained local-only draft(10), map current confirmed
+/// textarea UTF-16 range to raw byte offsets (11). No hidden replay.
 /// On any failure no output frame is returned.
 /// The host must stop on failure; no hidden reconnect/replay or reset.
 #[no_mangle]
@@ -172,6 +205,12 @@ pub extern "C" fn axon_remote_call(op: u32, a: usize, b: usize) -> bool {
                     .and_then(|text| replica.set_draft(text).ok())
                     .map(|()| Vec::new())
             }
+            11 if replica.state() == ReplicaState::Ready && !replica.dirty() && input.is_none() => {
+                replica
+                    .confirmed()
+                    .and_then(|c| textarea_range(c.text(), a, b))
+                    .map(|(start, end)| format!("{start}:{end}").into_bytes())
+            }
             _ => None,
         };
         if let Some(output) = result {
@@ -193,6 +232,25 @@ mod tests {
             Some(self.0)
         }
     }
+    #[test]
+    fn textarea_normalized_utf16_mapping_preserves_raw_boundaries() {
+        let raw = "\u{feff}A\r\n界🦀e\u{301}\rZ";
+        assert_eq!(textarea_range(raw, 0, 1), Some((0, 3)));
+        assert_eq!(textarea_range(raw, 2, 3), Some((4, 6)));
+        assert_eq!(textarea_range(raw, 3, 4), Some((6, 9)));
+        assert_eq!(textarea_range(raw, 4, 6), Some((9, 13)));
+        assert_eq!(textarea_range(raw, 8, 9), Some((16, 17)));
+        assert_eq!(textarea_range(raw, 10, 10), Some((18, 18)));
+        assert_eq!(textarea_range(raw, 5, 6), None);
+        assert_eq!(textarea_range(raw, 6, 5), None);
+        assert_eq!(textarea_range(raw, 10, 11), None);
+        assert_eq!(textarea_range("", 0, 0), Some((0, 0)));
+        assert_eq!(
+            textarea_range(&"a".repeat(MAX_SELECTION_DOC + 1), 0, 1),
+            None
+        );
+    }
+
     #[test]
     fn replace_only_valid_exact_ranges_preserve_crlf() {
         let binding = Binding {
