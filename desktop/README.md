@@ -78,3 +78,13 @@ versions/checksums change. Highlights are background, revision-bound, bounded
 to 512 KiB, rendered in the same shaped line as selection; other file types,
 large files or unavailable results remain plain. No TS/JSON/YAML grammars
 or other dependencies were added.
+
+Native input now registers a target-bound GPUI input handler. Exact UTF-16
+queries/replacements reject surrogate/CRLF-split and stale targets; surrounding
+input context is bounded. Single-line preedit is a projected rope and underlined
+shaped row, candidate geometry from actual painted bounds. It remains outside
+the document, save and history until one revision-checked commit; Esc cancels.
+Synthetic native-window handler callbacks exercise Vietnamese preedit/update,
+commit, undo and cancel with a stale callback. This is **not** proof of a real
+OS IME service, candidate-window interoperability, mixed-direction geometry,
+multiline preedit, accessibility or device support.
