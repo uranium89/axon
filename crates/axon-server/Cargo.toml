@@ -18,3 +18,9 @@ tokio = { version = "=1.55.0", default-features = false, features = ["rt", "net"
 # already required by Axum's ws feature; no TLS/client provider is enabled.
 tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["connect"] }
 futures-util = { version = "=0.3.34", default-features = false, features = ["sink"] }
+
+# Linux host-side read capability. Reuse the already locked and audited
+# rustix version; no new external package, unsafe block or WASM edge.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "=1.1.7", default-features = false, features = ["std", "fs"] }
+axon-platform = { path = "../axon-platform" }
