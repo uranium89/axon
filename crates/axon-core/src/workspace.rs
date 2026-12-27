@@ -3,8 +3,9 @@
 //! background I/O, or permission grant is hidden in the workspace model.
 use crate::persistence::save_bytes_to_fs;
 use crate::{
-    BaseVersion, Command, DocumentId, Editor, EditorError, HistoryLimits, PersistenceError,
-    Revision, SavedState, TextBuffer, ViewId, ViewSnapshot,
+    BaseVersion, ClipboardError, Command, DocumentId, Editor, EditorError, HistoryLimits,
+    LocalClipboard, PersistenceError, Revision, SavedState, TextBuffer, ViewId, ViewSnapshot,
+    MAX_LOCAL_CLIPBOARD_BYTES,
 };
 use axon_platform::{Durability, FileSystem, LoadedFile, SaveOutcome, SymlinkPolicy};
 use std::sync::Arc;
@@ -30,6 +31,7 @@ pub enum WorkspaceError {
     StaleClose,
     SaveInProgress,
     StaleSave,
+    Clipboard(ClipboardError),
     ViewportLimit,
 }
 impl From<EditorError> for WorkspaceError {
@@ -375,6 +377,41 @@ impl WorkspaceEditor {
             pane.first_line = pane.first_line.min(last);
         }
         Ok(())
+    }
+    /// Extract only a bounded, nonempty, current single selection. Copy is
+    /// read-only and never alters the clipboard on refusal.
+    pub fn copy_selection(&self, view: ViewId) -> Result<String, WorkspaceError> {
+        if self.active_view() != Some(view) {
+            return Err(WorkspaceError::InactiveView);
+        }
+        LocalClipboard::selected(&self.editor, view).map_err(WorkspaceError::Clipboard)
+    }
+    /// Return the cut bytes only after successful removal through the normal
+    /// read-only/active-view/transaction checks. The frontend retains a local
+    /// recovery copy before sending to any optional platform clipboard.
+    pub fn cut_selection(&mut self, view: ViewId) -> Result<String, WorkspaceError> {
+        let text = self.copy_selection(view)?;
+        self.dispatch(view, Command::DeleteBackward)?;
+        Ok(text)
+    }
+    /// Insert only bounded plain UTF-8 clipboard text in a single active view.
+    /// Do not normalize Unicode or EOLs; use the same edit/undo and size guards.
+    pub fn paste_text(&mut self, view: ViewId, text: String) -> Result<(), WorkspaceError> {
+        if self.active_view() != Some(view) {
+            return Err(WorkspaceError::InactiveView);
+        }
+        if text.is_empty() {
+            return Err(WorkspaceError::Clipboard(ClipboardError::EmptyClipboard));
+        }
+        if text.len() > MAX_LOCAL_CLIPBOARD_BYTES {
+            return Err(WorkspaceError::Clipboard(ClipboardError::Limit));
+        }
+        if self.editor.view(view)?.selections.as_slice().len() != 1 {
+            return Err(WorkspaceError::Clipboard(
+                ClipboardError::MultipleSelections,
+            ));
+        }
+        self.dispatch(view, Command::Insert(text))
     }
     pub fn scroll_to(&mut self, view: ViewId, first_line: usize) -> Result<(), WorkspaceError> {
         let id = self.active.ok_or(WorkspaceError::UnknownTab)?;
@@ -791,5 +828,58 @@ mod tests {
         a.finish_save(a_job.execute(&mut fs_a)).unwrap();
         assert_eq!(a.saving_document(), None);
         assert_eq!(fs_a.raw_bytes("same"), Some(b"a".as_slice()));
+    }
+    #[test]
+    fn workspace_clipboard_guards_and_unicode_undo() {
+        let mut fs = MemoryFileSystem::new();
+        let text = "界\r\n🦀";
+        fs.seed_file("a", text.as_bytes().to_vec());
+        fs.seed_file("ro", b"read".to_vec());
+        fs.set_readonly("ro", true);
+        let mut workspace = WorkspaceEditor::new();
+        let a = workspace.open_path(&fs, "a").unwrap();
+        let view = workspace.active_view().unwrap();
+        workspace
+            .dispatch(view, Command::SetSelection(Selection::new(0, text.len())))
+            .unwrap();
+        let revision = workspace.editor().document(a).unwrap().revision();
+        assert_eq!(workspace.copy_selection(view).unwrap(), text);
+        assert_eq!(workspace.editor().document(a).unwrap().revision(), revision);
+        let clip = workspace.cut_selection(view).unwrap();
+        assert_eq!(clip, text);
+        assert_eq!(workspace.editor().document(a).unwrap().text(), "");
+        workspace.paste_text(view, clip).unwrap();
+        assert_eq!(workspace.editor().document(a).unwrap().text(), text);
+        workspace.dispatch(view, Command::Undo).unwrap();
+        assert_eq!(workspace.editor().document(a).unwrap().text(), "");
+        workspace.dispatch(view, Command::Undo).unwrap();
+        assert_eq!(workspace.editor().document(a).unwrap().text(), text);
+        assert_eq!(
+            workspace.paste_text(view, "".into()),
+            Err(WorkspaceError::Clipboard(ClipboardError::EmptyClipboard))
+        );
+        assert_eq!(
+            workspace.paste_text(view, "x".repeat(MAX_LOCAL_CLIPBOARD_BYTES + 1)),
+            Err(WorkspaceError::Clipboard(ClipboardError::Limit))
+        );
+        let ro = workspace.open_path(&fs, "ro").unwrap();
+        let ro_view = workspace.active_view().unwrap();
+        workspace
+            .dispatch(ro_view, Command::SetSelection(Selection::new(0, 4)))
+            .unwrap();
+        assert_eq!(workspace.copy_selection(ro_view).unwrap(), "read");
+        assert_eq!(
+            workspace.cut_selection(ro_view),
+            Err(WorkspaceError::ReadOnly)
+        );
+        assert_eq!(
+            workspace.paste_text(ro_view, "x".into()),
+            Err(WorkspaceError::ReadOnly)
+        );
+        assert_eq!(workspace.editor().document(ro).unwrap().text(), "read");
+        assert_eq!(
+            workspace.copy_selection(view),
+            Err(WorkspaceError::InactiveView)
+        );
     }
 }
