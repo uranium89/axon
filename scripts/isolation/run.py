@@ -145,7 +145,7 @@ def wait_until(predicate, description, seconds=10):
     raise RuntimeError(description)
 
 
-def probe(directory, supervisor, factory, session):
+def probe(directory, supervisor, factory, session, tui_binary):
     docker = LocalDocker(directory)
     require(docker.run("info", "--format", "{{.OSType}}") == "linux",
             "local Linux daemon unavailable")
@@ -446,6 +446,10 @@ def probe(directory, supervisor, factory, session):
                     proc.kill()
                     proc.wait(timeout=5)
 
+            from tui_pty import exercise_agent
+            exercise_agent(tui_binary, directory, docker, image, namespaces, port,
+                           factory_ids, process_start, wait_until)
+
         finally:
             # Only the exact random fixture names and imported image. No prune,
             # no credential persistence, and no existing image/container removal.
@@ -488,16 +492,18 @@ def main():
             and os.environ.get("RUNNER_OS") == "Linux",
             "actual disposable GitHub-hosted Linux runner required; no local fallback")
     require(os.geteuid() != 0, "run as ordinary CI user, never sudo")
-    require(len(sys.argv) == 4 and sys.argv[1] == "target/debug/examples/supervised_acp_fixture"
+    require(len(sys.argv) == 5 and sys.argv[1] == "target/debug/examples/supervised_acp_fixture"
             and sys.argv[2] == "target/debug/examples/offline_factory_fixture"
-            and sys.argv[3] == "target/debug/examples/offline_session_fixture",
+            and sys.argv[3] == "target/debug/examples/offline_session_fixture"
+            and sys.argv[4] == "target/debug/axon-cli",
             "exact built supervisor fixture required")
     supervisor = Path(sys.argv[1]).resolve()
     factory = Path(sys.argv[2]).resolve()
     session = Path(sys.argv[3]).resolve()
-    require(supervisor.is_file() and factory.is_file() and session.is_file(), "built supervisor/factory/session fixture missing")
+    tui_binary = Path(sys.argv[4]).resolve()
+    require(supervisor.is_file() and factory.is_file() and session.is_file() and tui_binary.is_file(), "built supervisor/factory/session fixture missing")
     with tempfile.TemporaryDirectory(prefix="axon-isolation-") as tmp:
-        probe(Path(tmp), supervisor, factory, session)
+        probe(Path(tmp), supervisor, factory, session, tui_binary)
 
 
 if __name__ == "__main__":
