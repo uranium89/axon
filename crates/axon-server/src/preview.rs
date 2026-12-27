@@ -1,7 +1,13 @@
-//! Owner-launched synthetic RAM preview. IPv4 loopback only; no remote identity,
-//! filesystem route, TLS, proxy, or disk writes. The owner supplies trusted WASM.
+//! Owner-launched RAM preview. IPv4 loopback only; no remote identity,
+//! filesystem route, TLS or proxy. Only trusted terminal owner can export a copy.
 use crate::auth::{Grant, LocalAuth, Ticket};
+use crate::{
+    owner_file::OwnerFile,
+    workspace::{CopyError, StagedCopy, WorkspaceRoot},
+};
 use axon_core::DocumentId;
+use axon_core::Revision;
+use axon_platform::ContentHash;
 use axon_protocol::{Authority, Binding, Lease, TrustedAdapter, MAX_FRAME};
 use axum::{
     body::Bytes,
@@ -119,9 +125,50 @@ impl Drop for Writer {
 pub struct Preview {
     shared: Arc<Shared>,
     task: JoinHandle<()>,
+    export: Option<ExportTarget>,
+    review: Option<ExportReview>,
 }
+struct ExportTarget {
+    root: Arc<WorkspaceRoot>,
+    name: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportReview {
+    pub revision: Revision,
+    pub hash: ContentHash,
+    pub byte_count: usize,
+    pub name: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportError {
+    Unavailable,
+    NoReview,
+    Stale,
+    Stopped,
+    InvalidText,
+    Storage(CopyError),
+}
+
 impl Preview {
     pub async fn start(wasm: Vec<u8>) -> Result<Self, PreviewError> {
+        Self::start_inner(wasm, TEXT.into(), None).await
+    }
+    pub async fn start_file(wasm: Vec<u8>, file: OwnerFile) -> Result<Self, PreviewError> {
+        Self::start_inner(
+            wasm,
+            file.text,
+            Some(ExportTarget {
+                root: file.root,
+                name: file.output,
+            }),
+        )
+        .await
+    }
+    async fn start_inner(
+        wasm: Vec<u8>,
+        text: String,
+        export: Option<ExportTarget>,
+    ) -> Result<Self, PreviewError> {
         if wasm.len() > MAX_WASM || !wasm.starts_with(b"\0asm\x01\0\0\0") {
             return Err(PreviewError::Artifact);
         }
@@ -133,7 +180,7 @@ impl Preview {
         let (stop_tx, receiver) = watch::channel(false);
         let shared = Arc::new(Shared {
             authority: Mutex::new(
-                Authority::with_document_limit(binding, TEXT.into(), MAX_PREVIEW_DOCUMENT)
+                Authority::with_document_limit(binding, text, MAX_PREVIEW_DOCUMENT)
                     .map_err(|_| PreviewError::Authority)?,
             ),
             binding,
@@ -144,6 +191,7 @@ impl Preview {
             occupied: AtomicBool::new(false),
             stop: stop_tx,
         });
+        let is_file = export.is_some();
         let wasm = Bytes::from(wasm);
         let router = Router::new()
             .route(
@@ -154,10 +202,19 @@ impl Preview {
                     // old page's binding or pending frame.
                     (
                         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                        include_str!("../../axon-web/remote-preview.html").replace(
-                            "data-session=\"11\"",
-                            &format!("data-session=\"{}\"", binding.session),
-                        ),
+                        include_str!("../../axon-web/remote-preview.html")
+                            .replace(
+                                "data-session=\"11\"",
+                                &format!("data-session=\"{}\"", binding.session),
+                            )
+                            .replace(
+                                "Private synthetic document",
+                                if is_file {
+                                    "Owner-selected document · export copy only from terminal"
+                                } else {
+                                    "Private synthetic document"
+                                },
+                            ),
                     )
                 }),
             )
@@ -188,7 +245,12 @@ impl Preview {
             }
             stop(&owned);
         });
-        Ok(Self { shared, task })
+        Ok(Self {
+            shared,
+            task,
+            export,
+            review: None,
+        })
     }
     pub fn address(&self) -> SocketAddr {
         self.shared.address
@@ -202,9 +264,96 @@ impl Preview {
         auth.issue(Duration::from_secs(120), SESSION)
             .map_err(|_| PreviewError::Ticket)
     }
+    /// Explicit trusted terminal action; review confirmed server bytes only.
+    pub fn review_export(&mut self) -> Result<ExportReview, ExportError> {
+        self.review = None;
+        let target = self.export.as_ref().ok_or(ExportError::Unavailable)?;
+        let authority = self
+            .shared
+            .authority
+            .lock()
+            .map_err(|_| ExportError::Stopped)?;
+        if *self.shared.stop.borrow() {
+            return Err(ExportError::Stopped);
+        }
+        let (revision, text) = authority.local_snapshot();
+        if axon_platform::inspect_utf8(text.as_bytes()).is_err() {
+            return Err(ExportError::InvalidText);
+        }
+        let review = ExportReview {
+            revision,
+            hash: ContentHash::compute(text.as_bytes()),
+            byte_count: text.len(),
+            name: target.name.clone(),
+        };
+        self.review = Some(review.clone());
+        Ok(review)
+    }
+
+    pub fn cancel_export(&mut self) {
+        self.review = None;
+    }
+
+    /// One shot. Write anonymous inode outside the authority lock, then
+    /// revalidate exact revision/hash under the mutation serialization lock
+    /// immediately before the no-clobber atomic link.
+    pub async fn confirm_export(&mut self) -> Result<ExportReview, ExportError> {
+        let review = self.review.take().ok_or(ExportError::NoReview)?;
+        let target = self.export.as_ref().ok_or(ExportError::Unavailable)?;
+        let root = target.root.clone();
+        let shared = self.shared.clone();
+        tokio::task::spawn_blocking(move || {
+            let text = {
+                let authority = shared.authority.lock().map_err(|_| ExportError::Stopped)?;
+                if *shared.stop.borrow() {
+                    return Err(ExportError::Stopped);
+                }
+                let (revision, text) = authority.local_snapshot();
+                if revision != review.revision
+                    || ContentHash::compute(text.as_bytes()) != review.hash
+                {
+                    return Err(ExportError::Stale);
+                }
+                text
+            };
+            let staged = root
+                .stage_copy(text.as_bytes())
+                .map_err(ExportError::Storage)?;
+            publish_reviewed_copy(&shared, &root, staged, &review)?;
+            Ok(review)
+        })
+        .await
+        .map_err(|_| ExportError::Stopped)?
+    }
     pub async fn finished(&mut self) {
         let _ = (&mut self.task).await;
     }
+}
+// Isolate the commit boundary so tests can deterministically mutate the
+// authority after the anonymous inode is staged and before publication.
+fn publish_reviewed_copy(
+    shared: &Shared,
+    root: &WorkspaceRoot,
+    staged: StagedCopy,
+    review: &ExportReview,
+) -> Result<(), ExportError> {
+    // Same lock order as wire mutation; revocation/stop and edits cannot race
+    // the final exact snapshot comparison and publication.
+    let auth = shared.auth.lock().map_err(|_| ExportError::Stopped)?;
+    let authority = shared.authority.lock().map_err(|_| ExportError::Stopped)?;
+    if *shared.stop.borrow() {
+        return Err(ExportError::Stopped);
+    }
+    let (revision, text) = authority.local_snapshot();
+    if revision != review.revision || ContentHash::compute(text.as_bytes()) != review.hash {
+        return Err(ExportError::Stale);
+    }
+    root.publish_copy(staged, &review.name)
+        .map_err(ExportError::Storage)?;
+    drop(authority);
+    drop(auth);
+    // Already published, no repeat even if directory sync fails.
+    root.sync_copy_directory().map_err(ExportError::Storage)
 }
 fn stop(shared: &Shared) {
     if let Ok(mut gate) = shared.auth.lock() {
@@ -619,6 +768,168 @@ mod tests {
         ));
     }
 
+    struct FixtureDir(std::path::PathBuf);
+    impl FixtureDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "axon-owner-copy-{}",
+                fresh_binding().unwrap().session
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn owner(&self, source: &str, output: &str) -> OwnerFile {
+            OwnerFile::open(std::fs::File::open(&self.0).unwrap(), source, output).unwrap()
+        }
+    }
+    impl Drop for FixtureDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    #[tokio::test]
+    async fn owner_selected_file_copy_is_revision_bound_and_never_overwrites() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = FixtureDir::new();
+        let original = "\u{feff}fixture\r\n界🦀";
+        std::fs::write(dir.0.join("source.txt"), original.as_bytes()).unwrap();
+        assert!(OwnerFile::open(
+            std::fs::File::open(&dir.0).unwrap(),
+            "source.txt",
+            "source.txt"
+        )
+        .is_err());
+        assert!(OwnerFile::open(
+            std::fs::File::open(&dir.0).unwrap(),
+            "source.txt",
+            "../outside"
+        )
+        .is_err());
+        let mut preview = Preview::start_file(WASM.to_vec(), dir.owner("source.txt", "copy.txt"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            preview.confirm_export().await,
+            Err(ExportError::NoReview)
+        ));
+        let initial = preview.review_export().unwrap();
+        assert_eq!(initial.hash, ContentHash::compute(original.as_bytes()));
+        let ticket = preview.ticket().unwrap();
+        let mut client = peer(&preview).await;
+        client
+            .send(PeerMessage::Binary(ticket.as_bytes().to_vec().into()))
+            .await
+            .unwrap();
+        let mut replica = snapshot(&mut client, preview.shared.binding).await;
+        assert_eq!(replica.confirmed().unwrap().text(), original);
+        let expected = "\u{feff}fixture\r\n中🦀";
+        replica.set_draft(expected.into()).unwrap();
+        let frame = replica.edit(12..15, "中").unwrap();
+        replica
+            .receive(&exchange(&mut client, frame).await)
+            .unwrap();
+        assert!(matches!(
+            preview.confirm_export().await,
+            Err(ExportError::Stale)
+        ));
+        assert!(!dir.0.join("copy.txt").exists());
+        let review = preview.review_export().unwrap();
+        assert_eq!(review.revision.get(), 1);
+        assert_eq!(review.hash, ContentHash::compute(expected.as_bytes()));
+        symlink("absent", dir.0.join("copy.txt")).unwrap();
+        assert!(matches!(
+            preview.confirm_export().await,
+            Err(ExportError::Storage(CopyError::Exists))
+        ));
+        assert!(std::fs::symlink_metadata(dir.0.join("copy.txt"))
+            .unwrap()
+            .is_symlink());
+        std::fs::remove_file(dir.0.join("copy.txt")).unwrap();
+        preview.review_export().unwrap();
+        assert_eq!(preview.confirm_export().await.unwrap(), review);
+        assert_eq!(
+            std::fs::read(dir.0.join("copy.txt")).unwrap(),
+            expected.as_bytes()
+        );
+        assert_eq!(
+            std::fs::metadata(dir.0.join("copy.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::read(dir.0.join("source.txt")).unwrap(),
+            original.as_bytes()
+        );
+        preview.review_export().unwrap();
+        assert!(matches!(
+            preview.confirm_export().await,
+            Err(ExportError::Storage(CopyError::Exists))
+        ));
+        assert_eq!(
+            std::fs::read(dir.0.join("copy.txt")).unwrap(),
+            expected.as_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn staged_copy_is_discarded_if_authority_changes_before_link() {
+        let dir = FixtureDir::new();
+        std::fs::write(dir.0.join("source.txt"), TEXT.as_bytes()).unwrap();
+        let mut preview = Preview::start_file(WASM.to_vec(), dir.owner("source.txt", "copy.txt"))
+            .await
+            .unwrap();
+        let review = preview.review_export().unwrap();
+        let root = preview.export.as_ref().unwrap().root.clone();
+        let staged = root.stage_copy(TEXT.as_bytes()).unwrap();
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+        let ticket = preview.ticket().unwrap();
+        let mut client = peer(&preview).await;
+        client
+            .send(PeerMessage::Binary(ticket.as_bytes().to_vec().into()))
+            .await
+            .unwrap();
+        let mut replica = snapshot(&mut client, preview.shared.binding).await;
+        replica.set_draft("fixture\r\n中🦀".into()).unwrap();
+        let edit = replica.edit(9..12, "中").unwrap();
+        replica.receive(&exchange(&mut client, edit).await).unwrap();
+        assert!(matches!(
+            publish_reviewed_copy(&preview.shared, &root, staged, &review),
+            Err(ExportError::Stale)
+        ));
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read(dir.0.join("source.txt")).unwrap(),
+            TEXT.as_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn anonymous_copy_is_pinned_to_original_directory_not_replacement() {
+        let dir = FixtureDir::new();
+        let old = dir.0.join("original");
+        let moved = dir.0.join("moved");
+        std::fs::create_dir(&old).unwrap();
+        let root =
+            WorkspaceRoot::from_trusted_directory(std::fs::File::open(&old).unwrap()).unwrap();
+        let staged = root.stage_copy(b"synthetic").unwrap();
+        std::fs::rename(&old, &moved).unwrap();
+        std::fs::create_dir(&old).unwrap();
+        let replacement =
+            WorkspaceRoot::from_trusted_directory(std::fs::File::open(&old).unwrap()).unwrap();
+        let foreign = root.stage_copy(b"wrong target").unwrap();
+        assert_eq!(
+            replacement.publish_copy(foreign, "copy.txt"),
+            Err(CopyError::Publish)
+        );
+        root.publish_copy(staged, "copy.txt").unwrap();
+        root.sync_copy_directory().unwrap();
+        assert_eq!(std::fs::read(moved.join("copy.txt")).unwrap(), b"synthetic");
+        assert!(!old.join("copy.txt").exists());
+    }
+
     #[tokio::test]
     #[ignore = "requires explicitly built WASM and installed sandboxed Chrome"]
     async fn actual_browser_owner_preview() {
@@ -631,7 +942,11 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let wasm = std::fs::read(root.join("target/wasm32-unknown-unknown/release/axon_web.wasm"))
             .unwrap();
-        let preview = Preview::start(wasm).await.unwrap();
+        let dir = FixtureDir::new();
+        std::fs::write(dir.0.join("source.txt"), TEXT.as_bytes()).unwrap();
+        let mut preview = Preview::start_file(wasm, dir.owner("source.txt", "copy.txt"))
+            .await
+            .unwrap();
         let ticket = preview.ticket().unwrap();
         let address = preview.address();
         let result = tokio::task::spawn_blocking(move || {
@@ -686,5 +1001,17 @@ mod tests {
         assert_eq!(replica.confirmed().unwrap().revision(), 1);
         assert_eq!(replica.confirmed().unwrap().text(), "fixture\r\n中🦀");
         println!("PASS: independent native re-read verified owner preview revision 1");
+        let review = preview.review_export().unwrap();
+        assert_eq!(review.revision.get(), 1);
+        preview.confirm_export().await.unwrap();
+        assert_eq!(
+            std::fs::read(dir.0.join("copy.txt")).unwrap(),
+            "fixture\r\n中🦀".as_bytes()
+        );
+        assert_eq!(
+            std::fs::read(dir.0.join("source.txt")).unwrap(),
+            TEXT.as_bytes()
+        );
+        println!("PASS: actual browser edit exported exact confirmed copy, original unchanged");
     }
 }
