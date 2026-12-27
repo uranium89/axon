@@ -338,7 +338,7 @@ impl Document {
             .ok_or(EditError::RevisionExhausted)?;
 
         let sorted = validate_and_sort_edits(&self.buffer, &tx.edits)?;
-        let (step, changes) = self.apply_sorted_edits(&sorted)?;
+        let (step, changes) = Self::apply_sorted_edits(&mut self.buffer, &sorted)?;
 
         self.revision = Revision(next_rev);
         if !matches!(tx.origin, Origin::Undo | Origin::Redo) && step.byte_cost > 0 {
@@ -366,30 +366,19 @@ impl Document {
             .0
             .checked_add(1)
             .ok_or(EditError::RevisionExhausted)?;
-        let entry = self.undo_stack.pop().ok_or(EditError::NothingToUndo)?;
-        self.history_bytes = self.history_bytes.saturating_sub(entry.byte_cost);
+        let entry = self.undo_stack.last().ok_or(EditError::NothingToUndo)?;
         let before = self.revision;
-
-        let mut all_changes = Vec::new();
-        let mut step_changes = Vec::with_capacity(entry.steps.len());
-        for (idx, step) in entry.steps.iter().rev().enumerate() {
-            let sorted = match validate_and_sort_edits(&self.buffer, &step.inverse_edits) {
-                Ok(s) => s,
-                Err(err) => {
-                    if idx == 0 {
-                        self.history_bytes = self.history_bytes.saturating_add(entry.byte_cost);
-                        self.undo_stack.push(entry);
-                    }
-                    return Err(err);
-                }
-            };
-            let (_, changes) = self.apply_sorted_edits(&sorted)?;
-            all_changes.extend(changes.iter().cloned());
-            step_changes.push(changes);
-        }
-
+        let (all_changes, step_changes) = Self::apply_history_steps(
+            &mut self.buffer,
+            entry
+                .steps
+                .iter()
+                .rev()
+                .map(|step| step.inverse_edits.as_slice()),
+        )?;
+        // The entry has remained borrowed and unchanged during staging.
+        let entry = self.undo_stack.pop().ok_or(EditError::NothingToUndo)?;
         self.revision = Revision(next_rev);
-        self.history_bytes = self.history_bytes.saturating_add(entry.byte_cost);
         self.redo_stack.push(entry);
 
         Ok((
@@ -415,30 +404,14 @@ impl Document {
             .0
             .checked_add(1)
             .ok_or(EditError::RevisionExhausted)?;
-        let entry = self.redo_stack.pop().ok_or(EditError::NothingToRedo)?;
-        self.history_bytes = self.history_bytes.saturating_sub(entry.byte_cost);
+        let entry = self.redo_stack.last().ok_or(EditError::NothingToRedo)?;
         let before = self.revision;
-
-        let mut all_changes = Vec::new();
-        let mut step_changes = Vec::with_capacity(entry.steps.len());
-        for (idx, step) in entry.steps.iter().enumerate() {
-            let sorted = match validate_and_sort_edits(&self.buffer, &step.forward_edits) {
-                Ok(s) => s,
-                Err(err) => {
-                    if idx == 0 {
-                        self.history_bytes = self.history_bytes.saturating_add(entry.byte_cost);
-                        self.redo_stack.push(entry);
-                    }
-                    return Err(err);
-                }
-            };
-            let (_, changes) = self.apply_sorted_edits(&sorted)?;
-            all_changes.extend(changes.iter().cloned());
-            step_changes.push(changes);
-        }
-
+        let (all_changes, step_changes) = Self::apply_history_steps(
+            &mut self.buffer,
+            entry.steps.iter().map(|step| step.forward_edits.as_slice()),
+        )?;
+        let entry = self.redo_stack.pop().ok_or(EditError::NothingToRedo)?;
         self.revision = Revision(next_rev);
-        self.history_bytes = self.history_bytes.saturating_add(entry.byte_cost);
         self.undo_stack.push(entry);
 
         Ok((
@@ -458,25 +431,61 @@ impl Document {
         self.revision = rev;
     }
 
+    fn apply_history_steps<'a>(
+        buffer: &mut TextBuffer,
+        mut steps: impl ExactSizeIterator<Item = &'a [Edit]>,
+    ) -> Result<(Vec<Change>, Vec<Vec<Change>>), EditError> {
+        // Normal single-step undo/redo stays on the original fast path:
+        // the underlying batch is already atomic. Multi-step groups must
+        // stage the entire sequence before publishing any change.
+        if steps.len() == 1 {
+            let edits = steps.next().ok_or(EditError::UndoUnavailable)?;
+            let sorted = validate_and_sort_edits(buffer, edits)?;
+            let (_, changes) = Self::apply_sorted_edits(buffer, &sorted)?;
+            return Ok((changes.clone(), vec![changes]));
+        }
+        let mut staged = buffer.clone();
+        let mut all_changes = Vec::new();
+        let mut step_changes = Vec::with_capacity(steps.len());
+        for edits in steps {
+            let sorted = validate_and_sort_edits(&staged, edits)?;
+            let (_, changes) = Self::apply_sorted_edits(&mut staged, &sorted)?;
+            all_changes.extend(changes.iter().cloned());
+            step_changes.push(changes);
+        }
+        *buffer = staged;
+        Ok((all_changes, step_changes))
+    }
+
     fn apply_sorted_edits(
-        &mut self,
+        buffer: &mut TextBuffer,
         sorted: &[Edit],
     ) -> Result<(EditStep, Vec<Change>), EditError> {
         // Capture deleted text before mutating so inverse edits are exact.
         let mut originals = Vec::with_capacity(sorted.len());
         for edit in sorted {
-            let slice = self
-                .buffer
+            let slice = buffer
                 .slice(&edit.range())
                 .map_err(EditError::InvalidRange)?;
             originals.push(slice.to_string());
         }
 
-        // Apply from highest offset downward so earlier coordinates stay valid.
-        for edit in sorted.iter().rev() {
-            self.buffer
+        // All coordinates refer to the original buffer. The batch owns
+        // intermediate CRLF handling and never publishes partial mutations.
+        match sorted {
+            [] => {}
+            [edit] => buffer
                 .replace(&edit.range(), &edit.replacement)
-                .map_err(EditError::InvalidRange)?;
+                .map_err(EditError::InvalidRange)?,
+            _ => {
+                let replacements: Vec<_> = sorted
+                    .iter()
+                    .map(|edit| (edit.range(), edit.replacement.as_str()))
+                    .collect();
+                buffer
+                    .replace_batch(&replacements)
+                    .map_err(EditError::InvalidRange)?;
+            }
         }
 
         // Build forward changes and post-edit inverse edits in ascending order.
@@ -507,7 +516,7 @@ impl Document {
             });
         }
 
-        let inverse_edits = normalize_inverse_edits_for_crlf(&self.buffer, inverse_edits);
+        let inverse_edits = normalize_inverse_edits_for_crlf(buffer, inverse_edits);
         let stored_inverse_bytes: usize = inverse_edits
             .iter()
             .fold(0usize, |acc, e| acc.saturating_add(e.replacement.len()));
@@ -619,4 +628,53 @@ fn normalize_inverse_edits_for_crlf(buffer: &TextBuffer, inverse_edits: Vec<Edit
     }
 
     coalesced
+}
+
+#[cfg(test)]
+mod atomic_history_tests {
+    use super::*;
+
+    fn grouped() -> Document {
+        let mut doc = Document::new("abc".into());
+        for (offset, text) in [(3, "d"), (4, "e")] {
+            doc.apply(Transaction {
+                document: doc.id(),
+                expected_revision: doc.revision(),
+                edits: vec![Edit::new(offset..offset, text)],
+                origin: Origin::User,
+                undo_group: UndoGroupId(1),
+            })
+            .unwrap();
+        }
+        doc
+    }
+
+    #[test]
+    fn invalid_later_inverse_step_cannot_partially_undo_group() {
+        let mut doc = grouped();
+        // Deliberate corruption of a private history invariant, to verify
+        // failure after a preceding valid step cannot publish any changes.
+        doc.undo_stack[0].steps[0].inverse_edits[0].end_byte = usize::MAX;
+        let revision = doc.revision();
+        let stats = doc.history_stats();
+        assert!(doc.undo().is_err());
+        assert_eq!(doc.text(), "abcde");
+        assert_eq!(doc.revision(), revision);
+        assert_eq!(doc.history_stats(), stats);
+        assert_eq!(doc.undo_stack.len(), 1);
+    }
+
+    #[test]
+    fn invalid_later_forward_step_cannot_partially_redo_group() {
+        let mut doc = grouped();
+        doc.undo().unwrap();
+        doc.redo_stack[0].steps[1].forward_edits[0].end_byte = usize::MAX;
+        let revision = doc.revision();
+        let stats = doc.history_stats();
+        assert!(doc.redo().is_err());
+        assert_eq!(doc.text(), "abc");
+        assert_eq!(doc.revision(), revision);
+        assert_eq!(doc.history_stats(), stats);
+        assert_eq!(doc.redo_stack.len(), 1);
+    }
 }
