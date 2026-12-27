@@ -47,6 +47,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - name: Check locked license inventory and archive reader
+        run: python3 -B -m unittest discover -s scripts -p test_audit_licenses.py -v
       - name: Run selector unit tests
         run: python3 .github/scripts/test_select_ci.py -v
       - name: Test PTY benchmark frame detection and statistics
