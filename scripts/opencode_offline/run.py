@@ -215,6 +215,7 @@ def create_args(name, image, workspace, command, interactive):
         f"--pids-limit={PIDS}", "--memory=1g", "--memory-swap=1g", "--cpus=1.0",
         "--ulimit", "nofile=256:256", "--ulimit", "core=0:0",
         "--log-driver=local", "--log-opt", "max-size=1m", "--log-opt", "max-file=1",
+        "--log-opt", "compress=false",
         "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777",
         "--mount", f"type=bind,source={workspace},target=/workspace,readonly",
         "--workdir=/workspace",
@@ -244,7 +245,7 @@ def validate_container(info, workspace, command, interactive):
             and host["MemorySwap"] == MEMORY and host["NanoCpus"] == 1_000_000_000,
             "resource limits")
     require(host["LogConfig"]["Type"] == "local"
-            and host["LogConfig"]["Config"] == {"max-size": "1m", "max-file": "1"},
+            and host["LogConfig"]["Config"] == {"max-size": "1m", "max-file": "1", "compress": "false"},
             "bounded container logs")
     require(host["Tmpfs"] == {"/tmp": "rw,nosuid,nodev,noexec,size=64m,mode=1777"}
             and not host.get("PortBindings") and not host.get("PublishAllPorts"),
@@ -264,6 +265,24 @@ def validate_container(info, workspace, command, interactive):
             and Path(mounts[0]["Source"]) == workspace
             and mounts[0]["Destination"] == "/workspace" and not mounts[0]["RW"],
             "unexpected host mount")
+
+
+def version_failure(log):
+    """Classify a bounded no-credentials version probe without printing logs."""
+    missing = re.search(r"error while loading shared libraries: ([A-Za-z0-9_.+-]+):", log)
+    if missing and LIBRARY.fullmatch(missing.group(1)):
+        return "missing runtime library " + missing.group(1)
+    lowered = log.lower()
+    for pattern, label in (
+        ("permission denied", "permission denied"),
+        ("read-only file system", "write against readonly root"),
+        ("no such file or directory", "missing runtime file"),
+        ("out of memory", "memory limit"),
+        ("illegal instruction", "incompatible CPU instruction"),
+    ):
+        if pattern in lowered:
+            return label
+    return "unclassified runtime failure (raw output withheld)"
 
 
 def run(probe, directory, ci_token):
@@ -295,7 +314,10 @@ def run(probe, directory, ci_token):
 
         version_id = create("--version")
         docker.run("container", "start", version_id)
-        require(docker.run("container", "wait", version_id) == "0", "version probe failed")
+        exit_code = docker.run("container", "wait", version_id)
+        if exit_code != "0":
+            logs = docker.run("container", "logs", version_id, include_stderr=True)
+            raise RuntimeError(f"version probe exited {exit_code}: {version_failure(logs)}")
         version = docker.run("container", "logs", version_id).strip()
         require(version in (TAG, TAG.removeprefix("v")), "unexpected OpenCode version")
         print("PASS: actual container binary reports OpenCode " + TAG, flush=True)
