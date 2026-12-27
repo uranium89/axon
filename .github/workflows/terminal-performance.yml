@@ -1,0 +1,53 @@
+name: Repeated terminal performance
+on:
+  workflow_dispatch:
+    inputs:
+      samples:
+        description: Fresh-process samples per fixture size (1–100)
+        required: false
+        type: string
+        default: "30"
+  pull_request:
+    branches: [main]
+    paths:
+      - "scripts/terminal_performance.py"
+      - "scripts/test_terminal_performance.py"
+      - ".github/workflows/terminal-performance.yml"
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  terminal-performance-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate fixture and percentile calculations
+        run: python3 -B -m unittest discover -s scripts -p test_terminal_performance.py -v
+      - name: Build locked release CLI
+        run: cargo build --release --locked -p axon-cli
+      - name: Fresh-process repeated terminal measurements
+        shell: bash
+        env:
+          SAMPLES: ${{ inputs.samples || '30' }}
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          OUT="$RUNNER_TEMP/axon-terminal-performance.json"
+          python3 -B scripts/terminal_performance.py --binary target/release/axon-cli --samples "$SAMPLES" | tee "$OUT"
+          python3 -B - "$OUT" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json,sys
+          data=json.load(open(sys.argv[1]))
+          print("## Fresh-process terminal performance (cache uncontrolled)")
+          print("\n| MiB | n | first frame p95 ms | edit p95 ms | undo p95 ms | idle RSS p95 KiB | peak RSS p95 KiB |")
+          print("|---:|---:|---:|---:|---:|---:|---:|")
+          for batch in data["batches"]:
+              s=batch["summary"]
+              print(f"| {batch['size_mib']} | {len(batch['samples'])} | {s['first_frame_ms']['p95']:.2f} | {s['edit_ms']['p95']:.2f} | {s['undo_ms']['p95']:.2f} | {s['rss_idle_100ms_KiB']['p95']} | {s['peak_through_undo_KiB']['p95']} |")
+          print("\nUncontrolled cache; not a cold SSD, fixed hardware, or GPU benchmark. Raw samples in job log.")
+          PY
