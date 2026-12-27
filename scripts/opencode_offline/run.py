@@ -298,6 +298,8 @@ def version_failure(log):
         ("no such file or directory", "missing runtime file"),
         ("out of memory", "memory limit"),
         ("illegal instruction", "incompatible CPU instruction"),
+        ("broken pipe", "broken pipe during output"),
+        ("epipe", "broken pipe during output"),
     ):
         if pattern in lowered:
             return label
@@ -357,7 +359,12 @@ def run(probe, directory, ci_token):
                 docker.run("container", "wait", cid)
             state = docker.inspect(cid)["State"]
             require(not state["Running"] and state["Pid"] == 0, "agent container still running")
-        print("PASS: ACP fixture container stopped; no provider call", flush=True)
+            print(f"ACP fixture stopped: container exit code {state['ExitCode']}", flush=True)
+            if state["ExitCode"] != 0:
+                logs = docker.run("container", "logs", cid, include_stderr=True)
+                print("ACP exit classification: " + version_failure(logs), flush=True)
+        require(state["ExitCode"] == 0, "agent container exited nonzero after handshake")
+        print("PASS: ACP fixture container stopped cleanly; no provider call", flush=True)
         require(not list(workspace.iterdir()), "synthetic workspace unexpectedly changed")
     finally:
         failures = []
