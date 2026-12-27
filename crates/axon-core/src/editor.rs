@@ -265,6 +265,61 @@ impl Editor {
         Ok(changes)
     }
 
+    /// One explicit user replacement with a revision-checked original range.
+    /// Unlike setting a temporary selection and inserting, undo retains the
+    /// user's actual prior selection and failure cannot change it.
+    pub fn replace_user_range(
+        &mut self,
+        view_id: ViewId,
+        expected_revision: Revision,
+        range: std::ops::Range<usize>,
+        text: String,
+    ) -> Result<ChangeSet, EditorError> {
+        let view = self.view(view_id)?.clone();
+        let doc_id = view.document;
+        let doc = self
+            .documents
+            .get_mut(&doc_id)
+            .ok_or(EditorError::UnknownDocument)?;
+        if doc.revision() != expected_revision {
+            return Err(EditError::Stale.into());
+        }
+        doc.buffer()
+            .validate_range(&range)
+            .map_err(EditError::InvalidRange)?;
+        let end = range
+            .start
+            .checked_add(text.len())
+            .ok_or(EditError::InvalidRange(crate::RangeError::OutOfBounds))?;
+        let prev_stats = doc.history_stats();
+        let group = doc.next_undo_group();
+        let cs = doc.apply(Transaction {
+            document: doc_id,
+            expected_revision,
+            edits: vec![Edit::new(range, text)],
+            origin: Origin::User,
+            undo_group: group,
+        })?;
+        let stats = doc.history_stats();
+        let caret = Selection::caret(end).clamp_to_buffer(doc.buffer());
+        self.map_views_for_steps(doc_id, std::slice::from_ref(&cs.changes), None);
+        let current = self.views.get_mut(&view_id).expect("attached view");
+        current.selections = SelectionSet::normalized(vec![caret], 0);
+        current.preferred_col = None;
+        let after = current.selections.clone();
+        self.sync_selection_history_after_apply(
+            doc_id,
+            prev_stats,
+            stats,
+            Some(SelectionSnapshot {
+                view: view_id,
+                before: view.selections,
+                after,
+            }),
+        );
+        Ok(cs)
+    }
+
     /// Dispatch a high-level command targeting `view`.
     pub fn dispatch(
         &mut self,
