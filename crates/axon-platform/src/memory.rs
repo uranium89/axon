@@ -173,6 +173,25 @@ impl FileSystem for MemoryFileSystem {
         })
     }
 
+    fn load_in_workspace(
+        &self,
+        root: &std::path::Path,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<LoadedFile, LoadError> {
+        use std::path::{Component, Path};
+        let rel = Path::new(path)
+            .strip_prefix(root)
+            .map_err(|_| LoadError::InvalidPath("outside workspace".into()))?;
+        if rel.as_os_str().is_empty()
+            || !rel.components().all(|c| matches!(c, Component::Normal(_)))
+            || matches!(self.entries.get(path), Some(Entry::Symlink { .. }))
+        {
+            return Err(LoadError::InvalidPath("unsafe workspace path".into()));
+        }
+        self.load(path, Some(max_bytes))
+    }
+
     fn save(&mut self, request: &SaveRequest) -> Result<SaveOutcome, SaveError> {
         validate_path(&request.path).map_err(SaveError::InvalidPath)?;
         if self.dirs.contains(&request.path) {
