@@ -39,7 +39,8 @@ pub use search::{
 };
 pub use selection::{byte_to_utf16_position, move_offset, Movement, Selection, SelectionSet};
 pub use workspace::{
-    CloseTab, PaneState, TabInfo, WorkspaceEditor, WorkspaceError, MAX_WORKSPACE_TABS,
+    CloseTab, PaneState, TabInfo, WorkspaceEditor, WorkspaceError, MAX_WORKSPACE_FILE_BYTES,
+    MAX_WORKSPACE_TABS,
 };
 
 #[cfg(test)]
