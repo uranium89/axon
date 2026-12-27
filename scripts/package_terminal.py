@@ -45,7 +45,7 @@ def verify_manifest(files):
     expected = {name: digest(data) for name, data in files.items() if name != "BUILD.json"}
     require(meta.get("sha256") == expected, "BUILD.json member hash mismatch")
     require(meta.get("profile") == "release", "wrong build profile")
-    for key, length in [("commit", 40), ("lock_sha256", 64)]:
+    for key, length in [("commit", 40), ("lock_sha256", 64), ("checkout_lock_sha256", 64)]:
         value = meta.get(key)
         require(isinstance(value, str) and len(value) == length
                 and all(ch in "0123456789abcdef" for ch in value), f"invalid {key}")
@@ -102,6 +102,13 @@ def main():
     pin = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
     require(f"release: {pin}" in rust.splitlines(), "wrong Rust toolchain")
     host = next(line.split()[1] for line in rust.splitlines() if line.startswith("host: "))
+    # The canonical Git blob is platform independent. Windows checkout may
+    # translate LF to CRLF, so separately identify the actual on-disk input
+    # and ensure it is semantically the same locked package graph.
+    lock_git = subprocess.check_output(["git", "cat-file", "blob", "HEAD:Cargo.lock"], cwd=ROOT)
+    lock_checkout = (ROOT / "Cargo.lock").read_bytes()
+    require(tomllib.loads(lock_git.decode("utf-8")) == tomllib.loads(lock_checkout.decode("utf-8")),
+            "checkout Cargo.lock differs semantically from commit")
     target = ROOT / "target"
     subprocess.run(["cargo", "build", "--release", "--locked", "-p", "axon-cli",
                     "--target", host, "--target-dir", target], cwd=ROOT, check=True)
@@ -112,7 +119,8 @@ def main():
              "lsp-client.md": (ROOT / "docs/lsp-client.md").read_bytes(),
              "recovery-journal.md": (ROOT / "docs/recovery-journal.md").read_bytes()}
     metadata = dict(commit=source, target=host, rustc=rust, profile="release",
-                    lock_sha256=digest((ROOT / "Cargo.lock").read_bytes()),
+                    lock_sha256=digest(lock_git),
+                    checkout_lock_sha256=digest(lock_checkout),
                     sha256={name: digest(data) for name, data in files.items()})
     files["BUILD.json"] = (json.dumps(metadata, sort_keys=True, indent=2) + "\n").encode()
     OUT.mkdir(parents=True, exist_ok=True)
@@ -125,11 +133,13 @@ def main():
     with zipfile.ZipFile(path) as bundle:
         verified_metadata = verify_manifest({name: bundle.read(name) for name in bundle.namelist()})
     require(verified_metadata["commit"] == source and verified_metadata["target"] == host
-            and verified_metadata["lock_sha256"] == metadata["lock_sha256"],
+            and verified_metadata["lock_sha256"] == metadata["lock_sha256"]
+            and verified_metadata["checkout_lock_sha256"] == metadata["checkout_lock_sha256"],
             "embedded source/target/lock provenance mismatch")
     smoke(binary_verified)
     print(f"PASS archive BUILD.json, exact commit/target/lock and {len(files)-1} member hashes including notices")
     print(f"lock_sha256={metadata['lock_sha256']}")
+    print(f"checkout_lock_sha256={metadata['checkout_lock_sha256']}")
     print(checksum, end="")
     if os.getenv("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
