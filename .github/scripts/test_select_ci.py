@@ -244,6 +244,25 @@ class SelectCiTests(unittest.TestCase):
         self.assertFalse(sel.run_wasm)
         self.assertFalse(sel.include_macos)
 
+    def test_separate_desktop_workspace_is_selected_without_root_build(self):
+        desktop = run_select("M\tdesktop/src/main.rs\nM\tdesktop/Cargo.lock\n")
+        self.assertEqual(desktop.mode, "desktop-only")
+        self.assertTrue(desktop.run_desktop)
+        self.assertFalse(desktop.run_native)
+        self.assertFalse(desktop.run_wasm)
+        cli = run_select("M\tcrates/axon-cli/src/main.rs\n")
+        self.assertFalse(cli.run_desktop)
+        core = run_select("M\tcrates/axon-core/src/lib.rs\n")
+        self.assertTrue(core.run_desktop)
+        self.assertTrue(core.run_native)
+
+    def test_desktop_summary_is_fail_closed(self):
+        base = dict(changes_result="success", run_native=False, native_result="skipped",
+                    run_wasm=False, wasm_result="skipped", run_desktop=True)
+        self.assertTrue(select_ci.evaluate_summary(**base, desktop_result="success")[0])
+        for status in ("skipped", "failure", "cancelled", ""):
+            self.assertFalse(select_ci.evaluate_summary(**base, desktop_result=status)[0])
+
     def test_rename_marks_both_crates_and_new_unknown_fails_safe(self):
         sel = run_select(
             "R090\tcrates/axon-cli/src/helper.rs\tcrates/axon-platform/src/helper.rs\n"
