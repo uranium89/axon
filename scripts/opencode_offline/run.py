@@ -48,7 +48,10 @@ def checked(command, env, timeout=30):
     # No user/provider secrets or raw peer messages in env or output.
     result = subprocess.run(command, env=env, capture_output=True, timeout=timeout)
     if result.returncode:
-        detail = result.stderr.decode("utf-8", "replace")[-1200:].strip()
+        detail = result.stderr.decode("utf-8", "replace")
+        if env.get("GH_TOKEN"):
+            detail = detail.replace(env["GH_TOKEN"], "[redacted]")
+        detail = detail[-1200:].strip()
         raise RuntimeError(f"{Path(command[0]).name} failed ({result.returncode}): {detail}")
     return result.stdout.decode("utf-8", "replace")
 
@@ -58,8 +61,8 @@ def sha256(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def fetch_and_verify(directory, env):
-    """Preflight signed immutable release; fail before download on auth error."""
+def fetch_and_verify(directory, env, ci_token):
+    """Preflight verified release using only owner-approved ephemeral CI token."""
     clean = dict(env, GH_CONFIG_DIR=str(directory / "gh-empty"),
                  GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1")
     Path(clean["GH_CONFIG_DIR"]).mkdir()
@@ -70,8 +73,10 @@ def fetch_and_verify(directory, env):
     match = re.search(r"gh version (\d+)\.(\d+)\.(\d+)", version)
     require(match and tuple(map(int, match.groups())) >= (2, 93, 0),
             "gh release verifier too old (requires patched >=2.93.0)")
-    checked([gh, "release", "verify", TAG, "-R", "anomalyco/opencode"], clean, 90)
-    print("PASS: signed immutable release attestation verified without user credentials", flush=True)
+    require(bool(ci_token), "short-lived read-only GitHub Actions verification token required")
+    verify_env = dict(clean, GH_TOKEN=ci_token)
+    checked([gh, "release", "verify", TAG, "-R", "anomalyco/opencode"], verify_env, 90)
+    print("PASS: signed immutable release attestation verified with CI read-only token", flush=True)
     target = directory / ASSET
     checked([curl, "--fail", "--silent", "--show-error", "--location",
              "--proto", "=https", "--proto-redir", "=https",
@@ -80,7 +85,8 @@ def fetch_and_verify(directory, env):
     require(0 < target.stat().st_size <= MAX_ARCHIVE, "unexpected archive length")
     require(sha256(target) == DIGEST, "OpenCode archive SHA-256 mismatch")
     checked([gh, "release", "verify-asset", TAG, str(target), "-R",
-             "anomalyco/opencode"], clean, 90)
+             "anomalyco/opencode"], verify_env, 90)
+    verify_env.pop("GH_TOKEN")
     print("PASS: pinned archive SHA-256 and signed release asset verified", flush=True)
     return target
 
@@ -260,10 +266,11 @@ def validate_container(info, workspace, command, interactive):
             "unexpected host mount")
 
 
-def run(probe, directory):
+def run(probe, directory, ci_token):
     docker = LocalDocker(directory)
     require(docker.run("info", "--format", "{{.OSType}}") == "linux", "Linux Docker unavailable")
-    archive = fetch_and_verify(directory, docker.env)
+    archive = fetch_and_verify(directory, docker.env, ci_token)
+    del ci_token
     executable = directory / "opencode"
     extract_executable(archive, executable)
     libraries = runtime_libraries(executable, docker.env)
@@ -337,8 +344,12 @@ def main():
     probe = Path(sys.argv[1]).resolve(strict=True)
     require(probe.is_file() and probe.name == "opencode_offline_probe",
             "expected trusted compiled Axon probe")
+    # Remove from parent environment at entry; only the two verified gh
+    # subprocesses receive this ephemeral token through a separate env map.
+    ci_token = os.environ.pop("GH_TOKEN", None)
+    require(bool(ci_token), "approved CI release-verification token missing")
     with tempfile.TemporaryDirectory(prefix="axon-opencode-offline-", dir="/tmp") as tmp:
-        run(probe, Path(tmp))
+        run(probe, Path(tmp), ci_token)
 
 
 if __name__ == "__main__":
