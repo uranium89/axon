@@ -170,13 +170,15 @@ int main(int argc, char **argv) {
             fflush(stdout);
             for (;;) pause();
         }
-        require(strcmp(argv[1], "session-normal") == 0, "known session case");
+        int patch = strcmp(argv[1], "session-patch") == 0 || strcmp(argv[1], "session-patch-refuse") == 0;
+        require(strcmp(argv[1], "session-normal") == 0 || patch, "known session case");
         puts("{\"jsonrpc\":\"2.0\",\"id\":\"peer-permission\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"synthetic\",\"toolCall\":{\"toolCallId\":\"a\",\"title\":\"write\"},\"options\":[{\"optionId\":\"any\",\"name\":\"Allow always\",\"kind\":\"allow_always\"}]}}");
         fflush(stdout);
         require(fgets(line, sizeof(line), stdin) != NULL &&
                 strcmp(line, "{\"id\":\"peer-permission\",\"jsonrpc\":\"2.0\",\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}\n") == 0,
                 "permission always denied");
-        puts("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"synthetic\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"chunk\\u001b界\"}}}}");
+        if (patch) puts("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"synthetic\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"kind\\\":\\\"axon.patch.v1\\\",\\\"path\\\":\\\"fixture.txt\\\",\\\"revision\\\":0,\\\"edits\\\":[{\\\"startByte\\\":15,\\\"endByte\\\":18,\\\"replacement\\\":\\\"中\\\"}]}\"}}}}");
+        else puts("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"synthetic\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"chunk\\u001b界\"}}}}");
         puts("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"stopReason\":\"end_turn\"}}");
         fflush(stdout);
         require(fgets(line, sizeof(line), stdin) == NULL && feof(stdin), "reviewed turn closes stdin");
