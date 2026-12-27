@@ -4,7 +4,7 @@
 
 ## Automation and coverage
 
-The Private terminal pilot workflow runs on same-repository packaging PRs or manual dispatch. Check the job summaries for SHA-256 values. Rebuild locally from the exact checkout with [the pilot guide](terminal-pilot.md). Each build tests ZIP integrity, help/version and argument/open failures from an extracted executable. Linux adds a PTY edit, dirty-quit cancellation, UTF-8/CRLF save and terminal restoration. Windows CLI smoke leaves interactive ConPTY behavior unverified. macOS packaging, signing and testing remain pending. Browser checks are separate from native packaging.
+The Private terminal pilot workflow runs on same-repository packaging PRs or manual dispatch. Packages remain on disposable runners and are never uploaded. Job summaries contain SHA-256 values only as build evidence. They do not provide private download links. Rebuild locally from the exact checkout with [the pilot guide](terminal-pilot.md). Each build tests ZIP integrity, help/version and argument/open failures from an extracted executable. Linux adds a PTY edit, dirty-quit cancellation, UTF-8/CRLF save and terminal restoration. Windows CLI smoke leaves interactive ConPTY behavior unverified. macOS packaging, signing and testing remain pending. Browser checks are separate from native packaging.
 
 | Requirement | Evidence and remaining work |
 |---|---|
