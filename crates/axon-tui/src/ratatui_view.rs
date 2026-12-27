@@ -495,6 +495,19 @@ fn handle_overlay_event(
                 overlays.close();
                 return true;
             }
+            if key.kind == KeyEventKind::Press
+                && key.code == KeyCode::F(3)
+                && key.modifiers == KeyModifiers::NONE
+                && matches!(
+                    overlays.kind,
+                    OverlayKind::Search | OverlayKind::ReplaceQuery | OverlayKind::ReplaceWith
+                )
+            {
+                overlays.search.regex = !overlays.search.regex;
+                overlays.search.selected = 0;
+                overlays.spawn_search(session);
+                return true;
+            }
             match overlays.kind {
                 OverlayKind::FilePicker => match key.code {
                     KeyCode::Enter => {
@@ -661,6 +674,7 @@ fn handle_overlay_event(
                     // Ignore key repeat so a held Enter/Y cannot auto-confirm bulk replace.
                     if key.kind == KeyEventKind::Press {
                         match key.code {
+                            KeyCode::Enter if overlays.regex_confirmation() => {}
                             KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
                                 let w = usize::from(session.viewport.width);
                                 let h = usize::from(session.viewport.height.saturating_sub(1));
