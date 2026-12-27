@@ -67,3 +67,8 @@ non-editable placeholder has no save target until a file is selected. Use
 Ctrl+S creates the file with atomic no-clobber publication. Existing files,
 symlinks and missing parent directories are refused. Ordinary missing paths
 still produce an error; no implicit file creation.
+
+Search (Ctrl+F) and Replace (Ctrl+R) support literal and bounded regex
+modes (F3). Regex capture replacement always previews before a distinct
+Y confirmation; Ctrl+Z undoes the whole operation. See
+[regex behavior and limits](docs/ux-guidelines.md#regex-search-and-replacement-e03).

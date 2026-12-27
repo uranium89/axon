@@ -14,7 +14,7 @@ use crate::picker::{
     PickerPolicy, PickerScanState,
 };
 use crate::search_ui::{
-    apply_frozen_replace_plan, plan_replace_bounded, FrozenReplacePlan, SearchState, SearchStatus,
+    apply_frozen_replace_plan, plan_replace_mode, FrozenReplacePlan, SearchState, SearchStatus,
     DEFAULT_MAX_REPLACE_MATCHES, DEFAULT_MAX_SEARCH_MATCHES, REPLACE_CONFIRM_THRESHOLD,
 };
 use crate::viewport::{
@@ -23,7 +23,11 @@ use crate::viewport::{
 use axon_core::{CancelToken, Command, DocumentId, HistoryLimits, Revision, Selection, TextBuffer};
 use axon_platform::FileSystem;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, TryRecvError},
+    Arc,
+};
 use std::thread;
 use unicode_width::UnicodeWidthStr;
 
@@ -50,6 +54,13 @@ pub struct OverlayView {
     pub title: String,
     pub rows: Vec<String>,
     pub selected_row: Option<usize>,
+}
+
+struct WorkSlot(Arc<AtomicBool>);
+impl Drop for WorkSlot {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 struct SearchResult {
@@ -90,6 +101,10 @@ pub struct OverlayController {
     search_active_doc: Option<DocumentId>,
     search_active_rev: Option<Revision>,
     search_active_query: Option<String>,
+    search_active_regex: Option<bool>,
+    work_busy: Arc<AtomicBool>,
+    search_deferred: bool,
+    replace_deferred: bool,
     search_cancel: Option<CancelToken>,
     search_rx: Option<Receiver<SearchResult>>,
 
@@ -121,6 +136,10 @@ impl OverlayController {
             search_active_doc: None,
             search_active_rev: None,
             search_active_query: None,
+            search_active_regex: None,
+            work_busy: Arc::new(AtomicBool::new(false)),
+            search_deferred: false,
+            replace_deferred: false,
             search_cancel: None,
             search_rx: None,
             pending_replace: None,
@@ -151,6 +170,7 @@ impl OverlayController {
     }
 
     pub fn cancel_search(&mut self) {
+        self.search_deferred = false;
         if let Some(tok) = self.search_cancel.take() {
             tok.cancel();
         }
@@ -158,6 +178,7 @@ impl OverlayController {
     }
 
     pub fn cancel_replace(&mut self) {
+        self.replace_deferred = false;
         if let Some(tok) = self.replace_cancel.take() {
             tok.cancel();
         }
@@ -172,6 +193,7 @@ impl OverlayController {
         self.search_active_doc = None;
         self.search_active_rev = None;
         self.search_active_query = None;
+        self.search_active_regex = None;
     }
 
     /// Open the bounded workspace file picker and start scanning off the event loop.
@@ -237,10 +259,17 @@ impl OverlayController {
         self.search_active_doc = Some(doc_id);
         self.search_active_rev = Some(rev);
         self.search_active_query = Some(self.search.query.clone());
+        self.search_active_regex = Some(self.search.regex);
+        if self.work_busy.swap(true, Ordering::AcqRel) {
+            self.search_deferred = true;
+            return;
+        }
+        let slot = WorkSlot(self.work_busy.clone());
 
         let rope_snapshot = doc.buffer().snapshot();
         let query = self.search.query.clone();
         let case_sensitive = self.search.case_sensitive;
+        let regex = self.search.regex;
         let token = CancelToken::new();
         let worker_token = token.clone();
         let (tx, rx) = mpsc::channel();
@@ -248,10 +277,12 @@ impl OverlayController {
         self.search_rx = Some(rx);
 
         thread::spawn(move || {
+            let _slot = slot;
             let buffer = TextBuffer::from_rope(rope_snapshot);
             let mut st = SearchState {
                 query: query.clone(),
                 case_sensitive,
+                regex,
                 ..SearchState::new()
             };
             st.run_on_buffer(&buffer, rev, DEFAULT_MAX_SEARCH_MATCHES, &worker_token);
@@ -282,7 +313,14 @@ impl OverlayController {
             return;
         };
 
+        self.cancel_search();
         self.cancel_replace();
+        self.kind = OverlayKind::PlanningReplace;
+        if self.work_busy.swap(true, Ordering::AcqRel) {
+            self.replace_deferred = true;
+            return;
+        }
+        let slot = WorkSlot(self.work_busy.clone());
         self.replace_gen = self.replace_gen.wrapping_add(1);
         let gen = self.replace_gen;
         let doc_id = session.document;
@@ -291,6 +329,7 @@ impl OverlayController {
         let query = self.search.query.clone();
         let replacement = self.search.replacement.clone();
         let case_sensitive = self.search.case_sensitive;
+        let regex = self.search.regex;
         let token = CancelToken::new();
         let worker_token = token.clone();
         let (tx, rx) = mpsc::channel();
@@ -299,14 +338,16 @@ impl OverlayController {
         self.kind = OverlayKind::PlanningReplace;
 
         thread::spawn(move || {
+            let _slot = slot;
             let buffer = TextBuffer::from_rope(rope_snapshot);
-            let outcome = plan_replace_bounded(
+            let outcome = plan_replace_mode(
                 doc_id,
                 &buffer,
                 rev,
                 &query,
                 &replacement,
                 case_sensitive,
+                regex,
                 DEFAULT_MAX_REPLACE_MATCHES,
                 &worker_token,
             );
@@ -320,13 +361,24 @@ impl OverlayController {
     }
 
     /// Apply a frozen pending replace plan if the document and revision still match.
+    pub fn regex_confirmation(&self) -> bool {
+        self.pending_replace.as_ref().is_some_and(|plan| plan.regex)
+    }
+
     pub fn confirm_pending_replace(&mut self, session: &mut DocumentSession) {
         let Some(plan) = self.pending_replace.take() else {
             self.close();
             return;
         };
-        if plan.doc_id != session.document {
-            session.status_message = Some("Replace cancelled: document changed".to_string());
+        if session.viewport.readonly
+            || plan.doc_id != session.document
+            || plan.query != self.search.query
+            || plan.replacement != self.search.replacement
+            || plan.regex != self.search.regex
+            || plan.case_sensitive != self.search.case_sensitive
+        {
+            session.status_message =
+                Some("Replace cancelled: document or search changed/read-only".to_string());
             self.close();
             return;
         }
@@ -391,6 +443,8 @@ impl OverlayController {
                         && res.doc_id == session.document
                         && current_rev == Some(res.revision)
                         && res.query == self.search.query
+                        && res.state.regex == self.search.regex
+                        && res.state.case_sensitive == self.search.case_sensitive
                     {
                         self.search.matches = res.state.matches;
                         self.search.selected = res.state.selected;
@@ -399,6 +453,7 @@ impl OverlayController {
                         self.search_active_doc = Some(res.doc_id);
                         self.search_active_rev = Some(res.revision);
                         self.search_active_query = Some(res.query);
+                        self.search_active_regex = Some(res.state.regex);
                     } else if res.gen == self.search_gen {
                         self.invalidate_search_results();
                         self.search.status = SearchStatus::Cancelled;
@@ -441,7 +496,7 @@ impl OverlayController {
                             if count == 0 {
                                 session.status_message = Some("Replace: no matches".to_string());
                                 self.close();
-                            } else if count >= REPLACE_CONFIRM_THRESHOLD {
+                            } else if plan.regex || count >= REPLACE_CONFIRM_THRESHOLD {
                                 self.pending_replace = Some(plan);
                                 self.kind = OverlayKind::ConfirmReplaceAll { count };
                             } else {
@@ -465,6 +520,18 @@ impl OverlayController {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        if !self.work_busy.load(Ordering::Acquire) {
+            if self.replace_deferred && self.kind == OverlayKind::PlanningReplace {
+                self.spawn_replace_plan(session);
+            } else if self.search_deferred
+                && matches!(
+                    self.kind,
+                    OverlayKind::Search | OverlayKind::ReplaceQuery | OverlayKind::ReplaceWith
+                )
+            {
+                self.spawn_search(session);
+            }
+        }
     }
 
     /// Jump editor selection/caret to the currently selected search match ONLY
@@ -481,6 +548,7 @@ impl OverlayController {
         if self.search_active_doc != Some(session.document)
             || self.search_active_rev != current_rev
             || self.search_active_query.as_deref() != Some(self.search.query.as_str())
+            || self.search_active_regex != Some(self.search.regex)
         {
             return false;
         }
@@ -622,6 +690,9 @@ impl OverlayController {
     pub fn can_confirm_overlay(&self, max_cols: usize, max_rows: usize) -> bool {
         match self.kind {
             OverlayKind::ConfirmReplaceAll { count } => {
+                if self.pending_replace.as_ref().is_some_and(|p| p.regex) {
+                    return max_cols >= 60 && max_rows >= 4;
+                }
                 let min_msg = format!("Replace {count}? Y/Enter Esc");
                 max_rows >= 2 && max_cols >= min_msg.width()
             }
@@ -761,7 +832,11 @@ impl OverlayController {
             OverlayKind::Search => {
                 let status_line = format_search_status(&self.search.status);
                 Some(OverlayView {
-                    title: clip("Search (Enter next, Esc cancel)"),
+                    title: clip(if self.search.regex {
+                        "Search [Regex] (F3 mode, Enter next, Esc)"
+                    } else {
+                        "Search [Literal] (F3 mode, Enter next, Esc)"
+                    }),
                     rows: vec![
                         clip(&format!("Find: {}", self.search.query)),
                         clip(&status_line),
@@ -803,7 +878,11 @@ impl OverlayController {
                     });
                 }
                 Some(OverlayView {
-                    title: clip("Replace (Tab field, Enter apply all, Esc cancel)"),
+                    title: clip(if self.search.regex {
+                        "Replace [Regex] (F3 mode, Tab field, Enter review, Esc)"
+                    } else {
+                        "Replace [Literal] (F3 mode, Tab field, Enter apply all, Esc)"
+                    }),
                     rows,
                     selected_row,
                 })
@@ -814,6 +893,21 @@ impl OverlayController {
                 selected_row: None,
             }),
             OverlayKind::ConfirmReplaceAll { count } => {
+                if let Some(plan) = self.pending_replace.as_ref().filter(|p| p.regex) {
+                    let examples = plan.examples.len().min(max_rows.saturating_sub(3));
+                    let mut rows = vec![clip(&format!(
+                        "{count} matches · first {examples} examples (clipped) · one undo group"
+                    ))];
+                    for (before, after) in plan.examples.iter().take(examples) {
+                        rows.push(clip(&format!("- {before}  + {after}")));
+                    }
+                    rows.push(clip("Y apply exact regex plan · Esc/N cancel"));
+                    return Some(OverlayView {
+                        title: clip("Regex replace preview"),
+                        rows,
+                        selected_row: None,
+                    });
+                }
                 let msg = format!("Replace {count} matches? [Y/Enter] Yes  [Esc/N] Cancel");
                 let compact = format!("Replace {count}? Y/Enter Esc");
                 let line = if msg.width() <= max_cols {

@@ -6,6 +6,7 @@
 mod document;
 mod editor;
 mod persistence;
+mod regex_search;
 mod search;
 mod selection;
 
@@ -23,6 +24,9 @@ pub use editor::{
 pub use persistence::{
     checkpoint_recovery, clear_recovery, open_from_fs, reload_from_fs, restore_recovery,
     save_to_fs, BaseVersion, PersistenceError, ReloadOutcome, SavedState,
+};
+pub use regex_search::{
+    find_regex_matches, plan_regex_replace_all, RegexSearchError, MAX_REGEX_INPUT_BYTES,
 };
 pub use search::{
     find_matches, plan_replace_all, replace_all_in_document, CancelToken, ReplaceAllError,

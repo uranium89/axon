@@ -1,9 +1,9 @@
 //! Cancellable search and single-transaction replace-all UI state (issue #9).
 
 use axon_core::{
-    find_matches, plan_replace_all, user_transaction, CancelToken, DocumentId, Edit, EditError,
-    Editor, EditorError, ReplaceAllError, Revision, SearchError, SearchMatch, SearchOptions,
-    TextBuffer, UndoGroupId,
+    find_matches, find_regex_matches, plan_regex_replace_all, plan_replace_all, user_transaction,
+    CancelToken, DocumentId, Edit, EditError, Editor, EditorError, RegexSearchError,
+    ReplaceAllError, Revision, SearchError, SearchMatch, SearchOptions, TextBuffer, UndoGroupId,
 };
 
 /// Default match cap for interactive search scans.
@@ -40,6 +40,8 @@ pub struct FrozenReplacePlan {
     pub query: String,
     pub replacement: String,
     pub case_sensitive: bool,
+    pub regex: bool,
+    pub examples: Vec<(String, String)>,
     pub edits: Vec<Edit>,
 }
 
@@ -55,6 +57,7 @@ pub struct SearchState {
     pub query: String,
     pub replacement: String,
     pub case_sensitive: bool,
+    pub regex: bool,
     pub matches: Vec<SearchMatch>,
     pub selected: usize,
     pub scanned_revision: Option<Revision>,
@@ -91,7 +94,19 @@ impl SearchState {
             case_sensitive: self.case_sensitive,
             max_matches: Some(probe_cap),
         };
-        match find_matches(buffer, &self.query, opts, Some(cancel)) {
+        let result = if self.regex {
+            find_regex_matches(buffer, &self.query, opts, Some(cancel)).map_err(|e| match e {
+                RegexSearchError::EmptyQuery => SearchStatus::EmptyQuery,
+                RegexSearchError::Cancelled => SearchStatus::Cancelled,
+                other => SearchStatus::Error(regex_error(other).into()),
+            })
+        } else {
+            find_matches(buffer, &self.query, opts, Some(cancel)).map_err(|e| match e {
+                SearchError::EmptyQuery => SearchStatus::EmptyQuery,
+                SearchError::Cancelled => SearchStatus::Cancelled,
+            })
+        };
+        match result {
             Ok(mut found) => {
                 let capped = found.len() > max_matches;
                 if capped {
@@ -108,15 +123,10 @@ impl SearchState {
                     self.status = SearchStatus::Matches { count, capped };
                 }
             }
-            Err(SearchError::EmptyQuery) => {
+            Err(status) => {
                 self.matches.clear();
                 self.selected = 0;
-                self.status = SearchStatus::EmptyQuery;
-            }
-            Err(SearchError::Cancelled) => {
-                self.matches.clear();
-                self.selected = 0;
-                self.status = SearchStatus::Cancelled;
+                self.status = status;
             }
         }
     }
@@ -129,6 +139,34 @@ impl SearchState {
             }
             _ => None,
         }
+    }
+}
+
+fn regex_error(error: RegexSearchError) -> &'static str {
+    match error {
+        RegexSearchError::EmptyQuery => "Regex: empty query",
+        RegexSearchError::InvalidPattern => "Regex: invalid or unsupported pattern",
+        RegexSearchError::Limit => {
+            "Regex limit exceeded (8 MiB document, 4096-byte pattern/template, 1 MiB results)"
+        }
+        RegexSearchError::Cancelled => "Regex cancelled",
+        RegexSearchError::ZeroWidth => {
+            "Regex: zero-width matches unsupported; use a consuming pattern"
+        }
+        RegexSearchError::Boundary => "Regex: match splits CRLF or UTF-8; narrow pattern",
+        RegexSearchError::InvalidReplacement => {
+            "Regex: invalid capture reference or template (use $1, ${name}, $$)"
+        }
+    }
+}
+fn preview_text(text: &str) -> String {
+    let mut chars = text.chars();
+    let sample: String = chars.by_ref().take(25).collect();
+    let quoted = format!("{sample:?}");
+    if chars.next().is_some() {
+        format!("{quoted}… ({} bytes)", text.len())
+    } else {
+        quoted
     }
 }
 
@@ -147,21 +185,47 @@ pub fn plan_replace_bounded(
     max_matches: usize,
     cancel: &CancelToken,
 ) -> Result<FrozenReplacePlan, String> {
-    let probe_cap = max_matches.saturating_add(1);
-    let edits = plan_replace_all(
+    plan_replace_mode(
+        doc_id,
         buffer,
+        expected_revision,
         query,
         replacement,
-        SearchOptions {
-            case_sensitive,
-            max_matches: Some(probe_cap),
-        },
-        Some(cancel),
+        case_sensitive,
+        false,
+        max_matches,
+        cancel,
     )
-    .map_err(|err| match err {
-        SearchError::EmptyQuery => "Replace: empty query".to_string(),
-        SearchError::Cancelled => "Replace cancelled".to_string(),
-    })?;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_replace_mode(
+    doc_id: DocumentId,
+    buffer: &TextBuffer,
+    expected_revision: Revision,
+    query: &str,
+    replacement: &str,
+    case_sensitive: bool,
+    regex: bool,
+    max_matches: usize,
+    cancel: &CancelToken,
+) -> Result<FrozenReplacePlan, String> {
+    let probe_cap = max_matches.saturating_add(1);
+    let options = SearchOptions {
+        case_sensitive,
+        max_matches: Some(probe_cap),
+    };
+    let edits = if regex {
+        plan_regex_replace_all(buffer, query, replacement, options, Some(cancel))
+            .map_err(|e| regex_error(e).to_owned())?
+    } else {
+        plan_replace_all(buffer, query, replacement, options, Some(cancel)).map_err(
+            |e| match e {
+                SearchError::EmptyQuery => "Replace: empty query".to_string(),
+                SearchError::Cancelled => "Replace cancelled".to_string(),
+            },
+        )?
+    };
 
     if edits.len() > max_matches {
         return Err(format!(
@@ -169,12 +233,29 @@ pub fn plan_replace_bounded(
         ));
     }
 
+    let examples = if regex {
+        edits
+            .iter()
+            .take(3)
+            .map(|edit| {
+                let before = buffer
+                    .slice(&edit.range())
+                    .map_err(|_| "Regex preview boundary changed".to_string())?
+                    .to_string();
+                Ok((preview_text(&before), preview_text(&edit.replacement)))
+            })
+            .collect::<Result<Vec<_>, String>>()?
+    } else {
+        Vec::new()
+    };
     Ok(FrozenReplacePlan {
         doc_id,
         expected_revision,
         query: query.to_string(),
         replacement: replacement.to_string(),
         case_sensitive,
+        regex,
+        examples,
         edits,
     })
 }
@@ -251,6 +332,8 @@ pub fn apply_replace_all_single_tx(
             query: query.to_string(),
             replacement: replacement.to_string(),
             case_sensitive,
+            regex: false,
+            examples: Vec::new(),
             edits,
         }
     };
