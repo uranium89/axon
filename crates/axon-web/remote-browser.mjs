@@ -9,7 +9,8 @@ import { createInterface } from "node:readline";
 const origin = process.argv[2];
 if (!/^http:\/\/127\.0\.0\.1:[0-9]+$/.test(origin)) throw Error("Loopback required");
 const reconnect = process.argv[3] === "reconnect";
-if (!reconnect && process.argv[3] !== "normal") throw Error("Unknown fixture case");
+const owner = process.argv[3] === "owner";
+if (!reconnect && !owner && process.argv[3] !== "normal") throw Error("Unknown fixture case");
 const input = createInterface({input:process.stdin, terminal:false, crlfDelay:Infinity});
 const lines = input[Symbol.asyncIterator]();
 async function readTicket() {
@@ -86,7 +87,9 @@ try {
   stage = "page";
   await devtools("Page.navigate", {url:origin + "/"}, sessionId);
   await until('typeof window.axonConnect === "function"');
-  const hello = JSON.stringify({v:1,session:"11",doc:"7",id:"1",body:{hello:{features:1,maxFrame:4096,maxPage:4}}});
+  const session = owner ? await evaluate('document.querySelector("main").dataset.session') : "11";
+  if (!/^[0-9]+$/.test(session)) throw Error("Missing trusted binding");
+  const hello = JSON.stringify({v:1,session,doc:"7",id:"1",body:{hello:{features:1,maxFrame:4096,maxPage:4}}});
   const denied = first => evaluate(`new Promise(resolve => {
     const ws = new WebSocket("ws://" + location.host + "/fixture", "axon.v1");
     let leaked = false;
@@ -98,7 +101,13 @@ try {
   stage = "unauthenticated";
   if (!await denied("not-a-ticket")) throw Error("Unauthorized browser received data");
   stage = "authenticated snapshot";
-  await evaluate(`window.axonConnect(${JSON.stringify(ticket)}, {session:"11",client:"3",doc:"7"})`);
+  if (owner) {
+    await devtools("Page.bringToFront", {}, sessionId);
+    if (!await evaluate(`document.getElementById("ticket").value=${JSON.stringify(ticket)}; document.getElementById("authorize").focus(); document.activeElement === document.getElementById("authorize")`)) throw Error("Owner focus");
+    await devtools("Input.dispatchKeyEvent", {type:"keyDown",key:"Enter",code:"Enter",text:"\r",unmodifiedText:"\r",windowsVirtualKeyCode:13,nativeVirtualKeyCode:13}, sessionId);
+    await devtools("Input.dispatchKeyEvent", {type:"keyUp",key:"Enter",code:"Enter",windowsVirtualKeyCode:13,nativeVirtualKeyCode:13}, sessionId);
+    await until('document.getElementById("ticket").value === ""');
+  } else await evaluate(`window.axonConnect(${JSON.stringify(ticket)}, {session:"11",client:"3",doc:"7"})`);
   await until('document.getElementById("status").textContent === "Memory confirmed · revision 0"');
   if (!await evaluate('document.getElementById("confirmed").textContent === "fixture\\r\\n界🦀"')) throw Error("Wrong initial bytes");
   stage = "keyboard focus";
@@ -186,13 +195,17 @@ try {
   stage = "keyboard document";
   if (!await evaluate('document.getElementById("confirmed").textContent === "fixture\\r\\n中🦀" && document.getElementById("draft").textContent === "fixture\\r\\n中🦀"')) throw Error("Exact edited bytes missing");
   stage = "replay denial";
-  await evaluate("window.axonClose()");
+  if (owner) {
+    await evaluate('document.getElementById("disconnect").focus()');
+    await devtools("Input.dispatchKeyEvent", {type:"keyDown",key:"Enter",code:"Enter",text:"\r",unmodifiedText:"\r",windowsVirtualKeyCode:13,nativeVirtualKeyCode:13}, sessionId);
+    await devtools("Input.dispatchKeyEvent", {type:"keyUp",key:"Enter",code:"Enter",windowsVirtualKeyCode:13,nativeVirtualKeyCode:13}, sessionId);
+  } else await evaluate("window.axonClose()");
   await until('document.getElementById("status").textContent.startsWith("Disconnected")');
   if (!await denied(ticket)) throw Error("Consumed ticket exposed data");
   ticket = "";
   console.log(reconnect
     ? "PASS: Chrome lost ACK, fresh ticket, retained draft and explicit keyboard retry"
-    : "PASS: Chrome WebSocket auth/replay denial, WASM snapshot and keyboard edit");
+    : owner ? "PASS: Chrome owner-auth form and keyboard edit on runtime preview" : "PASS: Chrome WebSocket auth/replay denial, WASM snapshot and keyboard edit");
 } catch {
   console.error("Remote browser failed: " + stage);
   if (keyboardDiagnostics) {

@@ -127,3 +127,14 @@ fresh owner ticket, actual keyboard reconnect, verified snapshot and
 actual keyboard retry; independent native read must still report revision
 1, exact Unicode/CRLF. No synthetic click, hidden resend, or claim that
 this preview provides a production identity provider or full GPUI editor.
+
+### Owner-launched synthetic web preview (#90)
+
+Private terminal handoff only: the browser has a labeled password input and
+explicit keyboard Connect action. Clear the input immediately and never send
+it through a form submission or store it. Disconnect preserves in-page draft;
+a fresh ticket enables deliberate Reconnect. Invalid offsets or size limits
+leave input intact and report that nothing was sent. The page states the
+128 KiB memory-only document bound, no disk save and ten-minute host expiry.
+Actual Chrome gate interacts with the owner form and edit via keyboard, checks
+the cleared input and independently reads the host's confirmed revision.

@@ -403,3 +403,34 @@ fn documented_transcript_round_trips_through_authority() {
     }
     assert_eq!(lines.next(), Some("```"));
 }
+
+#[test]
+fn host_document_cap_rejects_without_mutation_and_preserves_replay() {
+    assert!(matches!(
+        Authority::with_document_limit(OWNER, "ab".into(), 1),
+        Err(Fault::DocumentLimit)
+    ));
+    assert!(matches!(
+        Authority::with_document_limit(OWNER, "".into(), MAX_DOCUMENT + 1),
+        Err(Fault::DocumentLimit)
+    ));
+    let mut host = Authority::with_document_limit(OWNER, "a".into(), 4).unwrap();
+    let lease = host.connect(&Adapter(Some(OWNER))).unwrap();
+    send(&mut host, &lease, &hello(MAX_FRAME, MAX_PAGE));
+    let rejected = edit(2, 0, 1, 1, "🦀");
+    let reply = send(&mut host, &lease, &rejected);
+    assert_eq!(reply["rejected"]["code"], "documentLimit");
+    assert_eq!(send(&mut host, &lease, &rejected), reply);
+    assert_eq!(
+        send(&mut host, &lease, &snapshot(0, 0))["page"]["text"],
+        "a"
+    );
+    assert_eq!(
+        send(&mut host, &lease, &edit(3, 0, 0, 1, "🦀"))["ack"]["revision"],
+        "1"
+    );
+    assert_eq!(
+        send(&mut host, &lease, &snapshot(1, 0))["page"]["text"],
+        "🦀"
+    );
+}

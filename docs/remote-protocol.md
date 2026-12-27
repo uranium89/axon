@@ -382,3 +382,47 @@ The deterministic WASM bridge smoke covers exact retained frame bytes,
 conflict refusal, Keep Draft, explicit local discard and Use Confirmed.
 This is a limited same-authority preview, not full merge editing, secure
 remote identity, TLS or public deployment.
+
+## Owner-launched Linux localhost preview (#90)
+
+This is a **synthetic memory-only document**, not a released editor, remote
+workspace or identity service. Build and run on Linux from a trusted checkout:
+
+```sh
+cargo build -p axon-web --release --target wasm32-unknown-unknown --locked
+cargo run -p axon-server --locked --bin axon-local-preview -- target/wasm32-unknown-unknown/release/axon_web.wasm
+```
+
+Use an interactive private terminal (no recording, redirection or sharing).
+Open the printed numeric `http://127.0.0.1:<ephemeral-port>` locally; paste the
+one-use ticket from the terminal into the password input and activate Connect.
+The page clears the input, sends only the first WebSocket message, and never
+stores a ticket in a URL, cookie, HTTP header, application log or browser
+storage. Terminal scrollback and clipboard are outside the app's control.
+Disconnect preserves the in-page draft; press Enter in the owner terminal for
+a new one-use ticket, enter it and deliberately activate Reconnect. Existing
+retry/conflict actions are unchanged. Ctrl-C, terminal EOF or ten-minute expiry
+stops the preview; authority is RAM only and discarded. No disk save.
+
+The runtime is Linux-target-gated, existing approved Axum/Tokio with already
+locked Hyper/Hyper-util direct edges (explicit HTTP/1 header limits). It
+accepts only IPv4 loopback on an OS-selected port; no arbitrary bind, host
+forward, TLS, CORS, reverse proxy or externally accessible listener.
+Strict exact Host, Origin when present and mandatory for WS, no query,
+GET-only, no body, exact subprotocol. Only fixed original HTML/JS and a trusted
+explicit regular WASM artifact capped at 8 MiB are served. No token endpoint,
+file paths, workspace reads, or user data. CSP, nosniff, no-store and no-referrer
+on accepted HTTP responses. Eight HTTP tasks max, 32 headers, 16 KiB parser
+buffer, 3s header deadline, 8s total HTTP deadline, no keepalive. One combined
+upgrade/preauth/writer slot; 3s first ticket and write deadline, 60s idle,
+10min absolute preview lifetime, max 8192 messages and 16 MiB aggregate
+application bytes per connection, 1 MiB frame/reassembly cap. Owner grant
+revocation serializes with authority edits. The runtime authority has a
+128 KiB document cap to bound synchronous snapshots/editing. No actual
+human identity, malicious local-user isolation, secure remote transport, GPU
+editor, persistent recovery, public deployment, or production file access.
+
+Each runtime launch chooses a fresh kernel-random session identifier and
+embeds only that public decimal binding in the fixed HTML. A stale page from
+an older authority cannot reuse its pending request against a new authority.
+The host document cap is enforced by the authoritative protocol, not just UI.
